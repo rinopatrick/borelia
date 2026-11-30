@@ -1,2 +1,5 @@
 # Keep vendored browser assets byte-identical across platforms.
 frontend/js/vendor/lucide.min.js -text
+
+# Well-log sample/test data files are data, not Lasso source code.
+*.las linguist-vendored
