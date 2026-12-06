@@ -224,7 +224,12 @@ def check_request_access(request: Request) -> tuple[bool, int | None]:
     db = SessionLocal()
     try:
         parts = [p for p in path.split("/") if p]
-        write = request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        viewer_safe_post = (
+            request.method.upper() == "POST"
+            and path.startswith("/api/log-runs/")
+            and path.endswith(("/data", "/data-decimated"))
+        )
+        write = request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and not viewer_safe_post
         subject = request_subject(request)
         role = request_role(request)
         if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells" and parts[2].isdigit():

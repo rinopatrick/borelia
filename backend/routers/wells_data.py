@@ -39,7 +39,7 @@ try:
     from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from audit import log_audit as _log_audit
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
+    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
     from jobs import (
         register_handler as _register_handler,
@@ -96,7 +96,7 @@ except ImportError:
     from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from backend.audit import log_audit as _log_audit
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
     from backend.jobs import (
         register_handler as _register_handler,
@@ -744,19 +744,22 @@ def splice_curves(wid: int, data: dict, db: Session = Depends(get_db)):
     if not source_runs or not intervals:
         raise HTTPException(400, "Need source_runs and intervals")
 
-    # Load all source data
+    # Load all source data strictly scoped to `wid`
     run_data = {}
     for lr_id in source_runs:
-        lr = db.query(LogRun).filter(LogRun.id == lr_id).first()
-        if not lr:
-            continue
-        cd = db.query(CurveData).filter(CurveData.log_run_id == lr_id, CurveData.mnemonic == mnemonic).first()
+        lr = get_well_log_run(db, wid, lr_id)
+        cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == mnemonic).first()
         if cd:
-            dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr_id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
+            dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
             if dept_cd:
                 depth = np.frombuffer(dept_cd.data_binary, dtype=np.float64)
                 values = np.frombuffer(cd.data_binary, dtype=np.float64)
-                run_data[lr_id] = {"depth": depth, "values": values, "step": lr.step or 0.5}
+                run_data[lr.id] = {"depth": depth, "values": values, "step": lr.step or 0.5}
+
+    for interval in intervals:
+        src_id = interval.get("source_lr_id")
+        if src_id is not None:
+            get_well_log_run(db, wid, src_id)
 
     if not run_data:
         raise HTTPException(400, f"No data found for mnemonic {mnemonic}")
@@ -985,7 +988,7 @@ def get_data_table(
     idx = np.where(mask)[0]
     total_points = int(len(idx))
 
-    limit = max(1, int(limit or 500))
+    limit = max(1, min(int(limit or 500), 5000))
     if len(idx) > limit:
         step = int(np.ceil(len(idx) / float(limit)))
         idx = idx[::step][:limit]

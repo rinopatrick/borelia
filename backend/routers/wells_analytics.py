@@ -41,7 +41,7 @@ try:
     from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from audit import log_audit as _log_audit
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
+    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
     from jobs import (
         register_handler as _register_handler,
@@ -98,7 +98,7 @@ except ImportError:
     from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from backend.audit import log_audit as _log_audit
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
     from backend.jobs import (
         register_handler as _register_handler,
@@ -199,9 +199,7 @@ router = APIRouter(prefix="/api/wells", tags=["wells"])
 def _compute_synthetic_seismogram(wid: int, data: dict, db: Session):
     """Generate a synthetic trace on a uniform TWT grid from DT and RHOB."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else          db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
@@ -406,9 +404,7 @@ def sensitivity_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
     if not well:
         raise HTTPException(404, "Well not found")
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RT", "RESD", "RILD", "ILD"])).first()
     nphi_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["NPHI", "NPHI_LS"])).first()
@@ -588,9 +584,7 @@ def compute_electrofacies(wid: int, data: dict, db: Session = Depends(get_db)):
     n_clusters = min(int(data.get("n_clusters", 4)), 8)
     curve_names = data.get("curves", ["GR", "RHOB", "NPHI", "RT"])
 
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run found")
+    lr = get_well_log_run(db, wid, lr_id)
 
     # Load curves
     curves_data = {}
@@ -681,7 +675,7 @@ def probability_plot(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, "No log run")
 
     mnemonic = data.get("curve", "RT")
-    n_bins = max(5, int(data.get("n_bins", 20)))
+    n_bins = max(5, min(int(data.get("n_bins", 20)), 200))
     start_depth = data.get("start_depth")
     stop_depth = data.get("stop_depth")
 
@@ -1063,10 +1057,7 @@ def tornado_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
     Returns sorted impact for each parameter.
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RT", "RESD", "RILD", "ILD"])).first()
     nphi_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["NPHI", "NPHI_LS"])).first()
@@ -1160,10 +1151,7 @@ def qc_autofix(wid: int, data: dict, db: Session = Depends(get_db)):
     Returns issues found + recommended fixes.
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     curves = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -1251,15 +1239,17 @@ def synthetic_seismogram(wid: int, data: dict, db: Session = Depends(get_db), _r
 
 
 @router.post("/{wid}/synthetic-seismogram-async", status_code=202)
-def synthetic_seismogram_async(wid: int, data: dict, _role: str = Depends(require_interpreter)):
+def synthetic_seismogram_async(wid: int, data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     """Queue synthetic seismogram computation in background job."""
+    get_well_log_run(db, wid, data.get("log_run_id"), required=False)
     job_id = _submit_job("synthetic-seismogram", {"wid": wid, "data": data})
     return {"job_id": job_id, "status": "queued"}
 
 
 @router.post("/{wid}/electrofacies-async", status_code=202)
-def electrofacies_async(wid: int, data: dict, _role: str = Depends(require_interpreter)):
+def electrofacies_async(wid: int, data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     """Queue electrofacies clustering in background job."""
+    get_well_log_run(db, wid, data.get("log_run_id"), required=False)
     job_id = _submit_job("electrofacies", {"wid": wid, "data": data})
     return {"job_id": job_id, "status": "queued"}
 

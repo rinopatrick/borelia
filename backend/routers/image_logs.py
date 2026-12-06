@@ -8,18 +8,22 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 try:
+    from acl import request_subject
     from database import get_db
+    from http_utils import ensure_within_dir
     from image_logs import extract_dlis_image, fit_dip, png_size, save_png_gray
     from models import DipPick, ImageAsset, LogRun, Well
     from uploads import read_upload
     from well_state import ARTIFACT_DIR
 except ImportError:
+    from backend.acl import request_subject
     from backend.database import get_db
+    from backend.http_utils import ensure_within_dir
     from backend.image_logs import extract_dlis_image, fit_dip, png_size, save_png_gray
     from backend.models import DipPick, ImageAsset, LogRun, Well
     from backend.uploads import read_upload
@@ -225,12 +229,13 @@ def update_asset(wid: int, asset_id: int, data: dict, db: Session = Depends(get_
 def delete_asset(wid: int, asset_id: int, db: Session = Depends(get_db)):
     _well(db, wid)
     row = _asset(db, wid, asset_id)
-    path = Path(row.file_path)
+    raw_path = row.file_path
     db.delete(row)
     db.commit()
     try:
-        path.unlink()
-    except OSError:
+        safe_path = ensure_within_dir(raw_path, ARTIFACT_DIR)
+        safe_path.unlink()
+    except (OSError, ValueError):
         pass
 
 @router.get("/{asset_id}/dips")
@@ -240,7 +245,7 @@ def list_dips(wid: int, asset_id: int, db: Session = Depends(get_db)):
     return [_dip(d) for d in sorted(row.dips, key=lambda x: x.depth)]
 
 @router.post("/{asset_id}/dips", status_code=201)
-def create_dip(wid: int, asset_id: int, data: dict, db: Session = Depends(get_db)):
+def create_dip(wid: int, asset_id: int, data: dict, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     asset = _asset(db, wid, asset_id)
     trace = data.get("trace")
@@ -271,7 +276,7 @@ def create_dip(wid: int, asset_id: int, data: dict, db: Session = Depends(get_db
         asset_id=asset.id, depth=float(fit["depth"]), dip_angle=float(fit["dip_angle"]),
         dip_azimuth=float(fit["dip_azimuth"]), amplitude=fit.get("amplitude"),
         r2=fit.get("r2"), quality=quality, method=method,
-        picked_by=str(data.get("picked_by") or ""), notes=str(data.get("notes") or ""),
+        picked_by=request_subject(request) or "local", notes=str(data.get("notes") or ""),
         trace_json=trace_json,
     )
     db.add(row)

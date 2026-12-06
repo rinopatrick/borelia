@@ -74,7 +74,7 @@ def krige_grid(
     # nearest samples only, so sparse far-field picks cannot distort the
     # local estimate. Distances are measured in the anisotropy-transformed
     # frame, matching the covariance model below.
-    neighbors = max(1, min(int(max_neighbors), len(values)))
+    neighbors = max(1, min(int(max_neighbors), 64, len(values)))
     node_coordinates = np.asarray(
         [[inline, crossline] for inline in grid_inlines for crossline in grid_crosslines],
         dtype=float,

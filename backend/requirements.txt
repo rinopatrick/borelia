@@ -12,3 +12,4 @@ dlisio==1.0.4; python_version >= "3.10"
 cryptography==50.0.2; python_version >= "3.10"
 psycopg[binary]==3.3.6; python_version >= "3.10"
 scipy==1.17.1; python_version >= "3.11"
+defusedxml==0.7.1

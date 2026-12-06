@@ -337,7 +337,9 @@ def get_seismic_section(
             max_traces=max(50, min(int(max_traces), 1500)),
             max_samples=max(50, min(int(max_samples), 1500)),
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not read SEG-Y file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(500, f"could not read SEG-Y: {exc}")
     return {"line": _meta(row), "section": section}
 
@@ -347,7 +349,9 @@ def get_seismic_volume(line_id: int, request: Request, db: Session = Depends(get
     require_project_access(db, request, row.project_id)
     try:
         index = _seismic_index(row)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not index SEG-Y file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(500, f"could not index SEG-Y: {exc}")
     return {"line": _meta(row), **volume_index(index)}
 
@@ -373,7 +377,9 @@ def get_seismic_inline_section(
             max_traces=max(50, min(int(max_traces), 1500)),
             max_samples=max(50, min(int(max_samples), 1500)),
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(400, "could not read inline section file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, f"could not read inline section: {exc}")
     return {"line": _meta(row), "section": section}
 
@@ -399,7 +405,9 @@ def get_seismic_crossline_section(
             max_traces=max(50, min(int(max_traces), 1500)),
             max_samples=max(50, min(int(max_samples), 1500)),
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(400, "could not read crossline section file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, f"could not read crossline section: {exc}")
     return {"line": _meta(row), "section": section}
 
@@ -461,7 +469,9 @@ def link_seismic_faults_3d(line_id: int, data: dict, request: Request, db: Sessi
             layers=json.loads(velocity_model.layers_json or "[]") if velocity_model and velocity_model.kind == "layers" else None,
             velocity_model_id=velocity_model.id if velocity_model else None,
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(400, "could not read seismic file to link faults")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, f"could not link faults: {exc}")
     db.query(SeismicFaultLink).filter(SeismicFaultLink.line_id == line_id).delete()
     created = []
@@ -561,7 +571,9 @@ def create_seismic_surface(line_id: int, data: dict, request: Request, db: Sessi
             anisotropy_ratio=anisotropy_ratio,
             azimuth_deg=azimuth_deg,
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(400, "could not read seismic file to build surface")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, f"could not build surface: {exc}")
     item = SeismicSurface(
         line_id=line_id,
@@ -772,7 +784,9 @@ def auto_track_seismic_horizon(line_id: int, data: dict, request: Request, db: S
     )
     try:
         section = _section_for_mode(row, mode, section_value)
-    except (OSError, ValueError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not read SEG-Y file")
+    except ValueError as exc:
         raise HTTPException(500, f"could not read SEG-Y: {exc}")
     matrix = np.asarray(section["data"], dtype=float)
     seed_trace = data.get("seed_trace")
@@ -816,7 +830,9 @@ def detect_seismic_faults(line_id: int, data: dict, request: Request, db: Sessio
     require_project_access(db, request, row.project_id, write=True)
     try:
         section = _section_from_line(row)
-    except (OSError, ValueError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not read SEG-Y file")
+    except ValueError as exc:
         raise HTTPException(500, f"could not read SEG-Y: {exc}")
     matrix = np.asarray(section["data"], dtype=float)
     threshold = min(1.0, max(0.01, float(data.get("threshold", 0.35) or 0.35)))

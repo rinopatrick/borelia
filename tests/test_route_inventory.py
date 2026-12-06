@@ -239,6 +239,7 @@ EXPECTED_ROUTES = [
     "POST /api/users/refresh",
     "POST /api/users/revoke",
     "POST /api/users/token",
+    "POST /api/users/ws-ticket",
     "POST /api/users/{uid}/rotate-token",
     "POST /api/wells/",
     "POST /api/wells/{wid}/aliases",

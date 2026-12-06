@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 try:
     from database import get_db
+    from http_utils import ensure_within_dir
     from models import (
         CapillaryPressure,
         Contact,
@@ -31,6 +32,7 @@ try:
         SaturationHeightModel,
         ThinSection,
         Well,
+        Zone,
     )
     from rock_typing import class_color, classify_plug
     from semantics import apply_run_semantics
@@ -39,6 +41,7 @@ try:
     from saturation_height import apply_model, fit_model, normalize_model_type
 except ImportError:
     from backend.database import get_db
+    from backend.http_utils import ensure_within_dir
     from backend.models import (
         CapillaryPressure,
         Contact,
@@ -54,6 +57,7 @@ except ImportError:
         SaturationHeightModel,
         ThinSection,
         Well,
+        Zone,
     )
     from backend.rock_typing import class_color, classify_plug
     from backend.semantics import apply_run_semantics
@@ -155,7 +159,7 @@ def _plug_dict(plug: CorePlug) -> dict:
         "thin_sections": len(plug.thin_sections or []),
     }
 
-def _apply_plug_fields(plug: CorePlug, data: dict):
+def _apply_plug_fields(plug: CorePlug, data: dict, db: Session | None = None):
     for key in ("plug_name", "formation", "lithology", "plug_type", "source", "notes"):
         if key in data and data[key] is not None:
             setattr(plug, key, str(data[key]))
@@ -165,7 +169,19 @@ def _apply_plug_fields(plug: CorePlug, data: dict):
         if key in data:
             setattr(plug, key, _float(data.get(key), key))
     if "rock_type_id" in data:
-        plug.rock_type_id = int(data["rock_type_id"]) if data["rock_type_id"] not in (None, "") else None
+        raw_rt = data["rock_type_id"]
+        if raw_rt in (None, ""):
+            plug.rock_type_id = None
+        else:
+            try:
+                rt_id = int(raw_rt)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "rock_type_id must be an integer")
+            if db is not None:
+                found = db.query(RockType.id).filter(RockType.id == rt_id, RockType.well_id == plug.well_id).first()
+                if found is None:
+                    raise HTTPException(404, "Rock type not found")
+            plug.rock_type_id = rt_id
 
 @router.get("/core/datasets")
 def list_core_datasets(wid: int, db: Session = Depends(get_db)):
@@ -211,7 +227,7 @@ def create_core_plug(wid: int, data: dict, db: Session = Depends(get_db)):
     )
     if not plug.plug_name:
         raise HTTPException(400, "plug_name is required")
-    _apply_plug_fields(plug, data)
+    _apply_plug_fields(plug, data, db)
     if data.get("depth_md") is None:
         raise HTTPException(400, "depth_md is required")
     existing = db.query(CorePlug).filter(
@@ -245,7 +261,7 @@ def update_core_plug(wid: int, plug_id: int, data: dict, db: Session = Depends(g
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    _apply_plug_fields(plug, data)
+    _apply_plug_fields(plug, data, db)
     db.commit()
     db.refresh(plug)
     return _plug_dict(plug)
@@ -323,11 +339,15 @@ def add_core_photo(wid: int, plug_id: int, data: dict, db: Session = Depends(get
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    path = str(data.get("file_path") or "").strip()
-    if not path:
+    raw_path = str(data.get("file_path") or "").strip()
+    if not raw_path:
         raise HTTPException(400, "file_path is required")
+    try:
+        ensure_within_dir(raw_path, ARTIFACT_DIR)
+    except ValueError:
+        raise HTTPException(400, "Invalid file_path")
     row = CorePhoto(
-        plug_id=plug.id, file_path=path, caption=str(data.get("caption") or ""),
+        plug_id=plug.id, file_path=raw_path, caption=str(data.get("caption") or ""),
         scale=str(data.get("scale") or ""), orientation=str(data.get("orientation") or ""),
         checksum=str(data.get("checksum") or ""),
     )
@@ -341,11 +361,15 @@ def add_thin_section(wid: int, plug_id: int, data: dict, db: Session = Depends(g
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    path = str(data.get("file_path") or "").strip()
-    if not path:
+    raw_path = str(data.get("file_path") or "").strip()
+    if not raw_path:
         raise HTTPException(400, "file_path is required")
+    try:
+        ensure_within_dir(raw_path, ARTIFACT_DIR)
+    except ValueError:
+        raise HTTPException(400, "Invalid file_path")
     row = ThinSection(
-        plug_id=plug.id, file_path=path, caption=str(data.get("caption") or ""),
+        plug_id=plug.id, file_path=raw_path, caption=str(data.get("caption") or ""),
         description=str(data.get("description") or ""), checksum=str(data.get("checksum") or ""),
     )
     db.add(row)
@@ -409,7 +433,7 @@ async def upload_core_photo(
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    content = await read_upload(file)
+    content = await read_upload(file, max_bytes=CORE_IMAGE_MAX)
     if not content:
         raise HTTPException(400, "Empty image")
     path, checksum = _save_core_image(wid, plug.id, file, content)
@@ -434,7 +458,7 @@ async def upload_thin_section(
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    content = await read_upload(file)
+    content = await read_upload(file, max_bytes=CORE_IMAGE_MAX)
     if not content:
         raise HTTPException(400, "Empty image")
     path, checksum = _save_core_image(wid, plug.id, file, content)
@@ -553,7 +577,7 @@ async def import_core_csv(
             "perm_klin": row.get("perm_klin"), "grain_density": row.get("grain_density"),
             "fluid_saturation": row.get("fluid_saturation"),
             "plug_type": row.get("plug_type"), "source": row.get("source"), "notes": row.get("notes"),
-        })
+        }, db)
         imported += 1
 
     if dry_run:
@@ -601,7 +625,16 @@ def create_contact(wid: int, data: dict, db: Session = Depends(get_db)):
     ctype = str(data.get("contact_type") or data.get("type") or "FWL").upper()
     if ctype not in {"FWL", "OWC", "GOC"}:
         raise HTTPException(400, "contact_type must be FWL, OWC or GOC")
-    row = Contact(well_id=wid, zone_id=data.get("zone_id"), contact_type=ctype,
+    raw_zone = data.get("zone_id")
+    zone_id = None
+    if raw_zone not in (None, ""):
+        try:
+            zone_id = int(raw_zone)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "zone_id must be an integer")
+        if db.query(Zone.id).filter(Zone.id == zone_id, Zone.well_id == wid).first() is None:
+            raise HTTPException(404, "Zone not found")
+    row = Contact(well_id=wid, zone_id=zone_id, contact_type=ctype,
                   depth=_float(data.get("depth"), "depth", True),
                   source=str(data.get("source") or ""), confidence=str(data.get("confidence") or ""))
     db.add(row)
@@ -751,6 +784,15 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
     if model_type not in {"j_function", "brooks_corey", "lambda", "thomeer", "skelt_harrison"}:
         raise HTTPException(400, "unsupported saturation-height model")
     rock_type_id = data.get("rock_type_id")
+    contact_id_raw = data.get("contact_id")
+    contact_id = None
+    if contact_id_raw not in (None, ""):
+        try:
+            contact_id = int(contact_id_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "contact_id must be an integer")
+        if db.query(Contact.id).filter(Contact.id == contact_id, Contact.well_id == wid).first() is None:
+            raise HTTPException(404, "Contact not found")
     q = (
         db.query(CapillaryPressure)
         .join(CorePlug, CapillaryPressure.plug_id == CorePlug.id)
@@ -794,7 +836,7 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
         model_type=model_type, version=version, status="draft",
         parameters_json=json.dumps(params), r2=float(r2), residual=float(ss_res),
         input_hash=hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
-        contact_id=data.get("contact_id"), created_by="api",
+        contact_id=contact_id, created_by="api",
     )
     db.add(row)
     db.commit()
@@ -833,7 +875,11 @@ def apply_saturation_height(wid: int, data: dict, db: Session = Depends(get_db))
     ).first()
     if not model:
         raise HTTPException(404, "Saturation-height model not found")
-    contact = db.query(Contact).filter(Contact.id == model.contact_id).first() if model.contact_id else None
+    contact = (
+        db.query(Contact).filter(Contact.id == model.contact_id, Contact.well_id == wid).first()
+        if model.contact_id
+        else None
+    )
     if contact is None:
         contact = db.query(Contact).filter(Contact.well_id == wid).order_by(Contact.depth.desc()).first()
     if contact is None:

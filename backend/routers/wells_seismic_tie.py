@@ -102,7 +102,9 @@ def create_seismic_tie(wid: int, data: dict, request: Request, db: Session = Dep
         seismic = np.mean(traces, axis=0)
     except HTTPException:
         raise
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not read seismic trace file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(500, f"could not read seismic trace: {exc}")
 
     try:

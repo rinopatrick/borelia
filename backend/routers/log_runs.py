@@ -11,7 +11,7 @@ import hashlib
 
 import numpy as np
 from email.utils import format_datetime, parsedate_to_datetime
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
 try:
@@ -20,6 +20,7 @@ except ImportError:
     from backend.timeutils import utcnow
 
 try:
+    from acl import require_well_access
     from database import get_db
     from deps import SafeJSONResponse
     from las_parser import CURVE_TRACKS
@@ -27,6 +28,7 @@ try:
     from semantics import apply_run_semantics
     from validation import optional_float, optional_str
 except ImportError:
+    from backend.acl import require_well_access
     from backend.database import get_db
     from backend.deps import SafeJSONResponse
     from backend.las_parser import CURVE_TRACKS
@@ -165,7 +167,7 @@ def delete_log_run(lr_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/diff")
-def diff_log_runs(req: dict, db: Session = Depends(get_db)):
+def diff_log_runs(req: dict, request: Request, db: Session = Depends(get_db)):
     """Compare two log runs and return curve, metadata, and stats differences."""
     log_run_a_id = req.get("log_run_a_id")
     log_run_b_id = req.get("log_run_b_id")
@@ -186,6 +188,8 @@ def diff_log_runs(req: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, f"Log run A not found: {log_run_a_id}")
     if not run_b:
         raise HTTPException(404, f"Log run B not found: {log_run_b_id}")
+    require_well_access(db, request, run_a.well_id)
+    require_well_access(db, request, run_b.well_id)
 
     curves_a_rows = db.query(CurveData).filter(CurveData.log_run_id == run_a.id).all()
     curves_b_rows = db.query(CurveData).filter(CurveData.log_run_id == run_b.id).all()

@@ -145,8 +145,11 @@ def get_cross_section(well_ids: str, request: Request, curve: str = "GR", db: Se
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid well_id: {x}") from exc
 
+    ids = list(dict.fromkeys(ids))
     if len(ids) < 2:
         raise HTTPException(status_code=400, detail="Provide at least two well IDs")
+    if len(ids) > 20:
+        raise HTTPException(status_code=400, detail="At most 20 wells allowed in cross-section")
 
     wells_payload = []
     global_min = None

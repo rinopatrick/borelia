@@ -110,7 +110,12 @@ def test_collab_websocket_requires_token(jwt_mode, make_well):
             ws.receive_json()
 
     token = _jwt("viewer")
-    with client.websocket_connect(f"/ws/collab/{wid}?user=u1&token={token}") as ws:
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/collab/{wid}?user=u1&token={token}") as ws:
+            ws.receive_json()
+
+    ticket = client.post("/api/users/ws-ticket", headers={"Authorization": f"Bearer {token}"}).json()["ticket"]
+    with client.websocket_connect(f"/ws/collab/{wid}?user=u1&ticket={ticket}") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "peers"
 

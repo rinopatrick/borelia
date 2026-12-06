@@ -31,7 +31,7 @@ try:
         verify_audit_export_signature_payload,
     )
     from database import engine, get_db
-    from deps import require_interpreter, require_viewer
+    from deps import require_admin, require_interpreter, require_viewer
     from models import AuditLog
     from version import __version__
 except ImportError:
@@ -42,7 +42,7 @@ except ImportError:
         verify_audit_export_signature_payload,
     )
     from backend.database import engine, get_db
-    from backend.deps import require_interpreter, require_viewer
+    from backend.deps import require_admin, require_interpreter, require_viewer
     from backend.models import AuditLog
     from backend.version import __version__
 
@@ -144,6 +144,8 @@ def export_audit_log_verification(
     db: Session = Depends(get_db),
 ):
     """Export verification report with SHA256 digest and optional detached HMAC signature."""
+    if sign:
+        require_admin(request)
     report = compute_audit_chain_report(limit, db)
     payload = {
         "generated_at": utcnow().isoformat() + "Z",

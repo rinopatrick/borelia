@@ -10,11 +10,13 @@ from sqlalchemy.orm import Session
 try:
     from acl import require_well_access
     from database import get_db
+    from deps import get_well_log_run
     from models import CurveData, LogRun, Well
     from saturation import saturation
 except ImportError:
     from backend.acl import require_well_access
     from backend.database import get_db
+    from backend.deps import get_well_log_run
     from backend.models import CurveData, LogRun, Well
     from backend.saturation import saturation
 
@@ -32,13 +34,7 @@ def petro_uncertainty(wid: int, data: dict, request: Request, db: Session = Depe
     if not db.query(Well.id).filter(Well.id == wid).first():
         raise HTTPException(404, "Well not found")
     lr_id = data.get("log_run_id")
-    run = (
-        db.query(LogRun).filter(LogRun.id == lr_id).first()
-        if lr_id
-        else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    )
-    if not run:
-        raise HTTPException(404, "No log run")
+    run = get_well_log_run(db, wid, lr_id)
     rt = _curve(db, run.id, ["RT", "RESD", "RILD", "ILD"])
     nphi = _curve(db, run.id, ["NPHI", "NPHI_LS"])
     if rt is None or nphi is None:

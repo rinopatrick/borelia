@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
+import hashlib
+import logging
 import os
+import time
 import uuid
 from threading import Lock
 
@@ -22,6 +25,8 @@ try:
     from secretstore import read_secret
 except ImportError:
     from backend.secretstore import read_secret
+
+logger = logging.getLogger("borelia.security")
 
 ROLE_RANK = {"viewer": 1, "interpreter": 2, "admin": 3}
 
@@ -119,6 +124,77 @@ def _normalize_role(role: Optional[str]) -> str:
     return r if r in ROLE_RANK else "viewer"
 
 
+def _best_role(claims: Dict[str, Any]) -> str:
+    role = claims.get("role")
+    if isinstance(role, str) and role.strip():
+        return _normalize_role(role)
+    roles = claims.get("roles")
+    if isinstance(roles, list) and roles:
+        normalized = [_normalize_role(str(r)) for r in roles if r is not None]
+        if normalized:
+            return max(normalized, key=lambda r: ROLE_RANK.get(r, 0))
+    return "viewer"
+
+
+_SECRET_FILE_CACHE: Dict[str, tuple[str, str]] = {}
+_SECRET_SYNC_LOCK = Lock()
+
+
+def sync_file_secrets(cfg: AuthConfig) -> AuthConfig:
+    """Refresh file-backed JWT secrets on disk without overwriting direct in-memory overrides."""
+    with _SECRET_SYNC_LOCK:
+        for env_name, attr in (("AUTH_JWT_SECRET_FILE", "jwt_secret"), ("AUTH_JWT_PUBLIC_KEY_FILE", "jwt_public_key")):
+            path = (os.getenv(env_name) or "").strip()
+            if not path:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    val = handle.read().strip()
+            except OSError:
+                continue
+            cached = _SECRET_FILE_CACHE.get(env_name)
+            if cached != (path, val):
+                setattr(cfg, attr, val or None)
+                _SECRET_FILE_CACHE[env_name] = (path, val)
+    return cfg
+
+
+_WS_TICKETS: Dict[str, tuple[str, str, float]] = {}
+_WS_TICKETS_LOCK = Lock()
+_MAX_WS_TICKETS = 4096
+
+
+def issue_ws_ticket(subject: str, role: str, ttl_seconds: int = 30) -> str:
+    """Issue a short-lived, single-use WebSocket handshake ticket."""
+    now = time.monotonic()
+    ticket = uuid.uuid4().hex + uuid.uuid4().hex[:8]
+    with _WS_TICKETS_LOCK:
+        expired = [k for k, (_, _, exp) in _WS_TICKETS.items() if exp <= now]
+        for k in expired:
+            _WS_TICKETS.pop(k, None)
+        if len(_WS_TICKETS) >= _MAX_WS_TICKETS:
+            oldest = sorted(_WS_TICKETS.items(), key=lambda kv: kv[1][2])[: len(_WS_TICKETS) - _MAX_WS_TICKETS + 1]
+            for k, _ in oldest:
+                _WS_TICKETS.pop(k, None)
+        _WS_TICKETS[ticket] = (subject, _normalize_role(role), now + max(1, ttl_seconds))
+    return ticket
+
+
+def consume_ws_ticket(ticket: str) -> Optional[tuple[str, str]]:
+    """Atomically consume a single-use WebSocket handshake ticket."""
+    if not ticket:
+        return None
+    now = time.monotonic()
+    with _WS_TICKETS_LOCK:
+        entry = _WS_TICKETS.pop(ticket, None)
+    if entry is None:
+        return None
+    subject, role, expires_at = entry
+    if expires_at <= now:
+        return None
+    return subject, role
+
+
 def _extract_bearer_token(request: Request) -> Optional[str]:
     auth = request.headers.get("Authorization") or ""
     if not auth.lower().startswith("bearer "):
@@ -147,7 +223,7 @@ def _decode_jwt(token: str, cfg: AuthConfig) -> Dict[str, Any]:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"jwt auth misconfigured: PyJWT missing ({e})")
 
-    options = {"verify_signature": True, "verify_exp": True}
+    options = {"verify_signature": True, "verify_exp": True, "require": ["exp"]}
     kwargs: Dict[str, Any] = {
         "algorithms": list(cfg.jwt_algorithms),
         "options": options,
@@ -162,7 +238,8 @@ def _decode_jwt(token: str, cfg: AuthConfig) -> Dict[str, Any]:
         try:
             key = _get_jwks_client(cfg.jwt_jwks_url).get_signing_key_from_jwt(token).key
         except Exception as e:
-            raise HTTPException(status_code=401, detail=f"invalid bearer token: {e}")
+            logger.debug("JWKS key resolution failed: %s", e)
+            raise HTTPException(status_code=401, detail="invalid bearer token")
     elif cfg.jwt_public_key:
         key = cfg.jwt_public_key
     elif cfg.jwt_secret:
@@ -176,41 +253,111 @@ def _decode_jwt(token: str, cfg: AuthConfig) -> Dict[str, Any]:
     try:
         return jwt.decode(token, key, **kwargs)
     except Exception as e:
-        raise HTTPException(status_code=401, detail=f"invalid bearer token: {e}")
+        logger.debug("JWT decode failed: %s", e)
+        raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
 def decode_token(token: str, cfg: AuthConfig) -> Dict[str, Any]:
     """Public wrapper used by refresh/revocation endpoints."""
     return _decode_jwt(token, cfg)
 
-def revoke_token(token: str, cfg: AuthConfig, reason: str = "logout") -> Dict[str, Any]:
-    """Persist a token's jti so later requests are rejected."""
+
+def _subject_cutoff_jti(subject: str) -> str:
+    return "sc:" + hashlib.sha256(subject.encode("utf-8")).hexdigest()[:56]
+
+
+def try_revoke_jti_atomic(jti: str, subject: str, reason: str, exp: int | float | None) -> bool:
+    """Insert a JTI revocation row atomically; return False if already revoked."""
     import datetime
+    from sqlalchemy.exc import IntegrityError
+
     try:
         from database import SessionLocal
         from models import RevokedToken
     except ImportError:
         from backend.database import SessionLocal
         from backend.models import RevokedToken
+
+    db = SessionLocal()
+    try:
+        expires_at = (
+            datetime.datetime.fromtimestamp(exp, datetime.UTC).replace(tzinfo=None)
+            if exp
+            else None
+        )
+        db.add(
+            RevokedToken(
+                jti=jti,
+                subject=str(subject or "")[:120],
+                reason=str(reason or "")[:120],
+                expires_at=expires_at,
+            )
+        )
+        db.commit()
+        return True
+    except IntegrityError:
+        db.rollback()
+        return False
+    finally:
+        db.close()
+
+
+def revoke_subject_tokens(subject: str, reason: str = "user_changed") -> None:
+    """Invalidate all tokens issued for `subject` prior to now (nanosecond cutoff)."""
+    clean_sub = (subject or "").strip()
+    if not clean_sub:
+        return
+    try:
+        from database import SessionLocal
+        from models import RevokedToken
+    except ImportError:
+        from backend.database import SessionLocal
+        from backend.models import RevokedToken
+
+    cutoff_jti = _subject_cutoff_jti(clean_sub)
+    now_ns = time.time_ns()
+    db = SessionLocal()
+    try:
+        row = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
+        if row is None:
+            row = RevokedToken(
+                jti=cutoff_jti,
+                subject=clean_sub[:120],
+                reason=f"cutoff_ns:{now_ns}",
+                expires_at=None,
+            )
+            db.add(row)
+        else:
+            prev_ns = 0
+            if (row.reason or "").startswith("cutoff_ns:"):
+                try:
+                    prev_ns = int(row.reason.split(":", 1)[1].split("|", 1)[0])
+                except ValueError:
+                    prev_ns = 0
+            row.reason = f"cutoff_ns:{max(prev_ns + 1, now_ns)}"
+        db.commit()
+    finally:
+        db.close()
+
+
+def revoke_token(token: str, cfg: AuthConfig, reason: str = "logout") -> Dict[str, Any]:
+    """Persist a token's jti so later requests are rejected."""
     claims = _decode_jwt(token, cfg)
     jti = claims.get("jti")
     if not jti:
         raise HTTPException(400, "token has no jti")
-    db = SessionLocal()
-    try:
-        existing = db.query(RevokedToken).filter(RevokedToken.jti == jti).first()
-        if existing is None:
-            exp = claims.get("exp")
-            expires_at = datetime.datetime.fromtimestamp(exp, datetime.UTC).replace(tzinfo=None) if exp else None
-            db.add(RevokedToken(jti=jti, subject=str(claims.get("sub") or ""),
-                                reason=reason, expires_at=expires_at))
-            db.commit()
-        return {"jti": jti, "subject": claims.get("sub"), "expires_at": claims.get("exp")}
-    finally:
-        db.close()
+    try_revoke_jti_atomic(str(jti), str(claims.get("sub") or ""), reason, claims.get("exp"))
+    return {"jti": jti, "subject": claims.get("sub"), "expires_at": claims.get("exp")}
 
-def is_token_revoked(jti: Optional[str]) -> bool:
-    if not jti:
+
+def is_token_revoked(
+    jti: Optional[str],
+    *,
+    subject: Optional[str] = None,
+    iat: Optional[int | float] = None,
+    iat_ns: Optional[int] = None,
+) -> bool:
+    if not jti and not subject:
         return False
     try:
         from database import SessionLocal
@@ -220,7 +367,28 @@ def is_token_revoked(jti: Optional[str]) -> bool:
         from backend.models import RevokedToken
     db = SessionLocal()
     try:
-        return db.query(RevokedToken).filter(RevokedToken.jti == jti).first() is not None
+        if jti and db.query(RevokedToken.id).filter(RevokedToken.jti == jti).first() is not None:
+            return True
+        if subject:
+            cutoff_jti = _subject_cutoff_jti(subject)
+            row = db.query(RevokedToken.reason).filter(RevokedToken.jti == cutoff_jti).first()
+            if row and str(row[0] or "").startswith("cutoff_ns:"):
+                try:
+                    cutoff_ns = int(str(row[0]).split(":", 1)[1].split("|", 1)[0])
+                except ValueError:
+                    return False
+                if iat_ns is not None:
+                    token_ns = int(iat_ns)
+                elif iat is not None:
+                    # Tokens minted without iat_ns have second-level precision; treat a token
+                    # minted strictly before the cutoff second as revoked (and within the same
+                    # second if cutoff was triggered during that second, require iat_ns).
+                    token_ns = int(float(iat) * 1_000_000_000)
+                else:
+                    token_ns = 0
+                if token_ns < cutoff_ns:
+                    return True
+        return False
     finally:
         db.close()
 
@@ -231,38 +399,41 @@ def resolve_auth_context(request: Request, cfg: AuthConfig) -> AuthContext:
     """Resolve authenticated role for current request.
 
     Header mode: trusted header fallback (compat mode).
-    JWT mode: requires valid bearer JWT; role from claims['role'] or claims['roles'][0].
+    JWT mode: requires valid bearer JWT; role from claims['role'] or highest in claims['roles'].
     """
     if cfg.mode == "jwt":
         token = _extract_bearer_token(request)
         if not token:
             raise HTTPException(status_code=401, detail="missing bearer token")
         claims = _decode_jwt(token, cfg)
-        role = claims.get("role")
-        if not role and isinstance(claims.get("roles"), list) and claims["roles"]:
-            role = claims["roles"][0]
+        typ = str(claims.get("typ") or "").strip().lower()
+        if typ not in {"", "access"}:
+            raise HTTPException(status_code=401, detail="invalid token type")
+        subject = str(claims.get("sub") or claims.get("user_id") or "").strip()
+        if not subject:
+            raise HTTPException(status_code=401, detail="token missing subject")
         return AuthContext(
-            role=_normalize_role(role),
-            subject=(claims.get("sub") or claims.get("user_id") or None),
+            role=_best_role(claims),
+            subject=subject,
             claims=claims,
             source="jwt",
         )
 
-    # In header/compat mode: if a Bearer token is present and secret is configured, decode it;
+    # In header/compat mode: if a Bearer token is present and verification material is configured, decode it;
     # otherwise fall back to trusted header.
     token = _extract_bearer_token(request)
-    if token and cfg.jwt_secret:
+    if token and (cfg.jwt_secret or cfg.jwt_public_key or cfg.jwt_jwks_url):
         try:
             claims = _decode_jwt(token, cfg)
-            role = claims.get("role")
-            if not role and isinstance(claims.get("roles"), list) and claims["roles"]:
-                role = claims["roles"][0]
-            return AuthContext(
-                role=_normalize_role(role),
-                subject=(claims.get("sub") or claims.get("user_id") or None),
-                claims=claims,
-                source="jwt",
-            )
+            typ = str(claims.get("typ") or "").strip().lower()
+            subject = str(claims.get("sub") or claims.get("user_id") or "").strip()
+            if typ in {"", "access"} and subject:
+                return AuthContext(
+                    role=_best_role(claims),
+                    subject=subject,
+                    claims=claims,
+                    source="jwt",
+                )
         except Exception:
             pass
 
@@ -309,6 +480,7 @@ def create_access_token(
         "sub": subject,
         "role": _normalize_role(role),
         "iat": int(now.timestamp()),
+        "iat_ns": time.time_ns(),
         "exp": int(exp.timestamp()),
         "jti": uuid.uuid4().hex,
         "typ": token_type,

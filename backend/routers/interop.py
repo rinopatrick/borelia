@@ -6,15 +6,31 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 try:
-    from acl import require_project_access, require_well_access
+    from acl import (
+        can_access_well,
+        request_role,
+        request_subject,
+        require_project_access,
+        require_well_access,
+    )
     from database import get_db
+    from deps import require_admin
     import interop
     from models import Well
+    from well_state import get_well_lock as _get_well_lock
 except ImportError:
-    from backend.acl import require_project_access, require_well_access
+    from backend.acl import (
+        can_access_well,
+        request_role,
+        request_subject,
+        require_project_access,
+        require_well_access,
+    )
     from backend.database import get_db
+    from backend.deps import require_admin
     from backend import interop
     from backend.models import Well
+    from backend.well_state import get_well_lock as _get_well_lock
 
 router = APIRouter(prefix="/api/interop", tags=["interop"])
 
@@ -42,11 +58,11 @@ def _config_summary() -> dict:
     return {"witsml": witsml, "osdu": osdu}
 
 @router.get("/config")
-def config():
+def config(_role: str = Depends(require_admin)):
     return _config_summary()
 
 @router.post("/witsml/test")
-def witsml_test():
+def witsml_test(_role: str = Depends(require_admin)):
     try:
         return interop.witsml_test()
     except RuntimeError as exc:
@@ -56,6 +72,7 @@ def witsml_test():
 
 @router.post("/witsml/pull")
 def witsml_pull(
+    request: Request,
     project_id: int = Query(...),
     object_type: str = Query("well"),
     name: str = Query(""),
@@ -63,9 +80,19 @@ def witsml_pull(
     import_curves: bool = Query(True),
     db: Session = Depends(get_db),
 ):
+    require_project_access(db, request, project_id, write=True)
     kind = (object_type or "well").lower()
     if kind not in {"well", "log", "both"}:
         raise HTTPException(400, "object_type must be well, log or both")
+    role = request_role(request)
+    subject = request_subject(request)
+    if well_id is not None:
+        target_well = db.query(Well).filter(Well.id == well_id, Well.project_id == project_id).first()
+        if not target_well:
+            raise HTTPException(404, "Well not found in project")
+        require_well_access(db, request, well_id, write=True)
+        if role != "admin" and _get_well_lock(well_id).get("locked", False):
+            raise HTTPException(423, "well is locked by approved snapshot")
     report = {"witsml_version": "1.4.1.1", "wells": [], "logs": []}
     try:
         if kind in {"well", "both"}:
@@ -81,18 +108,25 @@ def witsml_pull(
             by_name = {w["name"]: w["id"] for w in report["wells"]}
             for log in logs:
                 if well_id is not None:
-                    well = db.query(Well).filter(Well.id == well_id).first()
+                    well = db.query(Well).filter(Well.id == well_id, Well.project_id == project_id).first()
                 else:
                     wid = by_name.get(log.get("well_name") or "")
                     if wid is None and name:
-                        found = db.query(Well).filter(Well.name == name).first()
+                        found = db.query(Well).filter(Well.name == name, Well.project_id == project_id).first()
                         wid = found.id if found else None
-                    well = db.query(Well).filter(Well.id == wid).first() if wid else None
+                    well = db.query(Well).filter(Well.id == wid, Well.project_id == project_id).first() if wid else None
                 if well is None:
                     report["logs"].append({"name": log["name"], "status": "well_not_found"})
                     continue
+                if not can_access_well(db, well.id, subject, role, write=True):
+                    raise HTTPException(403, "Project or well access denied")
+                if role != "admin" and _get_well_lock(well.id).get("locked", False):
+                    raise HTTPException(423, "well is locked by approved snapshot")
                 report["logs"].extend(interop.import_witsml_logs(db, well, [log], import_curves))
             db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except RuntimeError as exc:
         raise _config_or_transport_error(exc, db)
     except ValueError as exc:
@@ -104,7 +138,7 @@ def witsml_pull(
     return report
 
 @router.post("/osdu/test")
-def osdu_test():
+def osdu_test(_role: str = Depends(require_admin)):
     try:
         return interop.osdu_test()
     except RuntimeError as exc:
@@ -130,6 +164,8 @@ def osdu_pull(request: Request, project_id: int = Query(...), limit: int = Query
 def osdu_pull_logs(request: Request, well_id: int = Query(...), wellbore_id: str | None = Query(None),
                    limit: int = Query(100), db: Session = Depends(get_db)):
     require_well_access(db, request, well_id, write=True)
+    if request_role(request) != "admin" and _get_well_lock(well_id).get("locked", False):
+        raise HTTPException(423, "well is locked by approved snapshot")
     well = db.query(Well).filter(Well.id == well_id).first()
     if not well:
         raise HTTPException(404, "Well not found")
@@ -145,7 +181,8 @@ def osdu_pull_logs(request: Request, well_id: int = Query(...), wellbore_id: str
         raise HTTPException(400, str(exc))
 
 @router.post("/osdu/push/wells/{wid}")
-def osdu_push_well(wid: int, db: Session = Depends(get_db)):
+def osdu_push_well(wid: int, request: Request, db: Session = Depends(get_db)):
+    require_well_access(db, request, wid, write=True)
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")

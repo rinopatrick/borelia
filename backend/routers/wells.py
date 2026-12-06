@@ -39,7 +39,7 @@ try:
     from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from audit import log_audit as _log_audit
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
+    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
     from jobs import (
         register_handler as _register_handler,
@@ -96,7 +96,7 @@ except ImportError:
     from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from backend.audit import log_audit as _log_audit
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
     from backend.jobs import (
         register_handler as _register_handler,
@@ -656,8 +656,8 @@ def template_lock_status(wid: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{wid}/template-lock")
-def lock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
-    actor = (data or {}).get("actor", _role)
+def lock_template(wid: int, request: Request, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
+    actor = request_subject(request) or _role
     reason = (data or {}).get("reason", "Template QA signed")
     payload, signature = _snapshot_template_signature(db, wid)
 
@@ -677,8 +677,8 @@ def lock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _r
 
 
 @router.post("/{wid}/template-unlock")
-def unlock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_admin)):
-    actor = (data or {}).get("actor", _role)
+def unlock_template(wid: int, request: Request, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_admin)):
+    actor = request_subject(request) or _role
     cleared = _default_template_lock()
     _set_template_lock(wid, cleared)
     _log_audit(db, "template_unlock", "well", entity_id=wid, well_id=wid, details=f"unlocked_by={actor}")
@@ -686,8 +686,8 @@ def unlock_template(wid: int, data: dict = None, db: Session = Depends(get_db), 
 
 
 @router.post("/{wid}/unlock")
-def unlock_well(wid: int, data: dict = None, _role: str = Depends(require_admin)):
-    actor = (data or {}).get("actor", _role)
+def unlock_well(wid: int, request: Request, data: dict = None, _role: str = Depends(require_admin)):
+    actor = request_subject(request) or _role
     _set_well_lock(wid, False, actor=actor, snapshot_id=None)
     return _get_well_lock(wid)
 
@@ -705,10 +705,11 @@ def get_snapshot(wid: int, snapshot_id: str):
 def approve_snapshot(
     wid: int,
     snapshot_id: str,
+    request: Request,
     data: dict = None,
     _role: str = Depends(require_interpreter),
 ):
-    actor = (data or {}).get("approved_by", _role)
+    actor = request_subject(request) or _role
     expected_version = (data or {}).get("expected_version")
 
     def _approve(snaps):
@@ -1020,10 +1021,7 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
     Uses RT/RESD curve values mapped to a blue-white-red color scale.
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     curve_name = data.get("curve", "RT")
     n_bins = max(4, min(int(data.get("n_bins", 72)), 360))  # angular bins around borehole

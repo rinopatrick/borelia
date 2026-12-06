@@ -6,6 +6,7 @@ import numpy as np
 import io
 import csv
 import math
+from xml.sax.saxutils import escape as _xml_escape
 
 try:
     from timeutils import utcnow
@@ -14,9 +15,11 @@ except ImportError:
 
 try:
     from database import get_db
+    from http_utils import csv_safe_cell, sanitize_filename
     from models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
 except ImportError:
     from backend.database import get_db
+    from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
 
 router = APIRouter(prefix="/api/wells/{wid}", tags=["zonation"])
@@ -386,23 +389,24 @@ def zone_report_csv(wid: int, db: Session = Depends(get_db)):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Well", well.name if well else f"Well_{wid}", "", ""])
-    writer.writerow(["UWI", well.uwi if well else "", "", ""])
+    writer.writerow(["Well", csv_safe_cell(well.name if well else f"Well_{wid}"), "", ""])
+    writer.writerow(["UWI", csv_safe_cell(well.uwi if well else ""), "", ""])
     writer.writerow([])
     writer.writerow(["Zone", "Top Depth", "Base Depth", "Gross (ft)"])
     total_gross = 0
     for z in zones:
         gross = abs(z.bottom_depth - z.top_depth)
         total_gross += gross
-        writer.writerow([z.name, f"{z.top_depth:.1f}", f"{z.bottom_depth:.1f}", f"{gross:.1f}"])
+        writer.writerow([csv_safe_cell(z.name), f"{z.top_depth:.1f}", f"{z.bottom_depth:.1f}", f"{gross:.1f}"])
     writer.writerow([])
     writer.writerow(["TOTAL", "", "", f"{total_gross:.1f}"])
 
     output.seek(0)
+    fname = sanitize_filename(f"zone_report_well_{wid}.csv")
     return StreamingResponse(
         io.BytesIO(output.getvalue().encode()),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=zone_report_well_{wid}.csv"},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
@@ -424,9 +428,9 @@ def zone_report_pdf(wid: int, db: Session = Depends(get_db)):
     elements = []
 
     # Header
-    elements.append(Paragraph(f"Zone Report — {well.name if well else f'Well {wid}'}", styles["Title"]))
+    elements.append(Paragraph(f"Zone Report — {_xml_escape(str(well.name if well else f'Well {wid}'))}", styles["Title"]))
     if well and well.uwi:
-        elements.append(Paragraph(f"UWI: {well.uwi}", styles["Normal"]))
+        elements.append(Paragraph(f"UWI: {_xml_escape(str(well.uwi))}", styles["Normal"]))
     elements.append(Paragraph(f"Generated: {utcnow().strftime('%Y-%m-%d %H:%M UTC')}", styles["Normal"]))
     elements.append(Spacer(1, 10*mm))
 

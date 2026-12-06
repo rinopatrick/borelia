@@ -113,7 +113,7 @@ jobs:
 
       - name: Signed manifest gate
         run: |
-          curl -sf "http://127.0.0.1:8000/api/ops/security-evidence/manifest?sign=true" > /tmp/manifest.json
+          curl -sf -H "X-User-Role: admin" "http://127.0.0.1:8000/api/ops/security-evidence/manifest?sign=true" > /tmp/manifest.json
           python - <<'PY'
           import json
           p = json.load(open('/tmp/manifest.json', 'r', encoding='utf-8'))

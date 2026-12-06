@@ -18,7 +18,7 @@ import urllib.request
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -32,7 +32,8 @@ except ImportError:
 try:
     from audit import resolve_audit_export_signing_key, verify_audit_export_signature_payload
     from database import get_db
-    from deps import require_interpreter, require_viewer
+    from deps import require_admin, require_interpreter, require_viewer
+    from http_utils import safe_urlopen
     from observability import OBS_METRICS, OBS_METRICS_LOCK, refresh_metrics
     from validation import canonical_json
     from secretstore import read_secret
@@ -41,7 +42,8 @@ try:
 except ImportError:
     from backend.audit import resolve_audit_export_signing_key, verify_audit_export_signature_payload
     from backend.database import get_db
-    from backend.deps import require_interpreter, require_viewer
+    from backend.deps import require_admin, require_interpreter, require_viewer
+    from backend.http_utils import safe_urlopen
     from backend.observability import OBS_METRICS, OBS_METRICS_LOCK, refresh_metrics
     from backend.validation import canonical_json
     from backend.secretstore import read_secret
@@ -636,7 +638,7 @@ def ops_metrics_recent(
     limit: int = 20,
     status_min: int = 0,
     path_contains: str | None = None,
-    _role: str = Depends(require_viewer),
+    _role: str = Depends(require_admin),
 ):
     """Return recent request events captured by in-process metrics middleware."""
     refresh_metrics()
@@ -1040,7 +1042,7 @@ def ops_otel_status(_role: str = Depends(require_viewer)):
 @router.get("/evidence-status", response_model=OpsEvidenceStatusResponse)
 def ops_evidence_status(
     probe: bool = Query(default=False, description="When true, perform live HTTP reachability probes for dashboard/trace URLs"),
-    _role: str = Depends(require_viewer),
+    _role: str = Depends(require_admin),
 ):
     dashboard_url = (os.getenv("OPS_DASHBOARD_URL") or "").strip()
     alert_target = (os.getenv("OPS_ALERT_TARGET") or "").strip()
@@ -1058,7 +1060,7 @@ def ops_evidence_status(
             return None
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            with safe_urlopen(req, timeout=2.5) as resp:
                 return int(getattr(resp, "status", 0) or 0) < 500
         except urllib.error.HTTPError as e:
             return int(getattr(e, "code", 0) or 0) < 500
@@ -1125,7 +1127,7 @@ def ops_security_posture_status(_role: str = Depends(require_viewer)):
 
 
 @router.get("/security-evidence-status", response_model=OpsSecurityEvidenceStatusResponse)
-def ops_security_evidence_status(_role: str = Depends(require_viewer)):
+def ops_security_evidence_status(_role: str = Depends(require_admin)):
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
 
     def _resolve_paths(base_dir: str):
@@ -1218,7 +1220,7 @@ def ops_security_evidence_status(_role: str = Depends(require_viewer)):
 
 
 @router.get("/security-evidence/manifest", response_model=OpsSecurityEvidenceManifestResponse)
-def ops_security_evidence_manifest(sign: bool = False, kid: str | None = None, _role: str = Depends(require_viewer)):
+def ops_security_evidence_manifest(sign: bool = False, kid: str | None = None, _role: str = Depends(require_admin)):
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
 
     report_path = os.path.join(artifact_dir, "report.json")
@@ -1465,11 +1467,14 @@ def ops_summary(db: Session = Depends(get_db), _role: str = Depends(require_view
     },
 )
 def ops_contracts(
+    request: Request,
     sign: bool = False,
     kid: str | None = None,
     _role: str = Depends(require_viewer),
 ):
     """Machine-readable contract/version registry for ops and audit APIs."""
+    if sign:
+        require_admin(request)
     digest_payload = _ops_contracts_payload()
     canonical = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

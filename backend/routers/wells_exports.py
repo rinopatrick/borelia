@@ -40,6 +40,7 @@ try:
     from audit import log_audit as _log_audit
     from database import SessionLocal, get_db
     from deps import SafeJSONResponse, require_admin, require_interpreter
+    from http_utils import csv_safe_cell, sanitize_filename
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
     from jobs import (
         register_handler as _register_handler,
@@ -97,6 +98,7 @@ except ImportError:
     from backend.audit import log_audit as _log_audit
     from backend.database import SessionLocal, get_db
     from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
     from backend.jobs import (
         register_handler as _register_handler,
@@ -221,10 +223,11 @@ def delivery_bundle(wid: int, db: Session = Depends(get_db)):
         zf.writestr("manifest.json", json.dumps(manifest, indent=2, default=str))
 
     mem.seek(0)
+    fname = sanitize_filename(f"{well.name or 'well'}_delivery_bundle.zip", default="delivery_bundle.zip")
     return StreamingResponse(
         mem,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{well.name}_delivery_bundle.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
@@ -285,21 +288,22 @@ def export_tops_petrel(wid: int, db: Session = Depends(get_db)):
     for t in tops:
         depth_val = t.depth if t.depth is not None else t.top_depth
         writer.writerow([
-            well.name or "",
-            well.uwi or "",
-            t.formation_name or "",
-            depth_val if depth_val is not None else "",
-            depth_val if depth_val is not None else "",
+            csv_safe_cell(well.name or ""),
+            csv_safe_cell(well.uwi or ""),
+            csv_safe_cell(t.formation_name or ""),
+            csv_safe_cell(depth_val) if depth_val is not None else "",
+            csv_safe_cell(depth_val) if depth_val is not None else "",
             "",
             "",
-            well.latitude if well.latitude is not None else "",
-            well.longitude if well.longitude is not None else "",
-            t.notes or "",
+            csv_safe_cell(well.latitude) if well.latitude is not None else "",
+            csv_safe_cell(well.longitude) if well.longitude is not None else "",
+            csv_safe_cell(t.notes or ""),
         ])
 
     csv_text = out.getvalue()
     out.close()
-    headers = {"Content-Disposition": f'attachment; filename="well_{wid}_tops_petrel.csv"'}
+    fname = sanitize_filename(f"well_{wid}_tops_petrel.csv")
+    headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(iter([csv_text]), media_type="text/csv", headers=headers)
 
 
@@ -362,7 +366,8 @@ def export_las(wid: int, db: Session = Depends(get_db)):
                 row.append(f"{v:12.4f}")
         las += "  ".join(row) + "\n"
 
-    headers = {"Content-Disposition": f'attachment; filename="{well.name}.las"'}
+    fname = sanitize_filename(f"{well.name or 'well'}.las", default="well.las")
+    headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(iter([las]), media_type="text/plain", headers=headers)
 
 
@@ -418,27 +423,36 @@ def export_client_bundle(wid: int, db: Session = Depends(get_db)):
                             v = curve_arrays.get(c.mnemonic, [])
                             vals.append(f"{v[i]:>10.4f}" if i < len(v) else "   -999.25")
                     las_lines.append(" ".join(vals))
-            zf.writestr(f"{well.name}.las", "\n".join(las_lines))
+            las_entry = f"{sanitize_filename(well.name or 'well', default='well')}.las"
+            zf.writestr(las_entry, "\n".join(las_lines))
 
         # 2. Tops CSV
         if tops:
-            # Header and values must match the model: FormationTop has
-            # formation_name (no 'name'), and the old header repeated the same
-            # value in two columns.
-            tops_csv = "depth,formation_name,color,lithology\n"
+            tops_out = io.StringIO()
+            tops_writer = csv.writer(tops_out)
+            tops_writer.writerow(["depth", "formation_name", "color", "lithology"])
             for t in tops:
-                tops_csv += f"{t.depth},{t.formation_name or ''},{t.color or ''},{t.lithology or ''}\n"
-            zf.writestr("tops.csv", tops_csv)
+                tops_writer.writerow([
+                    csv_safe_cell(t.depth),
+                    csv_safe_cell(t.formation_name or ""),
+                    csv_safe_cell(t.color or ""),
+                    csv_safe_cell(t.lithology or ""),
+                ])
+            zf.writestr("tops.csv", tops_out.getvalue())
 
         # 3. Zones CSV
         if zones:
-            # Zone stores name/top/bottom/color only. The previous header declared
-            # sw_avg, vsh_avg, phie_avg and ntg, which are not columns — they are
-            # computed from the curves, and /zonation-report already exports them.
-            zones_csv = "name,top_depth,bottom_depth,color\n"
+            zones_out = io.StringIO()
+            zones_writer = csv.writer(zones_out)
+            zones_writer.writerow(["name", "top_depth", "bottom_depth", "color"])
             for z in zones:
-                zones_csv += f"{z.name or ''},{z.top_depth},{z.bottom_depth},{z.color or ''}\n"
-            zf.writestr("zones.csv", zones_csv)
+                zones_writer.writerow([
+                    csv_safe_cell(z.name or ""),
+                    csv_safe_cell(z.top_depth),
+                    csv_safe_cell(z.bottom_depth),
+                    csv_safe_cell(z.color or ""),
+                ])
+            zf.writestr("zones.csv", zones_out.getvalue())
 
         # 4. Petro params JSON
         if params:
@@ -458,6 +472,7 @@ def export_client_bundle(wid: int, db: Session = Depends(get_db)):
         zf.writestr("report.md", report)
 
     buf.seek(0)
+    bundle_fname = sanitize_filename(f"{well.name or 'well'}_bundle.zip", default="well_bundle.zip")
     return StreamingResponse(buf, media_type="application/zip", headers={
-        "Content-Disposition": f"attachment; filename={well.name}_bundle.zip"
+        "Content-Disposition": f'attachment; filename="{bundle_fname}"'
     })

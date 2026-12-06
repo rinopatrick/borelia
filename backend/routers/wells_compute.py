@@ -39,7 +39,7 @@ try:
     from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from audit import log_audit as _log_audit
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
+    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
     from jobs import (
         register_handler as _register_handler,
@@ -98,7 +98,7 @@ except ImportError:
     from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from backend.audit import log_audit as _log_audit
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
     from backend.jobs import (
         register_handler as _register_handler,
@@ -193,10 +193,12 @@ def auto_depth_match(wid: int, data: dict, db: Session = Depends(get_db)):
     run_b_raw = data.get("run_b")
     if run_a_raw is None or run_b_raw is None:
         raise HTTPException(400, "run_a and run_b are required")
-    run_a = int(run_a_raw)
-    run_b = int(run_b_raw)
+    run_a_lr = get_well_log_run(db, wid, run_a_raw)
+    run_b_lr = get_well_log_run(db, wid, run_b_raw)
+    run_a = run_a_lr.id
+    run_b = run_b_lr.id
     mnemonic = data.get("mnemonic", "GR")
-    max_shift = float(data.get("max_shift", 50))
+    max_shift = max(0.0, min(abs(float(data.get("max_shift", 50))), 500.0))
 
     cd_a = db.query(CurveData).filter(CurveData.log_run_id == run_a, CurveData.mnemonic == mnemonic).first()
     cd_b = db.query(CurveData).filter(CurveData.log_run_id == run_b, CurveData.mnemonic == mnemonic).first()
@@ -214,7 +216,7 @@ def auto_depth_match(wid: int, data: dict, db: Session = Depends(get_db)):
     b_dept = np.frombuffer(dept_b_cd.data_binary, dtype=np.float64).copy()
 
     # Interpolate both onto common grid
-    step = float(db.query(LogRun).filter(LogRun.id == run_a).first().step or 0.5)
+    step = float(run_a_lr.step or 0.5)
     d_min = max(a_dept[0], b_dept[0])
     d_max = min(a_dept[-1], b_dept[-1])
     if d_max <= d_min:
@@ -268,9 +270,7 @@ def auto_pick_tops(wid: int, data: dict, db: Session = Depends(get_db), _role: s
     min_gap = float(data.get("min_gap", 20))  # minimum depth gap between picks (ft)
 
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run found")
+    lr = get_well_log_run(db, wid, lr_id)
 
     cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == curve).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -354,9 +354,7 @@ def strat_normalize(wid: int, data: dict, db: Session = Depends(get_db)):
     ref_depth = top.depth
 
     # Get curve data
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == mnemonic).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -657,6 +655,10 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     output_name = str(data.get("output_name", "")).strip().upper()
     if not expression or not output_name:
         raise HTTPException(400, "expression and output_name are required")
+    if output_name in {"DEPT", "DEPTH"}:
+        raise HTTPException(400, "Cannot overwrite depth curve")
+    if len(expression) > 500:
+        raise HTTPException(400, "Expression exceeds 500 character limit")
 
     lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
     if not lr:
@@ -676,6 +678,12 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     }
     tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expression)
 
+    def _safe_pow(a, b):
+        b_arr = np.asarray(b, dtype=np.float64)
+        if np.any(~np.isfinite(b_arr)) or np.any(np.abs(b_arr) > 100.0):
+            raise ValueError("exponent magnitude exceeds limit (100)")
+        return np.power(a, b)
+
     safe_ns = {
         "np": np,
         "sqrt": np.sqrt,
@@ -691,7 +699,7 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
         "arccos": np.arccos,
         "arctan": np.arctan,
         "exp": np.exp,
-        "power": np.power,
+        "power": _safe_pow,
         "minimum": np.minimum,
         "maximum": np.maximum,
     }
@@ -713,12 +721,14 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     def _safe_eval(expr: str):
         """Evaluate arithmetic, curve names and the allow-listed numpy calls."""
         tree = _ast.parse(expr, mode="eval")
+        if sum(1 for _ in _ast.walk(tree)) > 100:
+            raise ValueError("expression exceeds AST complexity limit")
         binops = {
             _ast.Add: lambda a, b: a + b,
             _ast.Sub: lambda a, b: a - b,
             _ast.Mult: lambda a, b: a * b,
             _ast.Div: lambda a, b: a / b,
-            _ast.Pow: lambda a, b: a ** b,
+            _ast.Pow: _safe_pow,
             _ast.Mod: lambda a, b: a % b,
         }
 
@@ -806,10 +816,7 @@ def compute_dual_water(wid: int, data: dict, db: Session = Depends(get_db)):
     Simplified: Sw_dw = Sw_archie * correction_factor
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     dept, by_name = _semantic_curves(db, lr)
     n = len(dept)
@@ -897,10 +904,7 @@ def compute_vcl_models(wid: int, data: dict, db: Session = Depends(get_db)):
     Models: larionov_tertiary, larionov_old, clavier, steiber, linear_igr
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     dept, by_name = _semantic_curves(db, lr)
     gr = _first_curve(by_name, ["GR", "SGR", "CGR"])
@@ -965,10 +969,7 @@ def compute_vcl_models(wid: int, data: dict, db: Session = Depends(get_db)):
 def classify_lithology(wid: int, data: dict, db: Session = Depends(get_db)):
     """Automated lithology classification from GR with optional RHOB/NPHI crossplot criteria."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     method = str(data.get("method", "gr_rhob_nphi")).strip().lower()
     if method not in {"gr_only", "gr_rhob_nphi", "crossplot"}:
@@ -1575,10 +1576,7 @@ def core_calibration(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "core_depth and core_phi required")
 
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     log_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == log_curve).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()

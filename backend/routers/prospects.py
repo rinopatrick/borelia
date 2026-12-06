@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -10,6 +12,7 @@ from sqlalchemy.orm import Session
 try:
     from acl import require_project_access
     from database import get_db
+    from http_utils import csv_safe_cell, sanitize_filename
     from models import Project, Prospect, ProspectPortfolio, SeismicLine, SeismicSurface
     from portfolio import build_portfolio
     from volumetrics import calculate_prospect
@@ -18,6 +21,7 @@ try:
 except ImportError:
     from backend.acl import require_project_access
     from backend.database import get_db
+    from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.models import Project, Prospect, ProspectPortfolio, SeismicLine, SeismicSurface
     from backend.portfolio import build_portfolio
     from backend.volumetrics import calculate_prospect
@@ -169,15 +173,17 @@ def export_prospect_portfolio(pid: int, portfolio_id: int, request: Request, db:
     if not item:
         raise HTTPException(404, "Portfolio not found")
     payload = _portfolio_serialized(item)
-    lines = ["rank,name,fluid_type,chance,boe_p90,boe_p50,boe_p10,net_revenue,emv"]
+    out = io.StringIO()
+    writer = csv.writer(out)
+    cols = ("rank", "name", "fluid_type", "chance", "boe_p90", "boe_p50", "boe_p10", "net_revenue", "emv")
+    writer.writerow(cols)
     for prospect in payload["result"].get("prospects", []):
-        lines.append(",".join(str(prospect.get(key, "")) for key in (
-            "rank", "name", "fluid_type", "chance", "boe_p90", "boe_p50", "boe_p10", "net_revenue", "emv"
-        )))
+        writer.writerow([csv_safe_cell(prospect.get(key, "")) for key in cols])
+    fname = sanitize_filename(f"portfolio_{item.id}.csv")
     return Response(
-        "\n".join(lines),
+        out.getvalue(),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="portfolio_{item.id}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 

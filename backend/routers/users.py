@@ -9,28 +9,32 @@ from sqlalchemy.orm import Session
 try:
     from database import get_db
     from deps import require_admin, require_viewer
-    from http_utils import client_ip
+    from http_utils import client_ip, request_subject
     from models import User
     from passwords import hash_secret, needs_rehash, verify_secret
     from ratelimit import (
-        check_login_allowed, clear_login_failures, record_login_failure,
+        auth_ip_limit, auth_ip_window_seconds, check_login_allowed,
+        clear_login_failures, hit, record_login_failure,
     )
     from security import (
         AuthConfig, create_access_token, create_refresh_token, decode_token,
-        is_token_revoked, revoke_token,
+        is_token_revoked, issue_ws_ticket, revoke_subject_tokens, revoke_token,
+        try_revoke_jti_atomic,
     )
 except ImportError:
     from backend.database import get_db
     from backend.deps import require_admin, require_viewer
-    from backend.http_utils import client_ip
+    from backend.http_utils import client_ip, request_subject
     from backend.models import User
     from backend.passwords import hash_secret, needs_rehash, verify_secret
     from backend.ratelimit import (
-        check_login_allowed, clear_login_failures, record_login_failure,
+        auth_ip_limit, auth_ip_window_seconds, check_login_allowed,
+        clear_login_failures, hit, record_login_failure,
     )
     from backend.security import (
         AuthConfig, create_access_token, create_refresh_token, decode_token,
-        is_token_revoked, revoke_token,
+        is_token_revoked, issue_ws_ticket, revoke_subject_tokens, revoke_token,
+        try_revoke_jti_atomic,
     )
 
 VALID_ROLES = {"viewer", "interpreter", "admin"}
@@ -58,12 +62,19 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 
 
 @router.post("/refresh")
-def refresh_user_token(data: dict, db: Session = Depends(get_db)):
+def refresh_user_token(data: dict, request: Request, db: Session = Depends(get_db)):
     """Exchange a valid refresh token for a new access/refresh pair.
 
-    The old refresh token is revoked (rotation). Refresh tokens are public-path
-    requests but still signature- and expiry-verified.
+    The old refresh token is revoked atomically (rotation). Reuse of a revoked
+    refresh token invalidates the subject's active tokens.
     """
+    retry_after = hit(f"refresh-ip:{client_ip(request)}", auth_ip_limit(), auth_ip_window_seconds())
+    if retry_after:
+        raise HTTPException(
+            429,
+            "too many refresh attempts",
+            headers={"Retry-After": str(retry_after)},
+        )
     raw = (data.get("refresh_token") or "").strip()
     if not raw:
         raise HTTPException(400, "refresh_token required")
@@ -74,13 +85,18 @@ def refresh_user_token(data: dict, db: Session = Depends(get_db)):
         raise HTTPException(401, exc.detail)
     if claims.get("typ") != "refresh":
         raise HTTPException(401, "not a refresh token")
-    if is_token_revoked(claims.get("jti")):
+    jti = claims.get("jti")
+    username = str(claims.get("sub") or "").strip()
+    if not jti or not username:
+        raise HTTPException(401, "invalid refresh token")
+    if is_token_revoked(None, subject=username, iat=claims.get("iat"), iat_ns=claims.get("iat_ns")):
         raise HTTPException(401, "refresh token revoked")
-    username = claims.get("sub")
+    if not try_revoke_jti_atomic(str(jti), username, "refresh_rotation", claims.get("exp")):
+        revoke_subject_tokens(username, "refresh_reuse")
+        raise HTTPException(401, "refresh token revoked")
     user = db.query(User).filter(User.username == username).first()
     if not user:
         raise HTTPException(401, "user no longer exists")
-    revoke_token(raw, cfg, "refresh_rotation")
     return {
         "access_token": create_access_token(subject=user.username, role=user.role, cfg=cfg),
         "refresh_token": create_refresh_token(subject=user.username, role=user.role, cfg=cfg),
@@ -90,6 +106,12 @@ def refresh_user_token(data: dict, db: Session = Depends(get_db)):
         "username": user.username,
         "role": user.role,
     }
+
+@router.post("/ws-ticket")
+def create_ws_ticket(request: Request, role: str = Depends(require_viewer)):
+    """Issue a short-lived single-use ticket for WebSocket authentication."""
+    subject = request_subject(request)
+    return {"ticket": issue_ws_ticket(subject, role, ttl_seconds=30), "expires_in": 30}
 
 @router.post("/revoke")
 def revoke_user_token(data: dict, _role: str = Depends(require_viewer)):
@@ -147,11 +169,17 @@ def update_user(uid: int, data: dict, db: Session = Depends(get_db), _role: str 
     u = db.query(User).filter(User.id == uid).first()
     if not u:
         raise HTTPException(404, "User not found")
+    role_changed = False
     if "display_name" in data:
         u.display_name = data["display_name"]
     if "role" in data:
-        u.role = _valid_role(data["role"])
+        new_role = _valid_role(data["role"])
+        if new_role != u.role:
+            role_changed = True
+        u.role = new_role
     db.commit()
+    if role_changed:
+        revoke_subject_tokens(u.username, "role_changed")
     return {"id": u.id, "username": u.username, "role": u.role}
 
 
@@ -164,6 +192,7 @@ def rotate_user_token(uid: int, db: Session = Depends(get_db), _role: str = Depe
     token = secrets.token_urlsafe(32)
     _set_secret(user, token)
     db.commit()
+    revoke_subject_tokens(user.username, "token_rotated")
     return {"id": user.id, "username": user.username, "token": token}
 
 
@@ -172,8 +201,10 @@ def delete_user(uid: int, db: Session = Depends(get_db), _role: str = Depends(re
     u = db.query(User).filter(User.id == uid).first()
     if not u:
         raise HTTPException(404, "User not found")
+    username = u.username
     db.delete(u)
     db.commit()
+    revoke_subject_tokens(username, "user_deleted")
 
 
 @router.post("/token")

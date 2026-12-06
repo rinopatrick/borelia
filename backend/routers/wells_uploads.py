@@ -48,7 +48,7 @@ try:
     )
     from las_parser import LASParser
     from semantics import apply_run_semantics
-    from uploads import read_upload
+    from uploads import max_bulk_upload_bytes, read_upload
     from models import (
         Annotation,
         CompletionData,
@@ -105,7 +105,7 @@ except ImportError:
     )
     from backend.las_parser import LASParser
     from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
+    from backend.uploads import max_bulk_upload_bytes, read_upload
     from backend.models import (
         WellMember,
         Annotation,
@@ -342,17 +342,30 @@ async def upload_lis(wid: int, file: UploadFile = File(...), db: Session = Depen
     }
 
 
+MAX_BULK_FILES = 50
+
+
 @router.post("/{wid}/bulk-upload")
 async def bulk_upload_las(wid: int, files: list[UploadFile] = File(...), db: Session = Depends(get_db)):
     """Upload multiple LAS files to a well."""
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
+    if len(files) > MAX_BULK_FILES:
+        raise HTTPException(400, f"At most {MAX_BULK_FILES} files per bulk upload")
+    bulk_limit = max_bulk_upload_bytes()
+    total_bytes = 0
     results = []
     next_run = len(well.log_runs) + 1
     for file in files:
         try:
-            content = await read_upload(file)
+            remaining = bulk_limit - total_bytes
+            if remaining <= 0:
+                raise HTTPException(413, f"bulk upload exceeds the {bulk_limit} byte limit")
+            content = await read_upload(file, max_bytes=remaining)
+            total_bytes += len(content)
+            if total_bytes > bulk_limit:
+                raise HTTPException(413, f"bulk upload exceeds the {bulk_limit} byte limit")
             if len(content) == 0:
                 results.append({"filename": file.filename, "status": "skipped", "reason": "size"})
                 continue
@@ -384,6 +397,9 @@ async def bulk_upload_las(wid: int, files: list[UploadFile] = File(...), db: Ses
             db.commit()
             next_run += 1
             results.append({"filename": file.filename, "status": "ok", "log_run_id": lr.id, "curves": len(las.curves), "points": len(las.depth)})
+        except HTTPException:
+            db.rollback()
+            raise
         except Exception as e:
             db.rollback()
             results.append({"filename": file.filename, "status": "error", "reason": type(e).__name__})

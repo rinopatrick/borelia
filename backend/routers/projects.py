@@ -16,9 +16,18 @@ from sqlalchemy.orm import Session
 from starlette.responses import StreamingResponse
 
 try:
-    from acl import MEMBER_ROLES, membership_role, request_role, request_subject, visible_project_ids
+    from acl import (
+        MEMBER_ROLES,
+        can_access_well,
+        membership_role,
+        request_role,
+        request_subject,
+        require_well_access,
+        visible_project_ids,
+    )
     from database import SessionLocal, get_db
     from deps import require_interpreter, require_viewer
+    from http_utils import csv_safe_cell, sanitize_filename
     from validation import optional_str, require_str
     from jobs import (
         register_handler as _register_handler,
@@ -35,11 +44,24 @@ try:
         Well,
         Zone,
     )
-    from well_state import delete_well_data as _delete_well_data
+    from well_state import (
+        delete_well_data as _delete_well_data,
+        get_template_lock as _get_template_lock,
+        get_well_lock as _get_well_lock,
+    )
 except ImportError:
-    from backend.acl import MEMBER_ROLES, membership_role, request_role, request_subject, visible_project_ids
+    from backend.acl import (
+        MEMBER_ROLES,
+        can_access_well,
+        membership_role,
+        request_role,
+        request_subject,
+        require_well_access,
+        visible_project_ids,
+    )
     from backend.database import SessionLocal, get_db
     from backend.deps import require_interpreter, require_viewer
+    from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.validation import optional_str, require_str
     from backend.jobs import (
         register_handler as _register_handler,
@@ -56,9 +78,22 @@ except ImportError:
         Well,
         Zone,
     )
-    from backend.well_state import delete_well_data as _delete_well_data
+    from backend.well_state import (
+        delete_well_data as _delete_well_data,
+        get_template_lock as _get_template_lock,
+        get_well_lock as _get_well_lock,
+    )
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+def _accessible_project_wells(db: Session, request: Request, pid: int, *, write: bool = False, order_by=None):
+    subject = request_subject(request)
+    role = request_role(request)
+    q = db.query(Well).filter(Well.project_id == pid)
+    if order_by is not None:
+        q = q.order_by(order_by)
+    return [w for w in q.all() if can_access_well(db, w.id, subject, role, write=write)]
 
 
 @router.get("/")
@@ -205,9 +240,9 @@ def delete_project(pid: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{pid}/well-comparison")
-def well_comparison(pid: int, db: Session = Depends(get_db)):
+def well_comparison(pid: int, request: Request, db: Session = Depends(get_db)):
     """Return side-by-side stats for all wells in a project."""
-    wells = db.query(Well).filter(Well.project_id == pid).all()
+    wells = _accessible_project_wells(db, request, pid)
     result = []
     for w in wells:
         lr = db.query(LogRun).filter(LogRun.well_id == w.id).order_by(LogRun.id.desc()).first()
@@ -244,9 +279,9 @@ def well_comparison(pid: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{pid}/strip-log-data")
-def strip_log_data(pid: int, curve: str = "GR", db: Session = Depends(get_db)):
+def strip_log_data(pid: int, request: Request, curve: str = "GR", db: Session = Depends(get_db)):
     """Return data for multi-well strip log: depth + curve + tops for all wells in project."""
-    wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.id).all()
+    wells = _accessible_project_wells(db, request, pid, order_by=Well.id)
     result = {"wells": [], "formation_names": set()}
     for w in wells:
         lr = db.query(LogRun).filter(LogRun.well_id == w.id).order_by(LogRun.id.desc()).first()
@@ -278,9 +313,9 @@ def strip_log_data(pid: int, curve: str = "GR", db: Session = Depends(get_db)):
 
 
 @router.get("/{pid}/cross-section")
-def project_cross_section(pid: int, well_ids: str = "", curve: str = "GR", db: Session = Depends(get_db)):
+def project_cross_section(pid: int, request: Request, well_ids: str = "", curve: str = "GR", db: Session = Depends(get_db)):
     """Return well-to-well cross-section payload: per-well depth/curve/tops and relative X positions."""
-    all_wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.id.asc()).all()
+    all_wells = _accessible_project_wells(db, request, pid, order_by=Well.id.asc())
     if not all_wells:
         return {"project_id": pid, "curve": (curve or "GR").upper(), "wells": []}
 
@@ -377,17 +412,20 @@ def project_cross_section(pid: int, well_ids: str = "", curve: str = "GR", db: S
 
 
 @router.get("/{pid}/tops-export")
-def export_project_tops(pid: int, db: Session = Depends(get_db)):
+def export_project_tops(pid: int, request: Request, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == pid).first()
     if not project:
         raise HTTPException(404, "Project not found")
 
+    accessible_ids = [w.id for w in _accessible_project_wells(db, request, pid)]
     tops = (
         db.query(FormationTop, Well)
         .join(Well, FormationTop.well_id == Well.id)
-        .filter(Well.project_id == pid)
+        .filter(Well.project_id == pid, Well.id.in_(accessible_ids))
         .order_by(Well.name.asc(), FormationTop.depth.asc())
         .all()
+        if accessible_ids
+        else []
     )
 
     out = io.StringIO()
@@ -395,30 +433,31 @@ def export_project_tops(pid: int, db: Session = Depends(get_db)):
     writer.writerow(["well_name", "uwi", "formation_name", "depth", "top_depth", "base_depth", "color", "lithology", "notes"])
     for top, well in tops:
         writer.writerow([
-            well.name,
-            well.uwi,
-            top.formation_name,
-            top.depth,
-            top.top_depth,
-            top.base_depth,
-            top.color,
-            top.lithology,
-            top.notes,
+            csv_safe_cell(well.name),
+            csv_safe_cell(well.uwi),
+            csv_safe_cell(top.formation_name),
+            csv_safe_cell(top.depth),
+            csv_safe_cell(top.top_depth),
+            csv_safe_cell(top.base_depth),
+            csv_safe_cell(top.color),
+            csv_safe_cell(top.lithology),
+            csv_safe_cell(top.notes),
         ])
 
     csv_text = out.getvalue()
     out.close()
-    headers = {"Content-Disposition": f'attachment; filename="project_{pid}_tops.csv"'}
+    fname = sanitize_filename(f"project_{pid}_tops.csv")
+    headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(iter([csv_text]), media_type="text/csv", headers=headers)
 
 
 @router.get("/{pid}/formation-matrix")
-def formation_matrix(pid: int, db: Session = Depends(get_db)):
+def formation_matrix(pid: int, request: Request, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == pid).first()
     if not project:
         raise HTTPException(404, "Project not found")
 
-    wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.name.asc()).all()
+    wells = _accessible_project_wells(db, request, pid, order_by=Well.name.asc())
     formation_names = set()
     well_rows = []
 
@@ -437,13 +476,18 @@ def formation_matrix(pid: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/{pid}/batch-petro")
-def batch_petro_params(pid: int, data: dict, db: Session = Depends(get_db)):
-    project = db.query(Project).filter(Project.id == pid).first()
-    if not project:
-        raise HTTPException(404, "Project not found")
+def _enforce_batch_locks(wells: list[Well], data: dict, *, allow_locked_override: bool = False) -> None:
+    if allow_locked_override:
+        return
+    for w in wells:
+        if _get_well_lock(w.id).get("locked", False):
+            raise HTTPException(423, f"Well {w.id} is locked by approved snapshot")
+        if "template" in data and _get_template_lock(w.id).get("locked", False):
+            raise HTTPException(423, f"Template is locked for well {w.id}")
 
-    wells = db.query(Well).filter(Well.project_id == pid).all()
+
+def _apply_batch_petro(db: Session, wells: list[Well], data: dict, *, allow_locked_override: bool = False) -> dict:
+    _enforce_batch_locks(wells, data, allow_locked_override=allow_locked_override)
     fields = ["saturation_model", "a", "m", "n", "rw", "vsh_cutoff", "phie_cutoff", "sw_cutoff", "template"]
     numeric_fields = {"a", "m", "n", "rw", "vsh_cutoff", "phie_cutoff", "sw_cutoff"}
 
@@ -467,13 +511,28 @@ def batch_petro_params(pid: int, data: dict, db: Session = Depends(get_db)):
     return {"updated": len(updated_wells), "wells": updated_wells}
 
 
-@router.get("/{pid}/summary")
-def project_summary(pid: int, db: Session = Depends(get_db)):
+@router.post("/{pid}/batch-petro")
+def batch_petro_params(pid: int, data: dict, request: Request, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == pid).first()
     if not project:
         raise HTTPException(404, "Project not found")
 
-    wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.name.asc()).all()
+    wells = _accessible_project_wells(db, request, pid, write=True)
+    return _apply_batch_petro(
+        db,
+        wells,
+        data,
+        allow_locked_override=(request_role(request) == "admin"),
+    )
+
+
+@router.get("/{pid}/summary")
+def project_summary(pid: int, request: Request, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == pid).first()
+    if not project:
+        raise HTTPException(404, "Project not found")
+
+    wells = _accessible_project_wells(db, request, pid, order_by=Well.name.asc())
 
     total_log_runs = 0
     total_tops = 0
@@ -546,18 +605,16 @@ def project_summary(pid: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{pid}/well-locations")
-def project_well_locations(pid: int, db: Session = Depends(get_db)):
+def project_well_locations(pid: int, request: Request, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == pid).first()
     if not project:
         raise HTTPException(404, "Project not found")
 
-    wells = (
-        db.query(Well)
-        .filter(Well.project_id == pid)
-        .filter(Well.latitude.isnot(None), Well.longitude.isnot(None))
-        .order_by(Well.name.asc())
-        .all()
-    )
+    wells = [
+        w
+        for w in _accessible_project_wells(db, request, pid, order_by=Well.name.asc())
+        if w.latitude is not None and w.longitude is not None
+    ]
 
     return {
         "wells": [
@@ -574,10 +631,10 @@ def project_well_locations(pid: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{pid}/crossplot-matrix")
-def crossplot_matrix(pid: int, curve_x: str = "GR", curve_y: str = "RT",
+def crossplot_matrix(pid: int, request: Request, curve_x: str = "GR", curve_y: str = "RT",
                      db: Session = Depends(get_db)):
     """Return X/Y scatter data for all wells in a project."""
-    wells = db.query(Well).filter(Well.project_id == pid).all()
+    wells = _accessible_project_wells(db, request, pid)
     series = []
     for w in wells:
         lr = db.query(LogRun).filter(LogRun.well_id == w.id).order_by(LogRun.num_points.desc()).first()
@@ -599,22 +656,36 @@ def crossplot_matrix(pid: int, curve_x: str = "GR", curve_y: str = "RT",
 
 
 @router.post("/{pid}/batch-petro-async", status_code=202)
-def batch_petro_async(pid: int, data: dict, _role: str = Depends(require_interpreter)):
+def batch_petro_async(pid: int, data: dict, request: Request, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     """Queue batch petrophysics in background job."""
-    job_id = _submit_job("batch-petro", {"pid": pid, "data": data})
+    if not db.query(Project.id).filter(Project.id == pid).first():
+        raise HTTPException(404, "Project not found")
+    wells = _accessible_project_wells(db, request, pid, write=True)
+    allow_override = request_role(request) == "admin"
+    _enforce_batch_locks(wells, data, allow_locked_override=allow_override)
+    job_id = _submit_job(
+        "batch-petro",
+        {
+            "pid": pid,
+            "data": data,
+            "allowed_well_ids": [w.id for w in wells],
+            "allow_locked_override": allow_override,
+        },
+    )
     return {"job_id": job_id, "status": "queued"}
 
 
 @router.get("/{pid}/well-analogs")
-def well_analogs(pid: int, reference_well_id: int, db: Session = Depends(get_db)):
+def well_analogs(pid: int, reference_well_id: int, request: Request, db: Session = Depends(get_db)):
     """Find offset wells most similar to reference well based on curve statistics.
     Compares mean/std of GR, RT, NPHI, RHOB across wells.
     """
     ref_well = db.query(Well).filter(Well.id == reference_well_id).first()
     if not ref_well or ref_well.project_id != pid:
         raise HTTPException(404, "Reference well not found in this project")
+    require_well_access(db, request, reference_well_id)
 
-    wells = db.query(Well).filter(Well.project_id == pid).all()
+    wells = _accessible_project_wells(db, request, pid)
     compare_curves = ["GR", "RT", "NPHI", "RHOB"]
 
     # Get reference well stats
@@ -682,7 +753,22 @@ def _run_batch_petro_job(payload: dict, job_id: str):
     db = SessionLocal()
     try:
         _update_job(job_id, progress=10)
-        return batch_petro_params(int(payload["pid"]), payload.get("data") or {}, db)
+        pid = int(payload["pid"])
+        project = db.query(Project).filter(Project.id == pid).first()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        q = db.query(Well).filter(Well.project_id == pid)
+        if "allowed_well_ids" in payload:
+            allowed_ids = [int(x) for x in (payload.get("allowed_well_ids") or [])]
+            wells = q.filter(Well.id.in_(allowed_ids)).all() if allowed_ids else []
+        else:
+            wells = q.all()
+        return _apply_batch_petro(
+            db,
+            wells,
+            payload.get("data") or {},
+            allow_locked_override=bool(payload.get("allow_locked_override")),
+        )
     finally:
         db.close()
 
