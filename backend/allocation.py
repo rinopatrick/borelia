@@ -40,21 +40,29 @@ def allocate_production(
     rates = np.round(total * fractions, 6)
     residual = round(total - float(np.sum(rates)), 6)
     if residual != 0.0:
-        # Deterministic: largest kh first, lowest id breaks ties.
-        order = sorted(
-            range(len(compartments)),
-            key=lambda i: (-kh[i], int(compartments[i].get("id", i))),
-        )
+        # Deterministic: largest kh first, lowest id breaks ties safely for any id type.
+        def _tie_key(idx: int) -> tuple[float, int, str]:
+            raw_id = compartments[idx].get("id")
+            try:
+                id_num = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else idx
+            except (TypeError, ValueError):
+                id_num = idx
+            return (-kh[idx], id_num, str(raw_id if raw_id is not None else idx))
+
+        order = sorted(range(len(compartments)), key=_tie_key)
         rates[order[0]] = round(float(rates[order[0]]) + residual, 6)
     allocations = []
     for comp, rate, frac in zip(compartments, rates, fractions):
-        allocations.append({
+        item = {
             "id": comp.get("id"),
             "kh_md_m": float(kh[len(allocations)]),
             "grv_m3": comp.get("grv_m3"),
             "fraction": round(float(frac), 6),
             "rate_bpd": round(float(rate), 6),
-        })
+        }
+        if "key" in comp and comp["key"] is not None:
+            item["key"] = comp["key"]
+        allocations.append(item)
     return {
         "total_rate_bpd": round(total, 6),
         "allocated_bpd": round(float(np.sum(rates)), 6),

@@ -10,187 +10,65 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
-import datetime
-import io
-import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
-    from saturation import saturation
-    from timeutils import utcnow
-except ImportError:
-    from backend.saturation import saturation
-    from backend.timeutils import utcnow
-
-try:
-    from curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
+    from petro_deterministic import (
+        compute_moi,
+        estimate_rw_hingle,
+        estimate_rw_ro,
+        estimate_rw_sp,
+        porosity_blend as _porosity_blend,
+        vclay as _vclay,
+        water_saturation as _water_saturation,
     )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
+    from saturation import saturation
+except ImportError:
+    from backend.petro_deterministic import (
+        compute_moi,
+        estimate_rw_hingle,
+        estimate_rw_ro,
+        estimate_rw_sp,
+        porosity_blend as _porosity_blend,
+        vclay as _vclay,
+        water_saturation as _water_saturation,
+    )
+    from backend.saturation import saturation
+
+try:
+    from curve_corrections import density_porosity
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from deps import SafeJSONResponse, get_well_log_run, require_interpreter
     from jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
         update_job as _update_job,
     )
-    from las_parser import LASParser
-    from semantics import apply_run_semantics
-    from uploads import read_upload
     from models import (
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
         DeviationSurvey,
-        DSTTest,
-        FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
 except ImportError:
-    from backend.curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
+    from backend.curve_corrections import density_porosity
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_interpreter
     from backend.jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
         update_job as _update_job,
     )
-    from backend.las_parser import LASParser
-    from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
     from backend.models import (
-        WellMember,
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
         DeviationSurvey,
-        DSTTest,
-        FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from backend.validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
-    )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
-
-try:
-    from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-except ImportError:
-    from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-
-
-
-
-try:
-    from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-except ImportError:
-    from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
@@ -199,9 +77,7 @@ router = APIRouter(prefix="/api/wells", tags=["wells"])
 def _compute_synthetic_seismogram(wid: int, data: dict, db: Session):
     """Generate a synthetic trace on a uniform TWT grid from DT and RHOB."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else          db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
@@ -276,29 +152,23 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
             t_f = t_val if t_unit == "F" else (t_val * 9.0 / 5.0 + 32.0)
             if rmf <= 0:
                 raise ValueError("Rmf must be > 0")
-            if t_f <= -459.67:
-                raise ValueError("Temperature below absolute zero")
+            if t_f <= -6.77:
+                raise ValueError("Temperature too low for Arp conversion")
 
-            k = 61.0 + 0.133 * t_f
-            denom = k * t_f
-            if denom == 0:
-                raise ValueError("Invalid temperature produces zero denominator")
-
-            rw = rmf * (10.0 ** (-ssp / denom))
-            rw_77 = rw * ((t_f + 6.77) / (77.0 + 6.77))
+            rw, rw_77, k = estimate_rw_sp(ssp, t_f, rmf)
 
             r.update({
                 "rw": float(rw),
                 "rw_77f": float(rw_77),
                 "k": float(k),
                 "temperature_f": float(t_f),
-                "formula": "Rw = Rmf * 10^(-SSP/(K*T)), K=61+0.133*T(F)",
+                "formula": "Rw = Rmf * 10^(SSP / K), K = 61 + 0.133*T(F)",
                 "confidence": 0.75,
             })
             rw_candidates.append(float(rw_77))
             weights.append(0.75)
             results["inputs"].update({"rmf": rmf, "ssp": ssp, "temperature": t_val, "temperature_unit": t_unit})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["sp"] = r
 
@@ -308,21 +178,17 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
             rt_clean = float(data.get("rt_clean"))
             phi_clean = float(data.get("phi_clean"))
             m_val = float(data.get("m", m_default))
-            if rt_clean <= 0:
-                raise ValueError("Rt_clean must be > 0")
-            if phi_clean <= 0 or phi_clean > 1.0:
-                raise ValueError("phi_clean must be in (0,1]")
-            rw = rt_clean * (phi_clean ** m_val)
+            rw = estimate_rw_ro(rt_clean, phi_clean, a=a_val, m=m_val)
             r.update({
                 "rw": float(rw),
                 "m": float(m_val),
-                "formula": "Rw = Rt_clean * phi_clean^m",
+                "formula": "Rw = Rt_clean * phi_clean^m / a",
                 "confidence": 0.80,
             })
             rw_candidates.append(float(rw))
             weights.append(0.80)
             results["inputs"].update({"rt_clean": rt_clean, "phi_clean": phi_clean, "m": m_val})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["ro"] = r
 
@@ -331,6 +197,7 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
         try:
             rt_curve = str(data.get("rt_curve", "RT")).upper()
             phi_curve = str(data.get("phi_curve", "NPHI")).upper()
+            m_hingle = float(data.get("m", m_default))
             lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
             if not lr:
                 raise ValueError("No log run found")
@@ -341,48 +208,38 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
 
             rt = np.frombuffer(rt_cd.data_binary, dtype=np.float64).copy()
             phi = np.frombuffer(phi_cd.data_binary, dtype=np.float64).copy()
-            npts = min(len(rt), len(phi))
-            rt = rt[:npts]
-            phi = phi[:npts]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                inv_rt = np.where(rt > 0, 1.0 / rt, np.nan)
-            valid = (~np.isnan(inv_rt)) & (~np.isnan(phi)) & np.isfinite(inv_rt) & np.isfinite(phi) & (phi >= 0) & (phi <= 1.0)
-            if np.sum(valid) < 3:
-                raise ValueError("Not enough valid points for Hingle fit")
-
-            x = phi[valid]
-            y = inv_rt[valid]
-            slope, intercept = np.polyfit(x, y, 1)
-            yhat = slope * x + intercept
-            ss_res = float(np.sum((y - yhat) ** 2))
-            ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-            r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
-
-            rwa_intercept = float(intercept)
-            rw_est = (rwa_intercept / a_val) if (a_val > 0 and rwa_intercept > 0) else None
-            conf = max(0.0, min(1.0, r2)) * (1.0 if np.sum(valid) >= 50 else max(0.4, np.sum(valid) / 50.0))
+            h_res = estimate_rw_hingle(rt, phi, a=a_val, m=m_hingle)
+            x = h_res["x_phi"]
+            y = h_res["y_hingle"]
+            r2 = h_res["r2"]
+            rw_est = h_res["rw"]
+            n_valid = h_res["valid_count"]
+            conf = max(0.0, min(1.0, r2)) * (1.0 if n_valid >= 50 else max(0.4, n_valid / 50.0))
 
             sample_step = max(1, len(x) // 400)
             x_s = x[::sample_step]
             y_s = y[::sample_step]
+            y_s_list = [round(float(v), 6) for v in y_s]
             r.update({
                 "rw": float(rw_est) if rw_est is not None else None,
-                "intercept_rwa": float(rwa_intercept),
-                "slope": float(slope),
+                "m": float(m_hingle),
+                "intercept_rwa": float(h_res["intercept"]),
+                "slope": float(h_res["slope"]),
                 "r2": round(float(r2), 6),
-                "points": int(np.sum(valid)),
-                "formula": "Linear fit on Hingle axes: (1/Rt) vs phi; intercept(phi=0)=Rw*a",
+                "points": int(n_valid),
+                "formula": "Linear fit on Hingle axes: Rt^(-1/m) vs phi; slope S=(a*Rw)^(-1/m), Rw=1/(a*S^m)",
                 "confidence": float(conf),
                 "crossplot": {
                     "x_phi": [round(float(v), 6) for v in x_s],
-                    "y_inv_rt": [round(float(v), 6) for v in y_s],
+                    "y_inv_rt": y_s_list,
+                    "y_hingle": y_s_list,
                 },
             })
             if rw_est is not None:
                 rw_candidates.append(float(rw_est))
                 weights.append(max(0.25, float(conf)))
             results["inputs"].update({"rt_curve": rt_curve, "phi_curve": phi_curve})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["hingle"] = r
 
@@ -406,9 +263,7 @@ def sensitivity_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
     if not well:
         raise HTTPException(404, "Well not found")
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RT", "RESD", "RILD", "ILD"])).first()
     nphi_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["NPHI", "NPHI_LS"])).first()
@@ -466,20 +321,16 @@ def sensitivity_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
         if stop_depth is not None:
             depth_mask &= (depth_arr <= float(stop_depth))
 
-    vsh = np.clip((gr - gr_min) / (gr_max - gr_min), 0.0, 1.0)
+    vsh = _vclay(gr, gr_min, gr_max, method=str(data.get("vsh_method", "igr")))
+    vsh = np.where(np.isfinite(vsh), vsh, 0.0)
     rho_ma = float(data.get("rho_ma", 2.65))
     rho_f = float(data.get("rho_f", 1.0))
     phi_sh = float(data.get("phi_sh", 0.30))
-    if rhob is not None and rhob.shape[0] == len(nphi):
-        phi_d = np.clip((rho_ma - rhob) / max(1e-9, rho_ma - rho_f), -0.15, 0.60)
-        phi_raw = np.where(
-            np.isfinite(phi_d) & np.isfinite(nphi),
-            np.where(nphi < phi_d - 0.03, phi_d, (phi_d + nphi) / 2.0),
-            np.where(np.isfinite(phi_d), phi_d, nphi),
-        )
-    else:
-        phi_raw = nphi
-    phi_base = np.maximum(0.0, phi_raw - vsh * phi_sh)
+    rhob_in = rhob if rhob is not None and rhob.shape[0] == len(nphi) else np.full(len(nphi), np.nan)
+    phi_base = np.nan_to_num(
+        _porosity_blend(nphi, rhob_in, vsh, rho_ma=rho_ma, rho_f=rho_f, phi_sh=phi_sh),
+        nan=0.0,
+    )
     valid = depth_mask & np.isfinite(rt) & np.isfinite(phi_base) & (rt > 0) & (phi_base >= 0.01)
 
     rng = np.random.default_rng(seed if seed is not None else None)
@@ -588,9 +439,7 @@ def compute_electrofacies(wid: int, data: dict, db: Session = Depends(get_db)):
     n_clusters = min(int(data.get("n_clusters", 4)), 8)
     curve_names = data.get("curves", ["GR", "RHOB", "NPHI", "RT"])
 
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run found")
+    lr = get_well_log_run(db, wid, lr_id)
 
     # Load curves
     curves_data = {}
@@ -681,7 +530,7 @@ def probability_plot(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, "No log run")
 
     mnemonic = data.get("curve", "RT")
-    n_bins = max(5, int(data.get("n_bins", 20)))
+    n_bins = max(5, min(int(data.get("n_bins", 20)), 200))
     start_depth = data.get("start_depth")
     stop_depth = data.get("stop_depth")
 
@@ -745,7 +594,7 @@ def probability_plot(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/moveable-oil")
 def moveable_oil_index(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Compute apparent water resistivity (Rwa), flushed-zone Rwa, and moveable oil index."""
+    """Compute apparent water resistivity (Rwa, Rmfa) and Moveable Oil Index (Sw / Sxo)."""
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
@@ -754,25 +603,26 @@ def moveable_oil_index(wid: int, data: dict, db: Session = Depends(get_db)):
     if not lr:
         raise HTTPException(404, "No log run")
 
-    rt_curve = data.get("rt_curve", "RT")
-    phie_curve = data.get("phie_curve", "PHIE")
+    rt_curve = str(data.get("rt_curve", "RT") or "RT").upper()
+    rxo_req = str(data.get("rxo_curve", "") or "").upper()
+    phie_curve = str(data.get("phie_curve", "PHIE") or "PHIE").upper()
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == rt_curve).first()
-    # RXO fallback: try RXO → RS → RD → RILD → RILM
+    rxo_candidates = ([rxo_req] if rxo_req else []) + ["RXO", "MSFL", "SFL", "RLLS", "LLS", "RS", "RILM", "RMED"]
     rxo_cd = None
-    for rxo_name in ["RXO", "RS", "RD", "RILD", "RILM", "RMED"]:
-        rxo_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == rxo_name).first()
-        if rxo_cd and rxo_cd != rt_cd:
+    for rxo_name in rxo_candidates:
+        cand = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == rxo_name).first()
+        if cand and cand != rt_cd:
+            rxo_cd = cand
             break
     phie_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == phie_curve).first()
-    # PHIE fallback: compute from RHOB if not available
     if not phie_cd:
-        rhob_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == "RHOB").first()
+        rhob_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RHOB", "RHOZ", "DEN"])).first()
         if rhob_cd:
             rhob_arr = np.frombuffer(rhob_cd.data_binary, dtype=np.float64).copy()
             phie_arr = density_porosity(rhob_arr, lo=0.0, hi=1.0)
             phie_arr[rhob_arr <= 0] = np.nan
-            phie_cd = rhob_cd  # reuse for length reference
+            phie_cd = rhob_cd
             phie_computed = True
         else:
             phie_computed = False
@@ -784,21 +634,25 @@ def moveable_oil_index(wid: int, data: dict, db: Session = Depends(get_db)):
 
     rt = np.frombuffer(rt_cd.data_binary, dtype=np.float64).copy()
     rxo = np.frombuffer(rxo_cd.data_binary, dtype=np.float64).copy()
-    if phie_computed:
-        phie = phie_arr
-    else:
-        phie = np.frombuffer(phie_cd.data_binary, dtype=np.float64).copy()
+    phie = phie_arr if phie_computed else np.frombuffer(phie_cd.data_binary, dtype=np.float64).copy()
     depth = np.frombuffer(depth_cd.data_binary, dtype=np.float64).copy()
 
+    npts = min(len(rt), len(rxo), len(phie), len(depth))
+    rt, rxo, phie, depth = rt[:npts], rxo[:npts], phie[:npts], depth[:npts]
+
     pp = db.query(PetroParams).filter(PetroParams.well_id == wid).first()
-    m = float(pp.m) if pp and pp.m is not None else 2.0
+    a = float(data.get("a", pp.a if pp and pp.a is not None else 1.0))
+    m = float(data.get("m", pp.m if pp and pp.m is not None else 2.0))
+    n = float(data.get("n", pp.n if pp and pp.n is not None else 2.0))
+    rw = float(data.get("rw", pp.rw if pp and pp.rw is not None else 0.1))
+    rmf = float(data.get("rmf", rw))
+    if a <= 0 or rw <= 0 or rmf <= 0 or n <= 0:
+        raise HTTPException(400, "a, n, rw, and rmf must be positive")
 
     phie_pow = np.power(np.clip(phie, 1e-6, 1.0), m)
-    rwa = rt * phie_pow
-    rxo_wa = rxo * phie_pow
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        moi = np.where((rwa > 0) & ~np.isnan(rwa) & ~np.isnan(rxo_wa), rxo_wa / rwa, np.nan)
+    rwa = rt * phie_pow / a
+    rxo_wa = rxo * phie_pow / a
+    moi = compute_moi(rt, rxo, rw, rmf, n=n)
 
     valid = moi[~np.isnan(moi)]
     step = max(1, len(depth) // 500)
@@ -809,6 +663,7 @@ def moveable_oil_index(wid: int, data: dict, db: Session = Depends(get_db)):
         "rwa": [round(float(rwa[i]), 3) if not np.isnan(rwa[i]) else None for i in idx],
         "rxo_wa": [round(float(rxo_wa[i]), 3) if not np.isnan(rxo_wa[i]) else None for i in idx],
         "moi": [round(float(moi[i]), 3) if not np.isnan(moi[i]) else None for i in idx],
+        "params": {"a": a, "m": m, "n": n, "rw": rw, "rmf": rmf, "rxo_curve": rxo_cd.mnemonic},
         "stats": {
             "min": round(float(np.min(valid)), 3) if len(valid) else None,
             "max": round(float(np.max(valid)), 3) if len(valid) else None,
@@ -820,14 +675,13 @@ def moveable_oil_index(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/dip-plot")
 def dip_plot(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Generate tadpole plot arrays from stored deviation survey."""
+    """Generate borehole trajectory tadpole plot arrays from stored deviation survey."""
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
 
     points = db.query(DeviationSurvey).filter(DeviationSurvey.well_id == wid).order_by(DeviationSurvey.md).all()
     if not points:
-        # Fallback: generate vertical well from log run depth data
         lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
         if not lr:
             raise HTTPException(404, "No deviation survey or log run data")
@@ -843,17 +697,14 @@ def dip_plot(wid: int, data: dict, db: Session = Depends(get_db)):
             "md": [float(depths[i]) for i in idx],
             "inc": [0.0] * len(idx),
             "azi": [0.0] * len(idx),
-            "dip": [0.0] * len(idx),
-            "dip_direction": [0.0] * len(idx),
+            "borehole_plunge": [90.0] * len(idx),
             "tvd": [float(depths[i]) for i in idx],
             "north": [0.0] * len(idx),
             "east": [0.0] * len(idx),
-            "note": "Vertical well assumed (no deviation survey loaded)"
+            "dip_type": "borehole_trajectory",
+            "measurement_type": "borehole_trajectory",
+            "note": "Vertical borehole trajectory assumed (no deviation survey loaded; true structural formation dip requires image logs or dipmeter)",
         })
-
-    dip_type = str(data.get("dip_type", "structural")).lower()
-    if dip_type not in ("structural", "apparent"):
-        dip_type = "structural"
 
     md = np.array([float(p.md) for p in points], dtype=np.float64)
     inc = np.array([float(p.inc) for p in points], dtype=np.float64)
@@ -862,31 +713,35 @@ def dip_plot(wid: int, data: dict, db: Session = Depends(get_db)):
     north = np.array([float(p.northing) if p.northing is not None else np.nan for p in points], dtype=np.float64)
     east = np.array([float(p.easting) if p.easting is not None else np.nan for p in points], dtype=np.float64)
 
-    # Structural dip approximation from consecutive survey points
-    apparent_dip = np.full_like(md, np.nan)
-    for i in range(1, len(md)):
+    # Borehole trajectory plunge from horizontal (90 deg = vertical, 0 deg = horizontal);
+    # deviation surveys contain borehole geometry only, NOT geological bedding dip.
+    borehole_plunge = np.full_like(md, np.nan)
+    for i in range(len(md)):
+        if i == 0:
+            if np.isfinite(inc[i]):
+                borehole_plunge[i] = max(0.0, min(90.0, 90.0 - abs(inc[i])))
+            continue
         if np.isnan(tvd[i]) or np.isnan(tvd[i - 1]) or np.isnan(north[i]) or np.isnan(north[i - 1]) or np.isnan(east[i]) or np.isnan(east[i - 1]):
+            if np.isfinite(inc[i]):
+                borehole_plunge[i] = max(0.0, min(90.0, 90.0 - abs(inc[i])))
             continue
         dtvd = abs(tvd[i] - tvd[i - 1])
-        dh = np.sqrt((north[i] - north[i - 1]) ** 2 + (east[i] - east[i - 1]) ** 2)
-        if dh > 1e-6:
-            apparent_dip[i] = np.degrees(np.arctan(dtvd / dh))
+        dh = np.hypot(north[i] - north[i - 1], east[i] - east[i - 1])
+        if dtvd > 0 or dh > 0:
+            borehole_plunge[i] = np.degrees(np.arctan2(dtvd, dh))
 
     step = max(1, len(md) // 500)
     idx = list(range(0, len(md), step))
-
-    notes = "Structural dip approximated from consecutive survey TVD and horizontal displacement."
-    if dip_type == "apparent":
-        notes = "Apparent dip view uses inclination/azimuth arrays directly with computed TVD context."
 
     return {
         "md": [round(float(md[i]), 3) for i in idx],
         "inc": [round(float(inc[i]), 3) for i in idx],
         "azi": [round(float(azi[i]), 3) for i in idx],
         "tvd": [round(float(tvd[i]), 3) if not np.isnan(tvd[i]) else None for i in idx],
-        "apparent_dip": [round(float(apparent_dip[i]), 3) if not np.isnan(apparent_dip[i]) else None for i in idx],
-        "dip_type": dip_type,
-        "notes": notes,
+        "borehole_plunge": [round(float(borehole_plunge[i]), 3) if not np.isnan(borehole_plunge[i]) else None for i in idx],
+        "dip_type": "borehole_trajectory",
+        "measurement_type": "borehole_trajectory",
+        "notes": "Borehole trajectory inclination, azimuth, and plunge from deviation survey (not structural formation dip).",
     }
 
 
@@ -916,7 +771,6 @@ def buckles_plot(wid: int, data: dict, db: Session = Depends(get_db)):
     if sw_cd:
         sw = np.frombuffer(sw_cd.data_binary, dtype=np.float64).copy()
     else:
-        # Compute Sw via Archie if SW curve missing
         rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RT", "RESD", "RILD", "ILD"])).first()
         if not rt_cd:
             raise HTTPException(404, "SW curve not found and no RT curve available for Archie")
@@ -928,11 +782,10 @@ def buckles_plot(wid: int, data: dict, db: Session = Depends(get_db)):
         n = float(pp.n) if pp and pp.n is not None else 2.0
         rw = float(pp.rw) if pp and pp.rw is not None else 0.1
 
-        phi_eff = np.clip(phie, 1e-6, 1.0)
-        rt_eff = np.clip(rt, 1e-6, None)
+        ln = min(len(rt), len(phie))
+        sw = np.full(ln, np.nan)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            sw = np.power((a * rw) / (rt_eff * np.power(phi_eff, m)), 1.0 / max(n, 1e-6))
-        sw = np.clip(sw, 0.0, 1.0)
+            sw = saturation("archie", rt[:ln], np.clip(phie[:ln], 1e-6, 1.0), 0.0, a=a, m=m, n=n, rw=rw)
 
     npts = min(len(depth), len(phie), len(sw))
     depth = depth[:npts]
@@ -977,7 +830,7 @@ def hingle_plot(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, "No log run")
 
     rt_curve = str(data.get("rt_curve", "RT")).upper()
-    x_curve = str(data.get("curve", data.get("x_curve", "RHOB"))).upper()
+    x_curve = str(data.get("phie_curve") or data.get("curve") or data.get("x_curve") or "RHOB").upper()
     use_log = bool(data.get("log", False))
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == rt_curve).first()
@@ -995,45 +848,38 @@ def hingle_plot(wid: int, data: dict, db: Session = Depends(get_db)):
     x_raw = x_raw[:npts]
     rt = rt[:npts]
 
-    # Hingle plot: x-axis is the porosity-sensitive curve (RHOB, NPHI, etc.)
-    # For RHOB: display as 1/RHOB (density porosity transform)
-    # For NPHI: display directly
-    x_label = x_curve
+    pp = db.query(PetroParams).filter(PetroParams.well_id == wid).first()
+    a = float(data.get("a", pp.a if pp and pp.a is not None else 1.0))
+    m = float(data.get("m", pp.m if pp and pp.m is not None else 2.0))
+    n = float(data.get("n", pp.n if pp and pp.n is not None else 2.0))
+    rw = float(data.get("rw", pp.rw if pp and pp.rw is not None else 0.1))
+
+    rho_ma = float(data.get("rho_ma", 2.65))
+    rho_f = float(data.get("rho_f", 1.0))
     if x_curve in ("RHOB", "RHOZ", "ZDEN", "RHOB_CAL"):
-        with np.errstate(divide="ignore", invalid="ignore"):
-            x = np.where(x_raw > 0, 1.0 / x_raw, np.nan)
-        x_label = f"1/{x_curve}"
+        x = density_porosity(x_raw, rho_ma, rho_f, lo=-0.15, hi=1.0)
+        phi_for_sw = np.clip(x, 1e-6, 1.0)
+        x_label = f"PHI({x_curve})"
     else:
         x = x_raw
-    with np.errstate(divide="ignore", invalid="ignore"):
-        inv_rt = np.where(rt > 0, 1.0 / rt, np.nan)
-        y = np.log(inv_rt) if use_log else inv_rt
-
-    # Water-bearing approximation from high Sw (Sw ≈ 1) via Archie estimate
-    pp = db.query(PetroParams).filter(PetroParams.well_id == wid).first()
-    a = float(pp.a) if pp and pp.a is not None else 1.0
-    m = float(pp.m) if pp and pp.m is not None else 2.0
-    n = float(pp.n) if pp and pp.n is not None else 2.0
-    rw = float(pp.rw) if pp and pp.rw is not None else 0.1
-
-    # Estimate porosity for Sw calculation from the x-curve
-    if x_curve in ("RHOB", "RHOZ", "ZDEN", "RHOB_CAL"):
-        rho_ma = 2.65
-        rho_f = 1.0
-        phi_for_sw = density_porosity(x_raw, rho_ma, rho_f, lo=1e-6, hi=1.0)
-    else:
         phi_for_sw = np.clip(x_raw, 1e-6, 1.0)
-    phi_eff = np.clip(phi_for_sw, 1e-6, 1.0)
-    rt_eff = np.clip(rt, 1e-6, None)
+        x_label = x_curve
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        hingle_y = np.where(rt > 0, np.power(rt, -1.0 / max(m, 1e-6)), np.nan)
+        y = np.log(hingle_y) if use_log else hingle_y
+
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        sw_est = np.power((a * rw) / (rt_eff * np.power(phi_eff, m)), 1.0 / max(n, 1e-6))
-    sw_est = np.clip(sw_est, 0.0, 1.0)
+        sw_est = saturation("archie", rt, np.clip(phi_for_sw, 1e-6, 1.0), 0.0, a=a, m=m, n=n, rw=rw)
 
     water_mask = (~np.isnan(x)) & (~np.isnan(y)) & (~np.isnan(sw_est)) & (sw_est >= 0.9)
+    rw_est = None
     if np.sum(water_mask) >= 2:
         slope, intercept = np.polyfit(x[water_mask], y[water_mask], 1)
         slope = float(slope)
         intercept = float(intercept)
+        if not use_log and slope > 0 and a > 0:
+            rw_est = float(1.0 / (a * (slope ** m)))
     else:
         slope = None
         intercept = None
@@ -1046,39 +892,42 @@ def hingle_plot(wid: int, data: dict, db: Session = Depends(get_db)):
         "x": [round(float(x[i]), 6) if not np.isnan(x[i]) else None for i in idx],
         "y": [round(float(y[i]), 6) if not np.isnan(y[i]) else None for i in idx],
         "depths": [round(float(depth[i]), 3) if not np.isnan(depth[i]) else None for i in idx],
-        "rw_line": {"slope": round(slope, 8) if slope is not None else None, "intercept": round(intercept, 8) if intercept is not None else None},
+        "rw_line": {
+            "slope": round(slope, 8) if slope is not None else None,
+            "intercept": round(intercept, 8) if intercept is not None else None,
+            "rw": round(rw_est, 6) if rw_est is not None else None,
+        },
         "stats": {
             "points": int(np.sum(valid)),
             "water_points": int(np.sum(water_mask)),
             "mean_x": round(float(np.nanmean(x)), 6) if np.any(valid) else None,
             "mean_y": round(float(np.nanmean(y)), 6) if np.any(valid) else None,
-            "mode": f"{x_label} vs {'log(1/RT)' if use_log else '1/RT'}",
+            "mode": f"{x_label} vs {'log(Rt^(-1/m))' if use_log else 'Rt^(-1/m)'}",
         },
     }
 
 
 @router.post("/{wid}/tornado")
 def tornado_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Tornado chart: vary each parameter ±X% and measure impact on net_pay.
-    Returns sorted impact for each parameter.
-    """
+    """Tornado chart: vary each parameter ±X% and measure impact on net_pay using shared kernels."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     rt_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RT", "RESD", "RILD", "ILD"])).first()
     nphi_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["NPHI", "NPHI_LS"])).first()
+    rhob_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["RHOB", "RHOZ", "DEN"])).first()
     gr_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["GR", "SGR", "CGR"])).first()
     if not rt_cd or not nphi_cd:
         raise HTTPException(400, "Need RT and NPHI")
 
     rt = np.frombuffer(rt_cd.data_binary, dtype=np.float64).copy()
     nphi = np.frombuffer(nphi_cd.data_binary, dtype=np.float64).copy()
+    rhob = np.frombuffer(rhob_cd.data_binary, dtype=np.float64).copy() if rhob_cd else None
     gr = np.frombuffer(gr_cd.data_binary, dtype=np.float64).copy() if gr_cd else np.zeros_like(rt)
+    n_pts = min(len(rt), len(nphi), len(gr))
+    rt, nphi, gr = rt[:n_pts], nphi[:n_pts], gr[:n_pts]
+    rhob_in = rhob[:n_pts] if rhob is not None and len(rhob) >= n_pts else np.full(n_pts, np.nan)
 
-    # Base params
     base_params = {
         "a": float(data.get("a", 1.0)),
         "m": float(data.get("m", 2.0)),
@@ -1091,28 +940,45 @@ def tornado_analysis(wid: int, data: dict, db: Session = Depends(get_db)):
     variation = float(data.get("variation_pct", 20)) / 100.0
 
     gr_valid = gr[~np.isnan(gr) & (gr > 0)]
-    gr_min = float(np.min(gr_valid)) if len(gr_valid) else 0
-    gr_max = float(np.max(gr_valid)) if len(gr_valid) else 150
-    if gr_max == gr_min:
-        gr_max = gr_min + 1
+    gr_min = float(np.min(gr_valid)) if len(gr_valid) else 0.0
+    gr_max = float(np.max(gr_valid)) if len(gr_valid) else 150.0
+    if gr_max <= gr_min:
+        gr_max = gr_min + 1.0
+
+    vsh_arr = _vclay(gr, gr_min, gr_max, method=str(data.get("vsh_method", "igr")))
+    vsh_arr = np.where(np.isnan(gr), 0.0, vsh_arr)
+    phi_arr = _porosity_blend(
+        nphi,
+        rhob_in,
+        vsh_arr,
+        rho_ma=float(data.get("rho_ma", 2.65)),
+        rho_f=float(data.get("rho_f", 1.0)),
+        phi_sh=float(data.get("phi_sh", 0.30)),
+    )
+    valid_base = np.isfinite(rt) & np.isfinite(phi_arr) & (rt > 0) & (phi_arr >= 0.01)
+    step = float(lr.step) if lr.step else 0.5
+    if step == 0:
+        step = 0.5
 
     def _count_net_pay(params):
-        """Count net pay feet with given params."""
-        pay = 0
-        step = float(lr.step) if lr.step else 0.5
-        for i in range(len(rt)):
-            if np.isnan(rt[i]) or np.isnan(nphi[i]) or rt[i] <= 0 or nphi[i] < 0:
-                continue
-            igr = (gr[i] - gr_min) / (gr_max - gr_min) if gr_max > gr_min else 0
-            vsh_v = max(0, min(1, igr))
-            phi = max(0, nphi[i] * (1 - vsh_v))
-            if phi < 0.01:
-                continue
-            sw_v = (params["a"] / (phi ** params["m"] * rt[i] / params["rw"])) ** (1.0 / params["n"])
-            sw_v = max(0, min(1, sw_v))
-            if vsh_v < params["vsh_cutoff"] and phi > params["phie_cutoff"] and sw_v < params["sw_cutoff"]:
-                pay += 1
-        return pay * step
+        sw_arr = _water_saturation(
+            "archie",
+            rt,
+            phi_arr,
+            vsh_arr,
+            a=params["a"],
+            m=params["m"],
+            n=params["n"],
+            rw=params["rw"],
+        )
+        pay_mask = (
+            valid_base
+            & np.isfinite(sw_arr)
+            & (vsh_arr < params["vsh_cutoff"])
+            & (phi_arr > params["phie_cutoff"])
+            & (sw_arr < params["sw_cutoff"])
+        )
+        return float(np.sum(pay_mask)) * step
 
     # Base net pay
     base_pay = _count_net_pay(base_params)
@@ -1160,10 +1026,7 @@ def qc_autofix(wid: int, data: dict, db: Session = Depends(get_db)):
     Returns issues found + recommended fixes.
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     curves = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -1251,15 +1114,17 @@ def synthetic_seismogram(wid: int, data: dict, db: Session = Depends(get_db), _r
 
 
 @router.post("/{wid}/synthetic-seismogram-async", status_code=202)
-def synthetic_seismogram_async(wid: int, data: dict, _role: str = Depends(require_interpreter)):
+def synthetic_seismogram_async(wid: int, data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     """Queue synthetic seismogram computation in background job."""
+    get_well_log_run(db, wid, data.get("log_run_id"), required=False)
     job_id = _submit_job("synthetic-seismogram", {"wid": wid, "data": data})
     return {"job_id": job_id, "status": "queued"}
 
 
 @router.post("/{wid}/electrofacies-async", status_code=202)
-def electrofacies_async(wid: int, data: dict, _role: str = Depends(require_interpreter)):
+def electrofacies_async(wid: int, data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     """Queue electrofacies clustering in background job."""
+    get_well_log_run(db, wid, data.get("log_run_id"), required=False)
     job_id = _submit_job("electrofacies", {"wid": wid, "data": data})
     return {"job_id": job_id, "status": "queued"}
 

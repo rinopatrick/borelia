@@ -8,13 +8,13 @@ from typing import Any
 import numpy as np
 
 try:
-    from seismic import _section_view, read_indexed_traces
+    from seismic import _section_view, _segy_stream, read_indexed_traces
 except ImportError:
-    from backend.seismic import _section_view, read_indexed_traces
+    from backend.seismic import _section_view, _segy_stream, read_indexed_traces
 
 
 def arbitrary_line(
-    content: bytes,
+    content: bytes | str | Any,
     index: dict[str, Any],
     start: tuple[float, float],
     end: tuple[float, float],
@@ -40,7 +40,8 @@ def arbitrary_line(
             positions.append(position)
     if len(positions) < 2:
         raise ValueError("arbitrary line does not cross enough traces")
-    matrix = read_indexed_traces(content, index, positions)
+    with _segy_stream(content) as stream:
+        matrix = read_indexed_traces(stream, index, positions)
     labels: list[int] = []
     if inline_spacing_m and crossline_spacing_m:
         distance = 0.0

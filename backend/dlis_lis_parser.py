@@ -1,15 +1,10 @@
-"""DLIS/LIS parsers for Borelia.
-
-Primary path uses dlisio. Fallback path performs minimal binary scanning to
-extract numeric channels with depth-like index.
-"""
+"""DLIS/LIS parsers for Borelia using dlisio."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List
 import os
-import re
 import tempfile
 import numpy as np
 
@@ -114,27 +109,21 @@ def _as_string(value) -> str:
 
 
 def parse_dlis_content(content: bytes, filename: str = "upload.dlis") -> ParsedFile:
-    warning = ""
-    if dlis_mod is not None:
-        try:
-            return _parse_dlis_dlisio(content, filename)
-        except Exception as exc:
-            warning = f"dlisio failed, using heuristic fallback: {exc}"
-    parsed = _parse_dlis_binary_fallback(content, filename)
-    parsed.warnings.append(warning or "dlisio is not installed; using heuristic binary scan")
-    return parsed
+    if dlis_mod is None:
+        raise RuntimeError(f"dlisio is not installed; cannot parse DLIS file '{filename}'")
+    try:
+        return _parse_dlis_dlisio(content, filename)
+    except Exception as exc:
+        raise ValueError(f"Failed to parse DLIS file '{filename}': {exc}") from exc
 
 
 def parse_lis_content(content: bytes, filename: str = "upload.lis") -> ParsedFile:
-    warning = ""
-    if lis_mod is not None:
-        try:
-            return _parse_lis_dlisio(content, filename)
-        except Exception as exc:
-            warning = f"dlisio failed, using heuristic fallback: {exc}"
-    parsed = _parse_lis_binary_fallback(content, filename)
-    parsed.warnings.append(warning or "dlisio is not installed; using heuristic binary scan")
-    return parsed
+    if lis_mod is None:
+        raise RuntimeError(f"dlisio is not installed; cannot parse LIS file '{filename}'")
+    try:
+        return _parse_lis_dlisio(content, filename)
+    except Exception as exc:
+        raise ValueError(f"Failed to parse LIS file '{filename}': {exc}") from exc
 
 
 def _parse_dlis_dlisio(content: bytes, filename: str) -> ParsedFile:
@@ -246,6 +235,36 @@ def _parse_dlis_dlisio(content: bytes, filename: str) -> ParsedFile:
     )
 
 
+class _ResizableArray(np.ndarray):
+    """NumPy 2.x workaround allowing C-extension array resize when dlisio owns a view."""
+
+    def resize(self, *new_shape, refcheck=False, **kwargs):
+        return super().resize(*new_shape, refcheck=False, **kwargs)
+
+
+def _read_lis_curves(logical, dfsr, strict: bool = False):
+    try:
+        return lis_mod.curves(logical, dfsr, strict=strict)
+    except ValueError as exc:
+        if "cannot resize" not in str(exc).lower():
+            raise
+    from dlisio import core as dlisio_core, lis as dlisio_lis
+
+    if not dlisio_lis.uniform_sampling(dfsr):
+        raise RuntimeError(
+            "Multiple sampling rates in file, please explicitly specify which to read"
+        )
+    sample_rate = 1
+    dlisio_lis.validate_dfsr(dfsr)
+    mode = dfsr.depth_mode
+    spacing = dfsr.directional_spacing() if mode == 1 else 0
+    idx, fmt = dlisio_lis.dfsr_fmtstr(dfsr, sample_rate=sample_rate)
+    dtype = dlisio_lis.dfsr_dtype(dfsr, sample_rate=sample_rate, strict=strict)
+    config = dlisio_core.frameconfig(idx, fmt, sample_rate, mode, spacing, dtype.itemsize)
+    alloc = lambda size: _ResizableArray(shape=size, dtype=dtype)
+    return dlisio_core.read_data_records(logical.io, logical.index, dfsr.info, config, alloc)
+
+
 def _parse_lis_dlisio(content: bytes, filename: str) -> ParsedFile:
     runs: List[ParsedRun] = []
     well_name = ""
@@ -270,7 +289,7 @@ def _parse_lis_dlisio(content: bytes, filename: str) -> ParsedFile:
                     specs = specs()
                 for dfs_idx, dfsr in enumerate(specs or []):
                     try:
-                        arr = lis_mod.curves(logical, dfsr, strict=False)
+                        arr = _read_lis_curves(logical, dfsr, strict=False)
                         meta = lis_mod.curves_metadata(dfsr, strict=False)
                     except Exception:
                         continue
@@ -338,65 +357,3 @@ def _parse_lis_dlisio(content: bytes, filename: str) -> ParsedFile:
         uwi=uwi,
         runs=runs,
     )
-
-
-def _extract_ascii_tokens(content: bytes) -> List[float]:
-    text = content.decode("latin1", errors="ignore")
-    vals = []
-    for m in re.finditer(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text):
-        try:
-            vals.append(float(m.group(0)))
-        except Exception:
-            continue
-    return vals
-
-
-def _build_minimal_run_from_tokens(tokens: List[float], fmt: str, filename: str) -> ParsedRun:
-    if len(tokens) < 20:
-        raise ValueError(f"{fmt} fallback parser could not extract enough numeric samples")
-
-    arr = np.array(tokens, dtype=np.float64)
-    depth = arr[0::3]
-    c1 = arr[1::3][: len(depth)]
-    c2 = arr[2::3][: len(depth)]
-
-    data = {
-        "DEPT": depth,
-        "CURVE1": c1,
-        "CURVE2": c2,
-    }
-    curves = [
-        ParsedCurve("DEPT", "", "Depth"),
-        ParsedCurve("CURVE1", "", "Extracted channel 1"),
-        ParsedCurve("CURVE2", "", "Extracted channel 2"),
-    ]
-    finite = depth[np.isfinite(depth)]
-    start = float(finite[0]) if finite.size else 0.0
-    stop = float(finite[-1]) if finite.size else 0.0
-    step = _derive_step(depth)
-
-    return ParsedRun(
-        source_format=fmt,
-        run_name=f"{fmt}_BINARY_FALLBACK",
-        version=fmt,
-        start_depth=start,
-        stop_depth=stop,
-        step=step,
-        null_value=-999.25,
-        curves=curves,
-        data=data,
-        parameters=[{"mnemonic": "PARSER", "unit": "", "value": "binary-fallback"}],
-        depth_key="DEPT",
-    )
-
-
-def _parse_dlis_binary_fallback(content: bytes, filename: str) -> ParsedFile:
-    tokens = _extract_ascii_tokens(content)
-    run = _build_minimal_run_from_tokens(tokens, "DLIS", filename)
-    return ParsedFile(source_format="DLIS", well_name=filename.rsplit('.', 1)[0], uwi="", runs=[run])
-
-
-def _parse_lis_binary_fallback(content: bytes, filename: str) -> ParsedFile:
-    tokens = _extract_ascii_tokens(content)
-    run = _build_minimal_run_from_tokens(tokens, "LIS", filename)
-    return ParsedFile(source_format="LIS", well_name=filename.rsplit('.', 1)[0], uwi="", runs=[run])

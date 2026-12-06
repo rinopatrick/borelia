@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 
 import numpy as np
-import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 try:
+    from acl import request_role, request_subject
     from database import get_db
     from deps import require_admin, require_interpreter, require_viewer
     from models import ReportTemplate
 except ImportError:
+    from backend.acl import request_role, request_subject
     from backend.database import get_db
     from backend.deps import require_admin, require_interpreter, require_viewer
     from backend.models import ReportTemplate
@@ -68,8 +70,9 @@ def list_templates(db: Session = Depends(get_db), _role: str = Depends(require_v
 
 
 @router.post("", status_code=201)
-def create_template(data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
+def create_template(data: dict, request: Request, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     config = _config(data)
+    config["_created_by"] = request_subject(request) or "local"
     row = ReportTemplate(
         name=config["name"],
         description=config["description"],
@@ -82,11 +85,24 @@ def create_template(data: dict, db: Session = Depends(get_db), _role: str = Depe
 
 
 @router.put("/{template_id}")
-def update_template(template_id: int, data: dict, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
+def update_template(template_id: int, data: dict, request: Request, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
     row = db.query(ReportTemplate).filter(ReportTemplate.id == template_id).first()
     if not row:
         raise HTTPException(404, "Template not found")
+    try:
+        existing_cfg = json.loads(row.config_json or "{}")
+    except json.JSONDecodeError:
+        existing_cfg = {}
+    owner = str(existing_cfg.get("_created_by") or "")
+    actor = request_subject(request) or "local"
+    role = request_role(request)
+    if role != "admin" and owner and owner != actor:
+        raise HTTPException(403, "Only template owner or admin can update this template")
     config = _config(data)
+    if owner:
+        config["_created_by"] = owner
+    else:
+        config["_created_by"] = actor
     row.name = config["name"]
     row.description = config["description"]
     row.config_json = json.dumps(config)

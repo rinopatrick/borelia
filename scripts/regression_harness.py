@@ -23,6 +23,7 @@ as a check that passed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import sys
@@ -39,8 +40,17 @@ if str(_REPO_ROOT) not in sys.path:
 # 127.0.0.1 rather than localhost: on a dual-stack host `localhost` resolves to
 # ::1 first, and if a server is bound only to 127.0.0.1 the request can land on a
 # different process — which produced a confusing 404 from a stale instance.
-BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-HEADERS = {"X-User-Role": "interpreter", "Content-Type": "application/json"}
+BASE = (
+    os.environ.get("BORELIA_BASE_URL")
+    or os.environ.get("BASE_URL")
+    or "http://127.0.0.1:8000"
+).rstrip("/")
+_AUTH_TOKEN = os.environ.get("BORELIA_AUTH_TOKEN")
+HEADERS = (
+    {"Authorization": f"Bearer {_AUTH_TOKEN}", "Content-Type": "application/json"}
+    if _AUTH_TOKEN
+    else {"X-User-Role": "interpreter", "Content-Type": "application/json"}
+)
 
 failures: list[tuple] = []
 warnings: list[tuple] = []
@@ -119,13 +129,22 @@ def expect_ok(label, response, *, keys=()):
 
 def get_well_id() -> int:
     response = _request("wells list", _get, "/api/wells/")
+    if response is None:
+        raise RuntimeError("failed to reach /api/wells/")
     if response.status_code != 200 or not response.json():
         raise RuntimeError(f"no wells available (status {response.status_code})")
     return response.json()[0]["id"]
 
 
 def run() -> int:
-    wid = get_well_id()
+    try:
+        wid = get_well_id()
+    except RuntimeError as exc:
+        check("bootstrap [wells list]", False, str(exc))
+        print(json.dumps({"checked": checked, "failed": len(failures), "warned": len(warnings)}, indent=2))
+        for label, detail in failures:
+            print(f"FAIL {label}: {detail}")
+        return 1
 
     # ─── Health ─────────────────────────────────────────────────
     data = expect_ok("health", _request("health", _get, "/api/health"), keys=("status", "app", "version"))
@@ -209,7 +228,7 @@ def run() -> int:
     sw = _request("compute-sw", _post, f"/api/wells/{wid}/compute-sw",
                   {"model": "archie", "a": 1.0, "m": 2.0, "n": 2.0, "rw": 0.1,
                    "gr_clean": 20.0, "gr_shale": 120.0})
-    data = expect_ok("compute-sw", sw, keys=("sw", "vsh", "phie", "model", "stats"))
+    data = expect_ok("compute-sw", sw, keys=("sw", "vsh", "phie", "depth", "model", "stats"))
     if data:
         check("compute-sw [echoes model]", data["model"] == "archie", str(data["model"]))
         for field, lo, hi in (("sw", 0.0, 1.0), ("vsh", 0.0, 1.0), ("phie", 0.0, 0.6)):
@@ -217,9 +236,8 @@ def run() -> int:
             check(f"compute-sw [{field} present]", len(values) > 0, "all null")
             if values:
                 check(f"compute-sw [{field} in range]",
-                      all(lo <= v <= hi for v in values),
+                      all(isinstance(v, (int, float)) and math.isfinite(v) and lo <= v <= hi for v in values),
                       f"min={min(values)} max={max(values)} outside [{lo},{hi}]")
-        # Archie: Sw must fall as Rt rises. The demo curves give a spread of Rt.
         pairs = [(d, s) for d, s in zip(data["depth"], data["sw"]) if s is not None]
         if len(pairs) > 10:
             check("compute-sw [depth populated]", pairs[0][0] is not None,
@@ -242,6 +260,8 @@ def run() -> int:
         ("sensitivity", f"/api/wells/{wid}/sensitivity", {}, ()),
     ]:
         response = _request(label, _post, path, body)
+        if response is None:
+            continue
         # A 400 is acceptable when the demo well lacks a required curve; a 5xx is not.
         if response.status_code == 400:
             warn(label, f"skipped: {response.text[:110]}")
@@ -271,8 +291,8 @@ def run() -> int:
     expect_ok("report", report)
 
     pdf = _request("report-pdf", _get, f"/api/wells/{wid}/report-pdf")
-    if check("report-pdf [status]", pdf.status_code == 200,
-             f"status {pdf.status_code}: {pdf.text[:120]}"):
+    if pdf is not None and check("report-pdf [status]", pdf.status_code == 200,
+                                 f"status {pdf.status_code}: {pdf.text[:120]}"):
         check("report-pdf [content-type]",
               "application/pdf" in (pdf.headers.get("content-type") or ""),
               pdf.headers.get("content-type"))
@@ -282,15 +302,15 @@ def run() -> int:
               f"{len(pdf.content)} bytes")
 
     las = _request("export-las", _get, f"/api/wells/{wid}/export-las")
-    if check("export-las [status]", las.status_code == 200, str(las.status_code)):
+    if las is not None and check("export-las [status]", las.status_code == 200, str(las.status_code)):
         body = las.text
         for token in ("~Version", "~Well", "~Curve", "~Ascii"):
             check(f"export-las [{token}]", token in body,
                   f"{token} missing from the LAS header")
 
     bundle = _request("export-bundle", _get, f"/api/wells/{wid}/export-bundle")
-    if check("export-bundle [status]", bundle.status_code == 200,
-             f"status {bundle.status_code}: {bundle.text[:120]}"):
+    if bundle is not None and check("export-bundle [status]", bundle.status_code == 200,
+                                    f"status {bundle.status_code}: {bundle.text[:120]}"):
         check("export-bundle [zip magic bytes]",
               bundle.content[:2] == b"PK", repr(bundle.content[:8]))
         check("export-bundle [non-trivial size]", len(bundle.content) > 500,
@@ -314,8 +334,11 @@ def run() -> int:
               int(metrics["requests_total"]) > 10,
               f"requests_total={metrics['requests_total']}")
 
+    slo = expect_ok("ops slo-status", _request("ops slo-status", _get, "/api/ops/slo-status"), keys=("ok",))
+    if slo is not None:
+        check("ops slo-status [ok is True]", slo.get("ok") is True, str(slo))
+
     for label, path, keys in [
-        ("ops slo-status", "/api/ops/slo-status", ("ok",)),
         ("ops summary", "/api/ops/summary", ()),
         ("ops runbook", "/api/ops/runbook", ("alerts",)),
         ("ops contracts", "/api/ops/contracts", ("endpoints",)),

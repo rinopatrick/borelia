@@ -10,17 +10,13 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
 import datetime
-import io
 import json
 import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
     from timeutils import utcnow
@@ -28,46 +24,31 @@ except ImportError:
     from backend.timeutils import utcnow
 
 try:
-    from curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
     from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from audit import log_audit as _log_audit
-    from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from las_parser import LASParser
+    from database import get_db
+    from deps import get_well_log_run, require_admin, require_interpreter
+    from http_utils import unlink_artifact_files
     from semantics import apply_run_semantics
-    from uploads import read_upload
     from models import (
-        Annotation,
-        CompletionData,
-        CurveAlias,
+        CorePhoto,
+        CorePlug,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
-        ProductionData,
         Project,
-        RFTPoint,
+        ThinSection,
         Well,
+        WellMember,
         Zone,
     )
     from well_state import (
+        ARTIFACT_DIR,
         default_template_lock as _default_template_lock,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
         load_snapshots as _load_snapshots,
@@ -80,52 +61,35 @@ try:
         optional_float,
         optional_str,
         pick_typed,
-        require_float,
         require_int,
         require_str,
     )
 except ImportError:
-    from backend.curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
     from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
     from backend.audit import log_audit as _log_audit
-    from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from backend.las_parser import LASParser
+    from backend.database import get_db
+    from backend.deps import get_well_log_run, require_admin, require_interpreter
+    from backend.http_utils import unlink_artifact_files
     from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
     from backend.models import (
         WellMember,
-        Annotation,
-        CompletionData,
-        CurveAlias,
+        CorePhoto,
+        CorePlug,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
-        ProductionData,
         Project,
-        RFTPoint,
+        ThinSection,
         Well,
         Zone,
     )
     from backend.well_state import (
+        ARTIFACT_DIR,
         default_template_lock as _default_template_lock,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
         load_snapshots as _load_snapshots,
@@ -138,7 +102,6 @@ except ImportError:
         optional_float,
         optional_str,
         pick_typed,
-        require_float,
         require_int,
         require_str,
     )
@@ -154,7 +117,7 @@ router = APIRouter(prefix="/api/wells", tags=["wells"])
 _trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 try:
-    from decline import (
+    from decline import (  # noqa: F401 - re-exported for split well routers & tests
         compute_eur as _compute_eur,
         fit_exponential as _fit_exponential_decline,
         fit_hyperbolic as _fit_hyperbolic_decline,
@@ -162,14 +125,13 @@ try:
     from core_validation import fit_poro_perm, sw_baseline
     from petro_calibration import calibrate_phi_sh, calibrate_vsh
 except ImportError:
-    from backend.decline import (
+    from backend.decline import (  # noqa: F401 - re-exported for split well routers & tests
         compute_eur as _compute_eur,
         fit_exponential as _fit_exponential_decline,
         fit_hyperbolic as _fit_hyperbolic_decline,
     )
     from backend.core_validation import fit_poro_perm, sw_baseline
     from backend.petro_calibration import calibrate_phi_sh, calibrate_vsh
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
 def _to_float_or_none(value):
@@ -453,9 +415,30 @@ def delete_well(wid: int, db: Session = Depends(get_db)):
     w = db.query(Well).filter(Well.id == wid).first()
     if not w:
         raise HTTPException(404, "Well not found")
+    artifact_paths = (
+        [r[0] for r in db.query(ImageAsset.file_path).filter(ImageAsset.well_id == wid).all() if r[0]]
+        + [
+            r[0]
+            for r in db.query(CorePhoto.file_path)
+            .join(CorePlug, CorePhoto.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id == wid)
+            .all()
+            if r[0]
+        ]
+        + [
+            r[0]
+            for r in db.query(ThinSection.file_path)
+            .join(CorePlug, ThinSection.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id == wid)
+            .all()
+            if r[0]
+        ]
+    )
     _delete_well_data(db, wid)
     db.delete(w)
     db.commit()
+    _delete_well_state(wid)
+    unlink_artifact_files(artifact_paths, ARTIFACT_DIR)
 
 
 @router.put("/{wid}")
@@ -656,8 +639,8 @@ def template_lock_status(wid: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{wid}/template-lock")
-def lock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
-    actor = (data or {}).get("actor", _role)
+def lock_template(wid: int, request: Request, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_interpreter)):
+    actor = request_subject(request) or _role
     reason = (data or {}).get("reason", "Template QA signed")
     payload, signature = _snapshot_template_signature(db, wid)
 
@@ -677,8 +660,8 @@ def lock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _r
 
 
 @router.post("/{wid}/template-unlock")
-def unlock_template(wid: int, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_admin)):
-    actor = (data or {}).get("actor", _role)
+def unlock_template(wid: int, request: Request, data: dict = None, db: Session = Depends(get_db), _role: str = Depends(require_admin)):
+    actor = request_subject(request) or _role
     cleared = _default_template_lock()
     _set_template_lock(wid, cleared)
     _log_audit(db, "template_unlock", "well", entity_id=wid, well_id=wid, details=f"unlocked_by={actor}")
@@ -686,8 +669,8 @@ def unlock_template(wid: int, data: dict = None, db: Session = Depends(get_db), 
 
 
 @router.post("/{wid}/unlock")
-def unlock_well(wid: int, data: dict = None, _role: str = Depends(require_admin)):
-    actor = (data or {}).get("actor", _role)
+def unlock_well(wid: int, request: Request, data: dict = None, _role: str = Depends(require_admin)):
+    actor = request_subject(request) or _role
     _set_well_lock(wid, False, actor=actor, snapshot_id=None)
     return _get_well_lock(wid)
 
@@ -705,10 +688,11 @@ def get_snapshot(wid: int, snapshot_id: str):
 def approve_snapshot(
     wid: int,
     snapshot_id: str,
+    request: Request,
     data: dict = None,
     _role: str = Depends(require_interpreter),
 ):
-    actor = (data or {}).get("approved_by", _role)
+    actor = request_subject(request) or _role
     expected_version = (data or {}).get("expected_version")
 
     def _approve(snaps):
@@ -724,6 +708,15 @@ def approve_snapshot(
                         "expected_version": int(expected_version),
                         "current_version": current_version,
                         "snapshot_id": snapshot_id,
+                    },
+                )
+            if s.get("approved"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "snapshot already approved",
+                        "snapshot_id": snapshot_id,
+                        "current_version": current_version,
                     },
                 )
 
@@ -769,8 +762,12 @@ def diff_snapshot(wid: int, base_id: str, target_id: str):
     added_tops = [v for k, v in ttops.items() if k not in btops]
     removed_tops = [v for k, v in btops.items() if k not in ttops]
 
-    bz = {(z.get("name"), z.get("top_depth"), z.get("base_depth")) for z in base.get("zones", [])}
-    tz = {(z.get("name"), z.get("top_depth"), z.get("base_depth")) for z in target.get("zones", [])}
+    def _zone_key(z):
+        bottom = z.get("bottom_depth") if z.get("bottom_depth") is not None else z.get("base_depth")
+        return (z.get("name"), z.get("top_depth"), bottom)
+
+    bz = {_zone_key(z) for z in base.get("zones", [])}
+    tz = {_zone_key(z) for z in target.get("zones", [])}
 
     changed_params = {}
     bp = base.get("petro_params", {})
@@ -1020,10 +1017,7 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
     Uses RT/RESD curve values mapped to a blue-white-red color scale.
     """
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     curve_name = data.get("curve", "RT")
     n_bins = max(4, min(int(data.get("n_bins", 72)), 360))  # angular bins around borehole
@@ -1087,6 +1081,7 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
         "depth": depths_out,
         "image": image_data,
         "n_bins": n_bins,
+        "synthetic": True,
         "params": {"curve": cd.mnemonic, "v_min": round(10**v_min, 2), "v_max": round(10**v_max, 2)},
         "color_scale": "blue-white-red (log resistivity)",
     }
@@ -1094,13 +1089,14 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/seismic-tie")
 def seismic_tie(wid: int, payload: dict, db: Session = Depends(get_db)):
-    lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    well = db.query(Well).filter(Well.id == wid).first()
+    if not well:
+        raise HTTPException(404, "Well not found")
+    lr = get_well_log_run(db, wid, payload.get("log_run_id"))
     cds = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
     cmap = {c.mnemonic: c for c in cds}
-    rhob_cd = cmap.get("RHOB")
-    dt_cd = cmap.get("DT")
+    rhob_cd = cmap.get("RHOB") or cmap.get("RHOZ") or cmap.get("DEN")
+    dt_cd = cmap.get("DT") or cmap.get("DTC") or cmap.get("DTCO")
     dept_cd = cmap.get("DEPT") or cmap.get("DEPTH")
     if not rhob_cd or not dt_cd:
         raise HTTPException(400, "RHOB and DT curves are required")
@@ -1114,37 +1110,37 @@ def seismic_tie(wid: int, payload: dict, db: Session = Depends(get_db)):
         depth = np.linspace(float(lr.start_depth or 0.0), float(lr.stop_depth or 0.0), n)
     rhob, dt = rhob[:n], dt[:n]
 
-    vel = np.where(dt > 0, 1e6 / dt, np.nan)
-    ai = rhob * vel
-    ai = np.where(np.isfinite(ai), ai, np.nan)
-
-    rc = np.zeros(n)
-    for i in range(1, n):
-        a0, a1 = ai[i - 1], ai[i]
-        if np.isfinite(a0) and np.isfinite(a1) and abs(a1 + a0) > 1e-12:
-            rc[i] = (a1 - a0) / (a1 + a0)
-        else:
-            rc[i] = 0.0
-
     freq = float(payload.get("frequency_hz", 30.0) or 30.0)
     freq = max(20.0, min(60.0, freq))
-    dt_s = 0.001
-    t = np.arange(-0.064, 0.064 + dt_s, dt_s)
-    pf = np.pi * freq * t
-    wavelet = (1.0 - 2.0 * (pf ** 2)) * np.exp(-(pf ** 2))
-    synthetic = np.convolve(rc, wavelet, mode="same")
+    try:
+        try:
+            from synthetic import compute_synthetic_seismogram as _synth
+        except ImportError:
+            from backend.synthetic import compute_synthetic_seismogram as _synth
+        result = _synth(
+            dt,
+            rhob,
+            depth,
+            dt_unit=dt_cd.unit or "US/F",
+            depth_unit=well.depth_unit or "FT",
+            wavelet_freq=freq,
+            polarity=str(payload.get("polarity", "normal")),
+            phase=int(float(payload.get("phase", 0) or 0)),
+            max_points=1200,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
-    step = max(1, int(n / 1200))
     return {
-        "depth": np.where(np.isnan(depth[::step]), None, depth[::step]).tolist(),
-        "ai": np.where(np.isnan(ai[::step]), None, ai[::step]).tolist(),
-        "rc": rc[::step].tolist(),
-        "synthetic": synthetic[::step].tolist(),
-        "frequency_hz": freq,
-        "wavelet": {
-            "time": t.tolist(),
-            "amplitude": wavelet.tolist(),
-        },
+        "depth": result["depth"],
+        "twt": result["twt"],
+        "ai": result["ai"],
+        "rc": result["rc"],
+        "synthetic": result["synthetic"],
+        "frequency_hz": result["params"]["wavelet_freq"],
+        "wavelet": result["wavelet"],
+        "params": result["params"],
+        "stats": result["stats"],
     }
 
 
@@ -1199,7 +1195,7 @@ def image_log_get(wid: int, db: Session = Depends(get_db)):
         "image": image,
         "n_bins": n_bins,
         "curve_used": amp_cd.mnemonic,
-        "synthetic": amp_cd.mnemonic == "GR",
+        "synthetic": True,
     }
 
 

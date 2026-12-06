@@ -23,7 +23,7 @@ Fill this after each security/deployment hardening cycle.
 - Evidence:
 
 ### 3) TLS policy
-- `BORELIA_REQUIRE_TLS` value:
+- `BORELIA_REQUIRE_HTTPS` value:
 - TLS enforcement verified: yes/no
 - Evidence:
 

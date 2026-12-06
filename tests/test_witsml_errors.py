@@ -13,6 +13,7 @@ from backend.main import app
 
 client = TestClient(app)
 INTERPRETER = {"X-User-Role": "interpreter"}
+ADMIN = {"X-User-Role": "admin"}
 
 
 def test_witsml_test_unconfigured_is_400(monkeypatch):
@@ -20,7 +21,8 @@ def test_witsml_test_unconfigured_is_400(monkeypatch):
     monkeypatch.delenv("BORELIA_WITSML_USER", raising=False)
     monkeypatch.delenv("BORELIA_WITSML_PASSWORD", raising=False)
     monkeypatch.delenv("BORELIA_WITSML_TOKEN", raising=False)
-    r = client.post("/api/interop/witsml/test", headers=INTERPRETER)
+    assert client.post("/api/interop/witsml/test", headers=INTERPRETER).status_code == 403
+    r = client.post("/api/interop/witsml/test", headers=ADMIN)
     assert r.status_code == 400
 
 

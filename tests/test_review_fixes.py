@@ -110,7 +110,12 @@ def test_collab_websocket_requires_token(jwt_mode, make_well):
             ws.receive_json()
 
     token = _jwt("viewer")
-    with client.websocket_connect(f"/ws/collab/{wid}?user=u1&token={token}") as ws:
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/collab/{wid}?user=u1&token={token}") as ws:
+            ws.receive_json()
+
+    ticket = client.post("/api/users/ws-ticket", headers={"Authorization": f"Bearer {token}"}).json()["ticket"]
+    with client.websocket_connect(f"/ws/collab/{wid}?user=u1&ticket={ticket}") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "peers"
 
@@ -278,6 +283,7 @@ def test_bulk_upload_accepts_multipart(make_well):
 def test_metrics_refresh_reads_another_workers_file(tmp_path, monkeypatch):
     from backend import observability
 
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     path = tmp_path / "metrics.json"
     monkeypatch.setattr(observability, "METRICS_FILE", str(path))
     path.write_text(json.dumps({"requests_total": 7, "latency_ms_count": 0, "recent_events": []}), encoding="utf-8")
@@ -350,8 +356,8 @@ def test_dlis_fallback_reports_a_warning():
     tokens = []
     for i in range(10):
         tokens.extend([str(1000.0 + i), str(40.0 + i), str(2.5)])
-    parsed = parse_dlis_content(("HEADER " + " ".join(tokens)).encode("latin1"), "x.dlis")
-    assert parsed.warnings, "fallback parser must tell the caller the curves are heuristic"
+    with pytest.raises(ValueError, match="Failed to parse DLIS"):
+        parse_dlis_content(("HEADER " + " ".join(tokens)).encode("latin1"), "x.dlis")
 
 # ─── Ops evidence / numpy compatibility ────────────────────────
 

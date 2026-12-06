@@ -114,6 +114,17 @@ def current_petro_params_payload(db: Session, wid: int) -> dict:
     }
 
 
+def _load_locks_unlocked() -> dict:
+    if not os.path.exists(LOCK_FILE):
+        return {}
+    try:
+        with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_locks() -> dict:
     if _db_enabled():
         try:
@@ -122,13 +133,8 @@ def load_locks() -> dict:
             from backend.state_backend import load_well_state
         data = load_well_state("locks", {})
         return data if isinstance(data, dict) else {}
-    if not os.path.exists(LOCK_FILE):
-        return {}
-    try:
-        with open(LOCK_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with interprocess_lock(LOCK_FILE):
+        return _load_locks_unlocked()
 
 
 def save_locks(data: dict):
@@ -172,7 +178,7 @@ def set_well_lock(wid: int, locked: bool, actor: str = "system", snapshot_id: st
         return
 
     with interprocess_lock(LOCK_FILE):
-        locks = load_locks()
+        locks = _load_locks_unlocked()
         current = locks.get(str(wid), {}) if isinstance(locks.get(str(wid), {}), dict) else {}
         current.update({
             "locked": bool(locked),
@@ -209,7 +215,7 @@ def set_template_lock(wid: int, lock_payload: dict):
         return
 
     with interprocess_lock(LOCK_FILE):
-        locks = load_locks()
+        locks = _load_locks_unlocked()
         entry = locks.get(str(wid), {}) if isinstance(locks.get(str(wid), {}), dict) else {}
         entry["template_lock"] = lock_payload
         locks[str(wid)] = entry
@@ -225,7 +231,20 @@ def snapshot_path(wid: int) -> str:
 
 def snapshot_lock(wid: int):
     """Cross-process lock for a read-modify-write of one well's snapshots."""
-    return interprocess_lock(os.path.join(SNAPSHOT_DIR, f"well_{wid}"), timeout=10.0)
+    return interprocess_lock(snapshot_path(wid), timeout=10.0)
+
+
+def _load_snapshots_unlocked(wid: int):
+    p = snapshot_path(wid)
+    if not os.path.exists(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8") as f:  # codeql[py/path-injection]
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        # Corrupt/partial file fallback
+        return []
 
 
 def load_snapshots(wid: int):
@@ -236,15 +255,8 @@ def load_snapshots(wid: int):
             from backend.state_backend import load_well_state
         data = load_well_state(f"snapshots:{wid}", [])
         return data if isinstance(data, list) else []
-    p = snapshot_path(wid)
-    if not os.path.exists(p):
-        return []
-    try:
-        with open(p, "r", encoding="utf-8") as f:  # codeql[py/path-injection]
-            return json.load(f)
-    except Exception:
-        # Corrupt/partial file fallback
-        return []
+    with snapshot_lock(wid):
+        return _load_snapshots_unlocked(wid)
 
 
 def save_snapshots(wid: int, snapshots):
@@ -271,7 +283,7 @@ def mutate_snapshots(wid: int, fn):
             from backend.state_backend import mutate_well_state
         return mutate_well_state(f"snapshots:{wid}", fn, [])
     with snapshot_lock(wid):
-        snapshots = load_snapshots(wid)
+        snapshots = _load_snapshots_unlocked(wid)
         result = fn(snapshots)
         save_snapshots(wid, snapshots)
         return result
@@ -298,14 +310,15 @@ def delete_well_state(wid: int) -> None:
         return
 
     with interprocess_lock(LOCK_FILE):
-        locks = load_locks()
+        locks = _load_locks_unlocked()
         if str(wid) in locks:
             locks.pop(str(wid), None)
             save_locks(locks)
-    try:
-        os.remove(snapshot_path(wid))  # codeql[py/path-injection]
-    except FileNotFoundError:
-        pass
+    with snapshot_lock(wid):
+        try:
+            os.remove(snapshot_path(wid))  # codeql[py/path-injection]
+        except FileNotFoundError:
+            pass
 
 def delete_well_data(db: Session, wid: int) -> None:
     """Remove child rows that are not covered by ORM cascades.
@@ -331,7 +344,6 @@ def delete_well_data(db: Session, wid: int) -> None:
     db.query(CorrelationProfile).filter(
         (CorrelationProfile.well_a_id == wid) | (CorrelationProfile.well_b_id == wid)
     ).delete(synchronize_session=False)
-    delete_well_state(wid)
 
 # Aliases matching the names main.py used before these moved, so no call site in
 # main.py had to change.

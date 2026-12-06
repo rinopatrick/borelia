@@ -92,22 +92,49 @@ def _save(data: dict[str, Any]) -> None:
     os.replace(tmp, RATE_LIMIT_FILE)
 
 
+def _safe_entry_deadline(entry: Any, field: str) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    try:
+        val = float(entry.get(field, 0))
+    except (TypeError, ValueError):
+        return None
+    if val != val:
+        return None
+    return val
+
+
 def _prune(data: dict[str, Any], now: float) -> None:
-    buckets = data.get("buckets", {})
-    locks = data.get("locks", {})
-    for key in [k for k, v in buckets.items() if float(v.get("reset_at", 0)) <= now]:
-        buckets.pop(key, None)
-    for key in [k for k, v in locks.items() if float(v.get("until", 0)) <= now]:
-        locks.pop(key, None)
-    # Bound the file if a caller sprays distinct usernames/IPs.
-    if len(buckets) + len(locks) > _MAX_KEYS:
+    raw_buckets = data.get("buckets")
+    raw_locks = data.get("locks")
+    buckets = raw_buckets if isinstance(raw_buckets, dict) else {}
+    locks = raw_locks if isinstance(raw_locks, dict) else {}
+
+    clean_buckets: dict[str, dict[str, Any]] = {}
+    for key, val in list(buckets.items()):
+        deadline = _safe_entry_deadline(val, "reset_at")
+        if deadline is not None and deadline > now:
+            clean_buckets[key] = val
+
+    clean_locks: dict[str, dict[str, Any]] = {}
+    for key, val in list(locks.items()):
+        deadline = _safe_entry_deadline(val, "until")
+        if deadline is not None and deadline > now:
+            clean_locks[key] = val
+
+    # Bound the file if a caller sprays distinct usernames/IPs without wiping newer active buckets.
+    if len(clean_buckets) + len(clean_locks) > _MAX_KEYS:
         keep = sorted(
-            list(buckets.items()) + list(locks.items()),
-            key=lambda kv: float(kv[1].get("reset_at", kv[1].get("until", 0))),
+            [("b", k, v, float(v["reset_at"])) for k, v in clean_buckets.items()]
+            + [("l", k, v, float(v["until"])) for k, v in clean_locks.items()],
+            key=lambda item: item[3],
             reverse=True,
         )[:_MAX_KEYS]
-        data["buckets"] = {k: v for k, v in keep if k in buckets}
-        data["locks"] = {k: v for k, v in keep if k in locks}
+        clean_buckets = {k: v for kind, k, v, _ in keep if kind == "b"}
+        clean_locks = {k: v for kind, k, v, _ in keep if kind == "l"}
+
+    data["buckets"] = clean_buckets
+    data["locks"] = clean_locks
 
 
 def _mutate(fn):

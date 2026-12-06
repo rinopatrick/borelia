@@ -13,6 +13,7 @@ from backend.main import app
 
 client = TestClient(app)
 INTERPRETER = {"X-User-Role": "interpreter"}
+ADMIN = {"X-User-Role": "admin"}
 
 
 def _clear_osdu(monkeypatch):
@@ -22,7 +23,8 @@ def _clear_osdu(monkeypatch):
 
 def test_osdu_test_unconfigured_is_400(monkeypatch):
     _clear_osdu(monkeypatch)
-    r = client.post("/api/interop/osdu/test", headers=INTERPRETER)
+    assert client.post("/api/interop/osdu/test", headers=INTERPRETER).status_code == 403
+    r = client.post("/api/interop/osdu/test", headers=ADMIN)
     assert r.status_code == 400
 
 
@@ -46,5 +48,5 @@ def test_osdu_transport_failure_is_502(monkeypatch):
     def boom(cfg, method, path, body=None):
         raise ConnectionError("refused")
     monkeypatch.setattr(interop, "osdu_request", boom)
-    r = client.post("/api/interop/osdu/test", headers=INTERPRETER)
+    r = client.post("/api/interop/osdu/test", headers=ADMIN)
     assert r.status_code == 502

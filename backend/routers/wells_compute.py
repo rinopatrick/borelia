@@ -10,17 +10,10 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
-import datetime
-import io
-import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
     from timeutils import utcnow
@@ -36,55 +29,28 @@ try:
         density_porosity,
         qc_summary,
     )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
-    from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
+    from database import get_db
+    from deps import get_well_log_run, require_interpreter
+    from petro_deterministic import (
+        coates_permeability,
+        fzi_permeability,
+        porosity_blend as _porosity_blend,
+        sdr_permeability,
+        timur_permeability,
+        vclay as _vclay,
+        water_saturation as _water_saturation,
     )
-    from las_parser import LASParser
-    from saturation import saturation
-    from petro_deterministic import vclay as _vclay, porosity_blend as _porosity_blend
     from semantics import apply_run_semantics
-    from uploads import read_upload
     from models import (
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
     )
     from validation import (
         optional_float,
         optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
 except ImportError:
     from backend.curve_corrections import (
@@ -95,84 +61,41 @@ except ImportError:
         density_porosity,
         qc_summary,
     )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
-    from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
+    from backend.database import get_db
+    from backend.deps import get_well_log_run, require_interpreter
+    from backend.petro_deterministic import (
+        coates_permeability,
+        fzi_permeability,
+        porosity_blend as _porosity_blend,
+        sdr_permeability,
+        timur_permeability,
+        vclay as _vclay,
+        water_saturation as _water_saturation,
     )
-    from backend.las_parser import LASParser
-    from backend.saturation import saturation
-    from backend.petro_deterministic import vclay as _vclay, porosity_blend as _porosity_blend
     from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
     from backend.models import (
-        WellMember,
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
     )
     from backend.validation import (
         optional_float,
         optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
 
 try:
     from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
+        _aligned,
+        _first_curve,
+        _semantic_curves,
     )
 except ImportError:
     from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
+        _aligned,
+        _first_curve,
+        _semantic_curves,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
@@ -193,10 +116,12 @@ def auto_depth_match(wid: int, data: dict, db: Session = Depends(get_db)):
     run_b_raw = data.get("run_b")
     if run_a_raw is None or run_b_raw is None:
         raise HTTPException(400, "run_a and run_b are required")
-    run_a = int(run_a_raw)
-    run_b = int(run_b_raw)
+    run_a_lr = get_well_log_run(db, wid, run_a_raw)
+    run_b_lr = get_well_log_run(db, wid, run_b_raw)
+    run_a = run_a_lr.id
+    run_b = run_b_lr.id
     mnemonic = data.get("mnemonic", "GR")
-    max_shift = float(data.get("max_shift", 50))
+    max_shift = max(0.0, min(abs(float(data.get("max_shift", 50))), 500.0))
 
     cd_a = db.query(CurveData).filter(CurveData.log_run_id == run_a, CurveData.mnemonic == mnemonic).first()
     cd_b = db.query(CurveData).filter(CurveData.log_run_id == run_b, CurveData.mnemonic == mnemonic).first()
@@ -214,7 +139,7 @@ def auto_depth_match(wid: int, data: dict, db: Session = Depends(get_db)):
     b_dept = np.frombuffer(dept_b_cd.data_binary, dtype=np.float64).copy()
 
     # Interpolate both onto common grid
-    step = float(db.query(LogRun).filter(LogRun.id == run_a).first().step or 0.5)
+    step = float(run_a_lr.step or 0.5)
     d_min = max(a_dept[0], b_dept[0])
     d_max = min(a_dept[-1], b_dept[-1])
     if d_max <= d_min:
@@ -268,9 +193,7 @@ def auto_pick_tops(wid: int, data: dict, db: Session = Depends(get_db), _role: s
     min_gap = float(data.get("min_gap", 20))  # minimum depth gap between picks (ft)
 
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run found")
+    lr = get_well_log_run(db, wid, lr_id)
 
     cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == curve).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -354,9 +277,7 @@ def strat_normalize(wid: int, data: dict, db: Session = Depends(get_db)):
     ref_depth = top.depth
 
     # Get curve data
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == mnemonic).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
@@ -526,15 +447,15 @@ def compute_permeability(wid: int, data: dict, db: Session = Depends(get_db)):
             "stats": _stats(fzi),
         }
 
-    # Load optional NMR T2 geometric mean curve
+    # Load optional NMR T2 geometric mean curve from semantic curves
+    t2_mn_req = str(data.get("t2gm_curve", "T2GM") or "T2GM").upper()
+    t2gm_raw = _first_curve(by_name, [t2_mn_req, "T2GM", "T2LM", "T2_LOG_MEAN", "T2GEOM", "NMR_T2GM"])
+    t2gm = _aligned(t2gm_raw, n) if t2gm_raw is not None else None
     t2_cd = None
-    for t2_mn in [data.get("t2gm_curve", "T2GM"), "T2LM", "T2_LOG_MEAN", "T2GEOM"]:
-        if not t2_mn:
-            continue
+    for t2_mn in [t2_mn_req, "T2LM", "T2_LOG_MEAN", "T2GEOM", "NMR_T2GM"]:
         t2_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == t2_mn).first()
         if t2_cd:
             break
-    t2gm = np.frombuffer(t2_cd.data_binary, dtype=np.float64).copy() if t2_cd else None
 
     available = {}
 
@@ -547,18 +468,17 @@ def compute_permeability(wid: int, data: dict, db: Session = Depends(get_db)):
             "fzi": _fzi(arr, phie_clip),
         }
 
-    # Coates: k = ((phi^4)/(Swir^2))*C
-    k_coates = ((phie_clip ** 4) / (swir_clip ** 2)) * coates_c
+    # Coates (Timur-Coates): k = C * phi^4 * ((1 - Swir) / Swir)^2
+    k_coates = coates_permeability(phie_clip, swir_clip, c=coates_c)
     _add_model("coates", k_coates)
 
-    # Timur: k = a*(phi^4.4)/(Swir^2)
-    k_timur = timur_a * (phie_clip ** 4.4) / (swir_clip ** 2)
+    # Timur (1968): k = a * (100 * phi)^4.4 / (100 * Swir)^2
+    k_timur = timur_permeability(phie_clip, swir_clip, a=timur_a)
     _add_model("timur", k_timur)
 
     # SDR (requires NMR T2gm): k = a * phi^4 * T2gm^2
     if t2gm is not None:
-        t2_clip = np.where(np.isfinite(t2gm) & (t2gm > 0), t2gm, np.nan)
-        k_sdr = sdr_a * (phie_clip ** 4) * (t2_clip ** 2)
+        k_sdr = sdr_permeability(phie_clip, t2gm, a=sdr_a)
         _add_model("sdr", k_sdr)
 
     selected_models = list(available.keys()) if model == "all" else [model]
@@ -631,6 +551,7 @@ def compute_permeability(wid: int, data: dict, db: Session = Depends(get_db)):
                 data_binary=np.where(np.isfinite(arr), arr, np.nan).tobytes(),
             ))
             saved.append(mnemonic)
+        lr.updated_at = utcnow()
         db.commit()
         result["saved"] = {"log_run_id": lr.id, "mnemonics": saved}
 
@@ -657,6 +578,10 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     output_name = str(data.get("output_name", "")).strip().upper()
     if not expression or not output_name:
         raise HTTPException(400, "expression and output_name are required")
+    if output_name in {"DEPT", "DEPTH"}:
+        raise HTTPException(400, "Cannot overwrite depth curve")
+    if len(expression) > 500:
+        raise HTTPException(400, "Expression exceeds 500 character limit")
 
     lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.id.desc()).first()
     if not lr:
@@ -676,6 +601,12 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     }
     tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expression)
 
+    def _safe_pow(a, b):
+        b_arr = np.asarray(b, dtype=np.float64)
+        if np.any(~np.isfinite(b_arr)) or np.any(np.abs(b_arr) > 100.0):
+            raise ValueError("exponent magnitude exceeds limit (100)")
+        return np.power(a, b)
+
     safe_ns = {
         "np": np,
         "sqrt": np.sqrt,
@@ -691,7 +622,7 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
         "arccos": np.arccos,
         "arctan": np.arctan,
         "exp": np.exp,
-        "power": np.power,
+        "power": _safe_pow,
         "minimum": np.minimum,
         "maximum": np.maximum,
     }
@@ -713,12 +644,14 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
     def _safe_eval(expr: str):
         """Evaluate arithmetic, curve names and the allow-listed numpy calls."""
         tree = _ast.parse(expr, mode="eval")
+        if sum(1 for _ in _ast.walk(tree)) > 100:
+            raise ValueError("expression exceeds AST complexity limit")
         binops = {
             _ast.Add: lambda a, b: a + b,
             _ast.Sub: lambda a, b: a - b,
             _ast.Mult: lambda a, b: a * b,
             _ast.Div: lambda a, b: a / b,
-            _ast.Pow: lambda a, b: a ** b,
+            _ast.Pow: _safe_pow,
             _ast.Mod: lambda a, b: a % b,
         }
 
@@ -787,6 +720,7 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
         db.add(new_cd)
         curve_name = output_name
 
+    lr.updated_at = utcnow()
     db.commit()
 
     return {
@@ -801,15 +735,9 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/dual-water")
 def compute_dual_water(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Compute Sw using Dual-Water model (Clavier et al. 1977).
-    Sw = sqrt( (a * Rw) / (phi^m * Rt) * (1 - (Rw/Rwb) * (Vsh * phi_sh / phi)) )
-    Simplified: Sw_dw = Sw_archie * correction_factor
-    """
+    """Compute effective porosity and effective Sw using Clavier (1977) Dual-Water model."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     dept, by_name = _semantic_curves(db, lr)
     n = len(dept)
@@ -817,57 +745,61 @@ def compute_dual_water(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "Log run has no depth samples")
     rt = _first_curve(by_name, ["RT", "RESD", "RILD", "ILD"])
     nphi = _first_curve(by_name, ["NPHI", "NPHI_LS"])
+    rhob = _first_curve(by_name, ["RHOB", "RHOZ", "DEN"])
     gr = _first_curve(by_name, ["GR", "SGR", "CGR"])
     if rt is None or nphi is None:
         raise HTTPException(400, "Need RT and NPHI curves")
     rt = _aligned(rt, n)
     nphi = _aligned(nphi, n)
-    gr = _aligned(gr, n)
+    rhob = _aligned(rhob, n) if rhob is not None else np.full(n, np.nan)
+    gr = _aligned(gr, n) if gr is not None else None
 
     a_v = float(data.get("a", 1.0))
     m_v = float(data.get("m", 2.0))
     n_v = float(data.get("n", 2.0))
     rw = float(data.get("rw", 0.1))
-    rwb = float(data.get("rwb", 0.03))  # bound water resistivity
-    phi_sh = float(data.get("phi_sh", 0.30))  # shale porosity
+    rwb = float(data.get("rwb", 0.03))
+    phi_sh = float(data.get("phi_sh", 0.30))
+    rho_ma = float(data.get("rho_ma", 2.65))
+    rho_f = float(data.get("rho_f", 1.0))
+    vsh_method = str(data.get("vsh_method", "larionov_tertiary")).lower()
 
-    # Vsh from GR
-    gr_valid = gr[~np.isnan(gr) & (gr > 0)]
-    gr_min = float(np.min(gr_valid)) if len(gr_valid) else 0
-    gr_max = float(np.max(gr_valid)) if len(gr_valid) else 150
-    if gr_max == gr_min:
-        gr_max = gr_min + 1
+    if gr is not None and not np.all(np.isnan(gr)):
+        gr_valid = gr[~np.isnan(gr) & (gr > 0)]
+        gr_clean = float(data.get("gr_clean", np.min(gr_valid) if len(gr_valid) else 0.0))
+        gr_shale = float(data.get("gr_shale", np.max(gr_valid) if len(gr_valid) else 150.0))
+        if gr_shale <= gr_clean:
+            gr_shale = gr_clean + 1.0
+        vsh_arr = _vclay(gr, gr_clean, gr_shale, method=vsh_method)
+        vsh_arr[np.isnan(gr)] = np.nan
+    else:
+        vsh_arr = np.zeros(n, dtype=float)
 
-    sw = np.full(n, np.nan)
-    vsh_arr = np.full(n, np.nan)
-    phie_arr = np.full(n, np.nan)
-    bvw_arr = np.full(n, np.nan)
-
-    for i in range(n):
-        if np.isnan(rt[i]) or np.isnan(nphi[i]) or rt[i] <= 0 or nphi[i] < 0:
-            continue
-        igr = (gr[i] - gr_min) / (gr_max - gr_min) if gr_max > gr_min else 0
-        vsh_v = max(0, min(1, igr))
-        vsh_arr[i] = vsh_v
-
-        phi_t = max(0.01, nphi[i])
-        # Dual-water: effective porosity = total - bound water
-        phi_e = phi_t * (1 - vsh_v * (1 - phi_sh / max(phi_t, 0.01)))
-        phi_e = max(0.01, phi_e)
-        phie_arr[i] = phi_e
-
-        # Sw calculation with bound water correction
-        sw_archie = (a_v * rw / (phi_e ** m_v * rt[i])) ** (1.0 / n_v)
-        # Bound water volume
-        vwb = vsh_v * phi_sh
-        # Dual-water correction
-        if phi_e > 0:
-            correction = 1 - (rw / rwb) * (vwb / phi_e)
-            sw_v = sw_archie * max(0, correction)
-        else:
-            sw_v = 1.0
-        sw[i] = max(0, min(1, sw_v))
-        bvw_arr[i] = sw[i] * phi_e  # bulk volume water
+    phie_arr = _porosity_blend(
+        nphi,
+        rhob,
+        np.nan_to_num(vsh_arr, nan=0.0),
+        rho_ma=rho_ma,
+        rho_f=rho_f,
+        phi_sh=phi_sh,
+    )
+    sw = _water_saturation(
+        "dual_water",
+        rt,
+        phie_arr,
+        np.nan_to_num(vsh_arr, nan=0.0),
+        a=a_v,
+        m=m_v,
+        n=n_v,
+        rw=rw,
+        rwb=rwb,
+        phi_sh=phi_sh,
+    )
+    bad_input = np.isnan(rt) | np.isnan(nphi) | (rt <= 0) | (nphi < 0)
+    sw = np.where(bad_input, np.nan, sw)
+    phie_arr = np.where(bad_input, np.nan, phie_arr)
+    vsh_arr = np.where(bad_input, np.nan, vsh_arr)
+    bvw_arr = sw * phie_arr
 
     valid_sw = sw[~np.isnan(sw)]
     valid_phie = phie_arr[~np.isnan(phie_arr)]
@@ -875,10 +807,10 @@ def compute_dual_water(wid: int, data: dict, db: Session = Depends(get_db)):
 
     return {
         "depth": dept.tolist(),
-        "sw": sw.tolist(),
-        "vsh": vsh_arr.tolist(),
-        "phie": phie_arr.tolist(),
-        "bvw": bvw_arr.tolist(),
+        "sw": [None if np.isnan(v) else round(float(v), 4) for v in sw],
+        "vsh": [None if np.isnan(v) else round(float(v), 4) for v in vsh_arr],
+        "phie": [None if np.isnan(v) else round(float(v), 4) for v in phie_arr],
+        "bvw": [None if np.isnan(v) else round(float(v), 4) for v in bvw_arr],
         "stats": {
             "sw_mean": round(float(np.mean(valid_sw)), 4) if len(valid_sw) else None,
             "sw_median": round(float(np.median(valid_sw)), 4) if len(valid_sw) else None,
@@ -887,20 +819,15 @@ def compute_dual_water(wid: int, data: dict, db: Session = Depends(get_db)):
             "model": "dual_water",
             "rwb": rwb,
             "phi_sh": phi_sh,
-        }
+        },
     }
 
 
 @router.post("/{wid}/vcl-models")
 def compute_vcl_models(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Compute Vclay using multiple models for comparison.
-    Models: larionov_tertiary, larionov_old, clavier, steiber, linear_igr
-    """
+    """Compute Vclay using multiple models for comparison via shared vclay kernel."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     dept, by_name = _semantic_curves(db, lr)
     gr = _first_curve(by_name, ["GR", "SGR", "CGR"])
@@ -911,51 +838,23 @@ def compute_vcl_models(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "Log run has no depth samples")
     gr = _aligned(gr, n)
 
-    gr_clean = float(data.get("gr_clean", 20))  # GR in clean sand
-    gr_shale = float(data.get("gr_shale", 120))  # GR in shale
+    gr_clean = float(data.get("gr_clean", 20))
+    gr_shale = float(data.get("gr_shale", 120))
+    if gr_shale <= gr_clean:
+        raise HTTPException(400, "gr_shale must exceed gr_clean")
 
-    results = {
-        "depth": dept.tolist(),
-        "igr": np.full(n, np.nan).tolist(),
-        "larionov_tertiary": np.full(n, np.nan).tolist(),
-        "larionov_old": np.full(n, np.nan).tolist(),
-        "clavier": np.full(n, np.nan).tolist(),
-        "steiber": np.full(n, np.nan).tolist(),
-    }
-
-    for i in range(n):
-        if np.isnan(gr[i]) or gr[i] < 0:
-            continue
-        # IGR (Linear Gamma Ray Index)
-        igr = (gr[i] - gr_clean) / (gr_shale - gr_clean) if gr_shale > gr_clean else 0
-        igr = max(0, min(1, igr))
-        results["igr"][i] = round(igr, 4)
-
-        # Larionov (Tertiary rocks): Vcl = 0.083 * (2^(3.7*IGR) - 1)
-        vcl_lt = 0.083 * (2 ** (3.7 * igr) - 1)
-        results["larionov_tertiary"][i] = round(max(0, min(1, vcl_lt)), 4)
-
-        # Larionov (Older rocks): Vcl = 0.33 * (2^(2*IGR) - 1)
-        vcl_lo = 0.33 * (2 ** (2 * igr) - 1)
-        results["larionov_old"][i] = round(max(0, min(1, vcl_lo)), 4)
-
-        # Clavier et al.: Vcl = 1.7 - sqrt(3.38 - (IGR + 0.7)^2)
-        vcl_c = 1.7 - np.sqrt(max(0, 3.38 - (igr + 0.7) ** 2))
-        results["clavier"][i] = round(max(0, min(1, vcl_c)), 4)
-
-        # Steiber: Vcl = IGR / (3 - 2*IGR)
-        vcl_s = igr / (3 - 2 * igr) if (3 - 2 * igr) > 0 else 1.0
-        results["steiber"][i] = round(max(0, min(1, vcl_s)), 4)
-
-    # Summary stats
+    bad_gr = np.isnan(gr) | (gr < 0)
+    results = {"depth": dept.tolist()}
     summary = {}
     for model in ["igr", "larionov_tertiary", "larionov_old", "clavier", "steiber"]:
-        vals = [v for v in results[model] if v is not None and not np.isnan(v)]
+        arr = np.where(bad_gr, np.nan, _vclay(gr, gr_clean, gr_shale, method=model))
+        results[model] = [round(float(v), 4) if np.isfinite(v) else np.nan for v in arr]
+        vals = arr[np.isfinite(arr)]
         summary[model] = {
-            "mean": round(float(np.mean(vals)), 4) if vals else None,
-            "median": round(float(np.median(vals)), 4) if vals else None,
-            "min": round(float(np.min(vals)), 4) if vals else None,
-            "max": round(float(np.max(vals)), 4) if vals else None,
+            "mean": round(float(np.mean(vals)), 4) if len(vals) else None,
+            "median": round(float(np.median(vals)), 4) if len(vals) else None,
+            "min": round(float(np.min(vals)), 4) if len(vals) else None,
+            "max": round(float(np.max(vals)), 4) if len(vals) else None,
         }
 
     return {"results": results, "summary": summary, "params": {"gr_clean": gr_clean, "gr_shale": gr_shale}}
@@ -965,10 +864,7 @@ def compute_vcl_models(wid: int, data: dict, db: Session = Depends(get_db)):
 def classify_lithology(wid: int, data: dict, db: Session = Depends(get_db)):
     """Automated lithology classification from GR with optional RHOB/NPHI crossplot criteria."""
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     method = str(data.get("method", "gr_rhob_nphi")).strip().lower()
     if method not in {"gr_only", "gr_rhob_nphi", "crossplot"}:
@@ -994,20 +890,13 @@ def classify_lithology(wid: int, data: dict, db: Session = Depends(get_db)):
     dept = np.frombuffer(dept_cd.data_binary, dtype=np.float64).copy() if dept_cd else np.arange(n, dtype=np.float64)
 
     lith_code = np.zeros(n, dtype=np.int32)
-    vcl_array = np.full(n, np.nan)
+    vcl_array = np.where(np.isnan(gr), np.nan, _vclay(gr, gr_min, gr_max, method="larionov_tertiary"))
 
     for i in range(n):
         gv = gr[i]
         if np.isnan(gv):
             continue
-
-        igr = (gv - gr_min) / (gr_max - gr_min)
-        igr = max(0.0, min(1.0, float(igr)))
-
-        # Vcl models from GR (Larionov tertiary default)
-        vcl_larionov_tertiary = 0.083 * (2 ** (3.7 * igr) - 1)
-        vcl = max(0.0, min(1.0, float(vcl_larionov_tertiary)))
-        vcl_array[i] = vcl
+        vcl = float(vcl_array[i])
 
         rv = rhob[i] if i < len(rhob) else np.nan
         nv = nphi[i] if i < len(nphi) else np.nan
@@ -1148,20 +1037,20 @@ def compute_saturation(wid: int, data: dict, db: Session = Depends(get_db)):
     rwb = float(data.get("rwb", 0.03))
     qv = float(data.get("qv", 0.0))  # meq/mL for waxman-smits
     phi_sh = float(data.get("phi_sh", 0.30))
+    rho_ma = float(data.get("rho_ma", 2.65))
+    rho_f = float(data.get("rho_f", 1.0))
+    rsh = float(data.get("rsh", 4.0))
+    model = str(data.get("model", "archie")).lower().strip().replace("-", "_")
     vsh_method = str(data.get("vsh_method", "larionov_tertiary")).lower()
-    gr_clean = float(data.get("gr_clean", np.nanmin(gr[~np.isnan(gr)]))) if not np.all(np.isnan(gr)) else 20
-    gr_shale = float(data.get("gr_shale", np.nanmax(gr[~np.isnan(gr)]))) if not np.all(np.isnan(gr)) else 120
+    gr_clean = float(data.get("gr_clean", np.nanmin(gr[~np.isnan(gr)]))) if not np.all(np.isnan(gr)) else 20.0
+    gr_shale = float(data.get("gr_shale", np.nanmax(gr[~np.isnan(gr)]))) if not np.all(np.isnan(gr)) else 120.0
+    if gr_shale <= gr_clean:
+        gr_shale = gr_clean + 1.0
 
     n = len(rt)
-    sw = np.full(n, np.nan)
-    vsh_arr = np.full(n, np.nan)
-    phie_arr = np.full(n, np.nan)
+    vsh_arr = _vclay(gr, gr_clean, gr_shale, method=vsh_method)
+    vsh_arr[np.isnan(gr)] = np.nan
 
-    # --- Density quality control ---
-    # A rugose or washed-out hole lets the density pad lift off the formation and
-    # the tool applies a large correction to compensate. Those samples must not
-    # be read as porosity. Default is to flag and report only: nulling samples is
-    # a data change, so it is opt-in.
     drho_limit = float(data.get("drho_limit", DEFAULT_DRHO_LIMIT))
     washout_inches = float(data.get("washout_inches", DEFAULT_WASHOUT_INCHES))
     apply_filter = bool(data.get("apply_bad_hole_filter", False))
@@ -1170,65 +1059,32 @@ def compute_saturation(wid: int, data: dict, db: Session = Depends(get_db)):
         drho_limit=drho_limit, washout_inches=washout_inches,
     )
 
-    # --- Vclay computation (shared kernel in backend/petro_deterministic.py) ---
-    vsh_arr = _vclay(gr, gr_clean, gr_shale, method=vsh_method)
-    vsh_arr[np.isnan(gr)] = np.nan
+    phie_arr = _porosity_blend(
+        nphi,
+        rhob,
+        np.nan_to_num(vsh_arr, nan=0.0),
+        rho_ma=rho_ma,
+        rho_f=rho_f,
+        phi_sh=phi_sh,
+    )
 
-    # --- Porosity computation (shared kernel) ---
-    phie_arr = _porosity_blend(nphi, rhob, np.nan_to_num(vsh_arr, nan=0.0), rho_ma=2.65, rho_f=1.0, phi_sh=phi_sh)
-
-    # Apply the bad-hole filter after the porosity loop, not by blanking RHOB:
-    # a NaN RHOB would fall through to the neutron fallback branch above and
-    # quietly substitute a different measurement for a sample the caller asked
-    # to exclude. VSH stays, since it comes from GR and not from the density.
     if apply_filter and bad_mask.any():
         phie_arr = apply_mask(phie_arr, bad_mask)
 
-    # --- Saturation computation ---
-    for i in range(n):
-        if np.isnan(rt[i]) or np.isnan(phie_arr[i]) or rt[i] <= 0 or phie_arr[i] < 0.01:
-            continue
-        phi = max(phie_arr[i], 0.01)
-        vsh_v = vsh_arr[i] if not np.isnan(vsh_arr[i]) else 0
-
-        if model in {"simandoux", "indonesian"}:
-            rsh = float(data.get("rsh", 4.0))
-            sw_v = saturation(
-                model,
-                rt[i],
-                phi,
-                vsh_v,
-                a=a_v,
-                m=m_v,
-                n=n_v,
-                rw=rw,
-                rsh=rsh,
-            )
-
-        elif model == "waxman_smits":
-            # Waxman-Smits (1968): Sw^-n = (a*Rw / (phi^m * Rt)) * (1 + Rw*B*Qv/Sw)
-            # B = 3.83 * (1 - 0.83 * exp(-0.5 / Rw)) at 25°C
-            B = 3.83 * (1 - 0.83 * np.exp(-0.5 / max(rw, 0.001)))
-            sw_v = 1.0
-            for _ in range(30):
-                cex = B * qv / max(sw_v, 0.01)
-                inner = a_v * rw * (1 + cex) / (phi ** m_v * rt[i])
-                sw_new = max(0, min(1, inner ** (1.0 / n_v)))
-                if abs(sw_new - sw_v) < 0.001:
-                    break
-                sw_v = sw_new
-
-        elif model == "dual_water":
-            # Dual-Water (Clavier 1977):
-            # Sw^(-n) = a*Rw / (phi^m * Rt) * (1 + (Rw/Rwb - 1) * (Vsh*phi_sh / phi))
-            correction = (rw / rwb - 1) * (vsh_v * phi_sh / phi) if rwb > 0 else 0
-            inner = a_v * rw / (phi ** m_v * rt[i]) * (1 + correction)
-            sw_v = max(0, min(1, inner ** (1.0 / n_v)))
-
-        else:  # archie (default)
-            sw_v = max(0, min(1, (a_v * rw / (phi ** m_v * rt[i])) ** (1.0 / n_v)))
-
-        sw[i] = np.clip(sw_v, 0, 1)
+    sw = _water_saturation(
+        model if model in {"archie", "simandoux", "indonesian", "waxman_smits", "dual_water"} else "archie",
+        rt,
+        phie_arr,
+        np.nan_to_num(vsh_arr, nan=0.0),
+        a=a_v,
+        m=m_v,
+        n=n_v,
+        rw=rw,
+        rsh=rsh,
+        qv=qv,
+        rwb=rwb,
+        phi_sh=phi_sh,
+    )
 
     # Stats
     valid_sw = sw[~np.isnan(sw)]
@@ -1276,6 +1132,7 @@ def compute_saturation(wid: int, data: dict, db: Session = Depends(get_db)):
                 data_binary=np.where(np.isnan(arr), np.nan, arr).tobytes(),
             ))
             saved.append(mnemonic)
+        lr.updated_at = utcnow()
         db.commit()
         result["saved"] = {"log_run_id": lr.id, "mnemonics": saved}
 
@@ -1326,9 +1183,16 @@ def multimineral_solver(wid: int, data: dict, db: Session = Depends(get_db)):
     # Use 3 or 4 minerals depending on available curves
     use_dt = dt_arr is not None
 
-    gr_max = float(np.nanmax(gr)) if gr is not None and not np.all(np.isnan(gr)) else 150
-    gr_min = float(np.nanmin(gr)) if gr is not None and not np.all(np.isnan(gr)) else 10
-    gr_range = max(gr_max - gr_min, 1)
+    gr_max = float(np.nanmax(gr)) if gr is not None and not np.all(np.isnan(gr)) else 150.0
+    gr_min = float(np.nanmin(gr)) if gr is not None and not np.all(np.isnan(gr)) else 10.0
+    if gr_max <= gr_min:
+        gr_max = gr_min + 1.0
+
+    vsh_gr_curve = (
+        np.where(np.isnan(gr), 0.0, _vclay(gr, gr_min, gr_max, method="larionov_tertiary"))
+        if gr is not None
+        else np.zeros(n_pts, dtype=float)
+    )
 
     result = {
         "v_quartz": np.full(n_pts, np.nan),
@@ -1342,12 +1206,7 @@ def multimineral_solver(wid: int, data: dict, db: Session = Depends(get_db)):
         if np.isnan(rhob[i]) or np.isnan(nphi[i]):
             continue
 
-        # Estimate Vclay from GR
-        if gr is not None and not np.isnan(gr[i]):
-            igr = np.clip((gr[i] - gr_min) / gr_range, 0, 1)
-            vsh_est = 0.083 * (2 ** (3.7 * igr) - 1) if igr < 1 else 1.0
-        else:
-            vsh_est = 0
+        vsh_est = float(vsh_gr_curve[i])
 
         # Simplified deterministic: use RHOB-NPHI crossplot
         # phi from density
@@ -1367,18 +1226,20 @@ def multimineral_solver(wid: int, data: dict, db: Session = Depends(get_db)):
         # Remaining mineral fraction (quartz/calcite/dolomite mix)
         v_minerals = max(0, 1 - vclay_den - phi_e_v)
 
-        # Distribute minerals: use DT if available
+        # Distribute minerals using matrix-normalized Wyllie time-average:
+        # DT = phi_e*dt_f + Vcl*dt_clay + V_min * (f_q*dt_q + (1 - f_q)*dt_carb)
         if use_dt and not np.isnan(dt_arr[i]):
-            # Use DT to distinguish quartz from carbonate
-            dt_ma = 55.5  # quartz transit time
-            dt_ca = 47.6  # calcite transit time
-            # Fraction of quartz vs carbonate
-            if dt_ma != dt_ca:
-                frac_quartz = np.clip((dt_arr[i] - dt_ca - phi_e_v * 189) / (dt_ma - dt_ca), 0, 1)
+            dt_q = float(endmembers["quartz"]["dt"])
+            dt_carb = 0.7 * float(endmembers["calcite"]["dt"]) + 0.3 * float(endmembers["dolomite"]["dt"])
+            dt_f = float(endmembers["water"]["dt"])
+            dt_cl = float(endmembers["clay"]["dt"])
+            if v_minerals > 1e-6 and abs(dt_q - dt_carb) > 1e-9:
+                dt_min = (float(dt_arr[i]) - phi_e_v * dt_f - vclay_den * dt_cl) / v_minerals
+                frac_quartz = float(np.clip((dt_min - dt_carb) / (dt_q - dt_carb), 0.0, 1.0))
             else:
                 frac_quartz = 0.5
             v_quartz = v_minerals * frac_quartz
-            v_dolo = v_minerals * (1 - frac_quartz) * 0.3
+            v_dolo = v_minerals * (1.0 - frac_quartz) * 0.3
             v_calcite = v_minerals - v_quartz - v_dolo
         else:
             # Default: mostly quartz
@@ -1415,13 +1276,12 @@ def multimineral_solver(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/permeability-multi")
 def compute_permeability_multi(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Compute permeability using multiple models and compare.
+    """Compute permeability using multiple models and compare via shared kernels.
 
-    Models:
-    - coates: K = ((phi^2 * (1-Swirr)) / Swirr)^2 * C
-    - timur: K = a * phi^b * Swirr^c
-    - sdr: K = (phi^4 / Swirr)^2 * C  (for NMR)
-    - fzi: K = phi^3 / ((1-phi)^2) * FZI^2  (Flow Zone Indicator)
+    - coates: k = C * phi^4 * ((1 - Swirr) / Swirr)^2
+    - timur:  k = a * (100 * phi)^b / (100 * Swirr)^c
+    - fzi:    k = 1014 * FZI^2 * phi^3 / (1 - phi)^2
+    - sdr:    k = a_sdr * phi^4 * T2gm^2 (NMR T2GM/T2LM curve required; never fabricated)
     """
     lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
     if not lr:
@@ -1439,40 +1299,39 @@ def compute_permeability_multi(wid: int, data: dict, db: Session = Depends(get_d
     nphi = _aligned(nphi, n_pts)
     rhob = _aligned(rhob, n_pts) if rhob is not None else np.full(n_pts, np.nan)
     gr = _aligned(gr, n_pts) if gr is not None else np.full(n_pts, np.nan)
+    t2_mn_req = str(data.get("t2gm_curve", "T2GM") or "T2GM").upper()
+    t2_raw = _first_curve(by_name, [t2_mn_req, "T2GM", "T2LM", "NMR_T2GM", "T2_LOG_MEAN", "T2GEOM"])
+    t2gm = _aligned(t2_raw, n_pts) if t2_raw is not None else None
 
-    # Porosity
-    phi = np.where(np.isnan(rhob), nphi, density_porosity(rhob, lo=-0.15, hi=0.60))
-    phi = np.clip(phi, 0.001, 0.60)
-
-    # Vclay from GR
     gr_valid = gr[~np.isnan(gr) & (gr > 0)]
-    gr_min = float(np.min(gr_valid)) if len(gr_valid) else 15
-    gr_max = float(np.max(gr_valid)) if len(gr_valid) else 120
-    gr_range = max(gr_max - gr_min, 1)
-    igr = np.clip((gr - gr_min) / gr_range, 0, 1)
-    vsh = np.where(igr < 1, 0.083 * (2 ** (3.7 * igr) - 1), 1.0)
+    gr_min = float(data.get("gr_clean", np.min(gr_valid) if len(gr_valid) else 15.0))
+    gr_max = float(data.get("gr_shale", np.max(gr_valid) if len(gr_valid) else 120.0))
+    if gr_max <= gr_min:
+        gr_max = gr_min + 1.0
+    vsh = np.where(np.isnan(gr), 0.0, _vclay(gr, gr_min, gr_max, method=str(data.get("vsh_method", "larionov_tertiary"))))
 
-    # Effective porosity
-    phie = np.clip(phi - vsh * 0.10, 0.001, 0.60)
+    rho_ma = float(data.get("rho_ma", 2.65))
+    rho_f = float(data.get("rho_f", 1.0))
+    phi_sh = float(data.get("phi_sh", 0.30))
+    phie = np.clip(_porosity_blend(nphi, rhob, vsh, rho_ma=rho_ma, rho_f=rho_f, phi_sh=phi_sh), 0.001, 0.60)
+    swirr = np.clip(vsh * phi_sh / np.maximum(phie, 0.01) + 0.04, 0.04, 0.95)
 
-    # Swirr estimation (irreducible water saturation)
-    # Use simple relationship: Swirr ≈ Vsh * phi_sh / phi + 0.04
-    swirr = np.clip(vsh * 0.30 / np.maximum(phie, 0.01) + 0.04, 0.04, 0.95)
-
-    C_coates = float(data.get("c_coates", 10000))
-    a_timur = float(data.get("a_timur", 31.6))
+    C_coates = float(data.get("c_coates", 10000.0))
+    a_timur = float(data.get("a_timur", 0.136))
     b_timur = float(data.get("b_timur", 4.4))
     c_timur = float(data.get("c_timur", 2.0))
+    a_sdr = float(data.get("a_sdr", 4.0))
     fzi_default = float(data.get("fzi", 10.0))
 
-    k_coates = np.where(phie > 0.01,
-                        C_coates * (phie ** 4) * ((1 - swirr) ** 2) / (swirr ** 2), np.nan)
-    k_timur = a_timur * (phie ** b_timur) / (swirr ** c_timur)
-    k_sdr = np.where(phie > 0.01, 10000 * (phie ** 4) / (swirr ** 2), np.nan)
-    k_fzi = np.where(phie > 0.01, (phie ** 3) / ((1 - phie) ** 2) * fzi_default ** 2, np.nan)
+    valid_phi = np.isfinite(phie) & (phie > 0.01)
+    k_coates = np.where(valid_phi, coates_permeability(phie, swirr, c=C_coates), np.nan)
+    k_timur = np.where(valid_phi, timur_permeability(phie, swirr, a=a_timur, b=b_timur, c=c_timur), np.nan)
+    k_fzi = np.where(valid_phi, fzi_permeability(phie, fzi_default), np.nan)
+    k_sdr = np.where(valid_phi, sdr_permeability(phie, t2gm, a=a_sdr), np.nan) if t2gm is not None else None
 
-    # Log10 permeability for stats
     def _stats(k_arr):
+        if k_arr is None:
+            return {"available": False, "mean": None, "min": None, "max": None, "median": None}
         valid = k_arr[~np.isnan(k_arr) & (k_arr > 0)]
         if len(valid) == 0:
             return {"mean": None, "min": None, "max": None, "median": None}
@@ -1490,8 +1349,9 @@ def compute_permeability_multi(wid: int, data: dict, db: Session = Depends(get_d
         "depth": dept.tolist(),
         "k_coates": _to_list(k_coates),
         "k_timur": _to_list(k_timur),
-        "k_sdr": _to_list(k_sdr),
+        "k_sdr": _to_list(k_sdr) if k_sdr is not None else None,
         "k_fzi": _to_list(k_fzi),
+        "sdr_available": t2gm is not None,
         "phie": [round(float(v), 4) for v in phie],
         "swirr": [round(float(v), 4) for v in swirr],
         "stats": {
@@ -1499,17 +1359,13 @@ def compute_permeability_multi(wid: int, data: dict, db: Session = Depends(get_d
             "timur": _stats(k_timur),
             "sdr": _stats(k_sdr),
             "fzi": _stats(k_fzi),
-        }
+        },
     }
 
 
 @router.post("/{wid}/vcl-enhanced")
 def compute_vcl_enhanced(wid: int, data: dict, db: Session = Depends(get_db)):
-    """Enhanced Vclay computation with all methods side-by-side.
-
-    Methods: larionov_tertiary, larionov_old, steiber, clavier, linear_igr
-    Returns all 5 for comparison.
-    """
+    """Enhanced Vclay computation with all 5 methods computed via shared vclay kernel."""
     lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
     if not lr:
         raise HTTPException(404, "No log run")
@@ -1523,28 +1379,16 @@ def compute_vcl_enhanced(wid: int, data: dict, db: Session = Depends(get_db)):
     gr = np.frombuffer(gr_cd.data_binary, dtype=np.float64).copy()
     dept = np.frombuffer(dept_cd.data_binary, dtype=np.float64).copy() if dept_cd else np.arange(len(gr))
 
-    gr_clean = float(data.get("gr_clean", np.nanmin(gr[~np.isnan(gr)])))
-    gr_shale = float(data.get("gr_shale", np.nanmax(gr[~np.isnan(gr)])))
-    gr_range = max(gr_shale - gr_clean, 1.0)
+    valid_gr = gr[~np.isnan(gr)]
+    gr_clean = float(data.get("gr_clean", np.min(valid_gr) if len(valid_gr) else 20.0))
+    gr_shale = float(data.get("gr_shale", np.max(valid_gr) if len(valid_gr) else 120.0))
+    if gr_shale <= gr_clean:
+        gr_shale = gr_clean + 1.0
 
-    n = len(gr)
     methods = {
-        "igr": np.full(n, np.nan),
-        "larionov_tertiary": np.full(n, np.nan),
-        "larionov_old": np.full(n, np.nan),
-        "steiber": np.full(n, np.nan),
-        "clavier": np.full(n, np.nan),
+        name: np.where(np.isnan(gr), np.nan, _vclay(gr, gr_clean, gr_shale, method=name))
+        for name in ("igr", "larionov_tertiary", "larionov_old", "steiber", "clavier")
     }
-
-    for i in range(n):
-        if np.isnan(gr[i]):
-            continue
-        igr = np.clip((gr[i] - gr_clean) / gr_range, 0, 1)
-        methods["igr"][i] = igr
-        methods["larionov_tertiary"][i] = 0.083 * (2 ** (3.7 * igr) - 1) if igr < 1 else 1.0
-        methods["larionov_old"][i] = 0.33 * (2 ** (2 * igr) - 1) if igr < 1 else 1.0
-        methods["steiber"][i] = igr / (3 - 2 * igr) if igr < 1 else 1.0
-        methods["clavier"][i] = 1.7 - np.sqrt(3.38 - (igr + 0.7) ** 2) if igr < 0.95 else 1.0
 
     def _to_list(arr):
         return [None if np.isnan(v) else round(float(v), 4) for v in arr]
@@ -1575,10 +1419,7 @@ def core_calibration(wid: int, data: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "core_depth and core_phi required")
 
     lr_id = data.get("log_run_id")
-    lr = db.query(LogRun).filter(LogRun.id == lr_id).first() if lr_id else \
-         db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    lr = get_well_log_run(db, wid, lr_id)
 
     log_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == log_curve).first()
     dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()

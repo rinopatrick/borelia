@@ -21,7 +21,7 @@ PSI_PER_PA = 0.0001450377377
 DEFAULT_PARAMS: dict[str, Any] = {
     "pore_pressure_method": "eaton",
     "eaton_n": 3.0,
-    "bowers_a": 20000.0,
+    "bowers_a": 20.0,
     "bowers_b": 0.7,
     "bowers_v0": 5000.0,
     "water_gradient": 0.433,
@@ -77,10 +77,10 @@ def _normal_trend(depth: np.ndarray, dt: np.ndarray, gr: np.ndarray | None) -> n
     if np.count_nonzero(good) >= 8 and np.ptp(depth[good]) > 0:
         slope, intercept = np.polyfit(depth[good], np.log(dt[good]), 1)
         trend = np.exp(intercept + slope * depth)
-        if np.all(np.isfinite(trend)) and np.all(trend > 20) and np.all(trend < 400):
+        if np.all(np.isfinite(trend)) and np.all(trend >= 40.0) and np.all(trend <= 400.0):
             return trend
-    # Fallback normal compaction trend (us/ft); deterministic and conservative.
-    return 100.0 - 0.012 * depth
+    # Fallback normal compaction trend (us/ft): strictly positive exponential compaction >= 55 us/ft.
+    return np.clip(55.0 + 135.0 * np.exp(-0.00015 * np.maximum(depth, 0.0)), 40.0, 400.0)
 
 def _interp_points(points: Any, depth: np.ndarray) -> np.ndarray | None:
     if not isinstance(points, list) or len(points) < 2:
@@ -105,16 +105,20 @@ def _interp_points(points: Any, depth: np.ndarray) -> np.ndarray | None:
 
 def _elastic(vp: np.ndarray, vs: np.ndarray, rhob: np.ndarray) -> dict[str, np.ndarray]:
     # VP/VS arrive in m/s (304800/DT); density in g/cc. No further conversion.
-    rho = rhob * 1000.0
+    rho = np.asarray(rhob, dtype=np.float64) * 1000.0
     vp_m = np.asarray(vp, dtype=np.float64)
     vs_m = np.asarray(vs, dtype=np.float64)
     mu = rho * vs_m ** 2
     lam = rho * vp_m ** 2 - 2.0 * mu
-    nu = (vp ** 2 - 2.0 * vs ** 2) / (2.0 * (vp ** 2 - vs ** 2))
-    e = 2.0 * mu * (1.0 + nu)
+    denom = 2.0 * (vp_m ** 2 - vs_m ** 2)
+    valid = np.isfinite(vp_m) & np.isfinite(vs_m) & (denom > 0.0)
+    safe_denom = np.where(valid, denom, 1.0)
+    nu = np.where(valid, (vp_m ** 2 - 2.0 * vs_m ** 2) / safe_denom, np.nan)
+    e = np.where(valid, 2.0 * mu * (1.0 + nu), np.nan)
+    k = np.where(valid & (vp_m ** 2 > (4.0 / 3.0) * vs_m ** 2), (lam + 2.0 * mu / 3.0) / 1e9, np.nan)
     return {
         "G": mu / 1e9,
-        "K": (lam + 2.0 * mu / 3.0) / 1e9,
+        "K": k,
         "E": e / 1e9,
         "NU": nu,
     }
@@ -156,9 +160,14 @@ def _plane_slip(tensor: np.ndarray, planes: Any, pp: np.ndarray, mu: float, cohe
         try:
             strike = np.deg2rad(float(plane.get("strike", 0.0)))
             dip = np.deg2rad(float(plane.get("dip", 0.0)))
+            raw_dd = plane.get("dip_direction")
+            dip_dir = np.deg2rad(float(raw_dd)) if raw_dd is not None else (strike + np.pi / 2.0)
         except (AttributeError, TypeError, ValueError):
             continue
-        n = np.array([np.sin(strike) * np.sin(dip), np.cos(strike) * np.sin(dip), np.cos(dip)])
+        # Right-hand rule: upward unit normal in ENU points opposite horizontal dip-direction only in -sin/cos if downward,
+        # so projecting along dip_direction = strike + pi/2 gives n = [sin(dd)sin(dip), cos(dd)sin(dip), cos(dip)],
+        # orthogonal to strike vector [sin(strike), cos(strike), 0].
+        n = np.array([np.sin(dip_dir) * np.sin(dip), np.cos(dip_dir) * np.sin(dip), np.cos(dip)])
         normal = np.einsum("nij,i,j->n", tensor, n, n)
         shear_vec = np.einsum("nij,j->ni", tensor, n) - normal[:, None] * n
         tau = np.linalg.norm(shear_vec, axis=1)
@@ -173,13 +182,16 @@ def compute(
     p = dict(DEFAULT_PARAMS)
     p.update(params or {})
     cal = calibration or {}
-    unit_system = (sem.get("metadata", {}).get("unit_system") or "field").lower()
+    meta = sem.get("metadata", {}) or {}
+    unit_system = (meta.get("unit_system") or "field").lower()
+    depth_unit_to = (meta.get("depth_unit_to") or "").lower()
+    is_si_depth = unit_system == "si" or depth_unit_to in {"m", "meter", "meters", "metre", "metres"}
     depth = np.asarray(sem["depth"], dtype=np.float64)
     tvd = np.asarray(sem.get("tvd", depth), dtype=np.float64)
     # The semantics layer delivers SI curves (m, us/m, kg/m3); convert to
     # field-equivalent (ft, us/ft, g/cc) once so the correlations below —
-    # Eaton, Castagna, overburden gradient — see the units they expect.
-    if unit_system == "si":
+    # Eaton, Bowers, Castagna, overburden gradient — see the units they expect.
+    if is_si_depth:
         depth_ft = depth * FT_PER_M
         tvd_ft = tvd * FT_PER_M
     else:
@@ -229,7 +241,7 @@ def compute(
     sv = np.maximum(sv, 0.0)
 
     phyd = p["water_gradient"] * tvd_ft
-    pp_cal = _interp_points(cal.get("pp"), tvd_ft)
+    pp_cal = _interp_points(cal.get("pp"), tvd)
     if pp_cal is not None:
         pp = pp_cal
         pp_source = "calibrated"
@@ -240,7 +252,9 @@ def compute(
             v0 = float(p["bowers_v0"])
             a = max(float(p["bowers_a"]), 1e-9)
             b = max(float(p["bowers_b"]), 1e-6)
-            pp = np.power(np.maximum(vp - v0, 0.0) / a, 1.0 / b)
+            vp_fts = 1_000_000.0 / dt
+            sigma_v_eff = np.power(np.maximum(vp_fts - v0, 0.0) / a, 1.0 / b)
+            pp = sv - sigma_v_eff
             pp = np.where(np.isfinite(pp), pp, phyd)
         elif method == "hydrostatic":
             pp = phyd
@@ -254,8 +268,8 @@ def compute(
     if pp_cal is None:
         warnings.append("pore pressure is a correlation (no pp calibration)")
 
-    shmin_cal = _interp_points(cal.get("shmin"), tvd_ft)
-    shmax_cal = _interp_points(cal.get("shmax"), tvd_ft)
+    shmin_cal = _interp_points(cal.get("shmin"), tvd)
+    shmax_cal = _interp_points(cal.get("shmax"), tvd)
     if shmin_cal is not None:
         shmin = shmin_cal
         shmin_source = "calibrated"
@@ -270,8 +284,8 @@ def compute(
         shmax_source = "assumption"
         warnings.append("SHmax is an assumption; supply LOT/XLOT/DFIT/breakout calibration")
     shmax_azi = float(cal.get("shmax_azimuth", p.get("shmax_azimuth", 0.0)) or 0.0)
-    shmin = np.clip(shmin, pp, sv)
-    shmax = np.clip(shmax, shmin, sv * 1.5)
+    shmin = np.clip(shmin, pp, sv * 1.5)
+    shmax = np.clip(shmax, shmin, np.maximum(sv * 2.0, shmin))
 
     el = _elastic(vp, vs, rhob)
     alpha = float(p["biot"])
@@ -280,8 +294,9 @@ def compute(
     tensile = float(p["tensile_strength"])
     tensor = _far_field_tensor(shmax, shmin, sv, shmax_azi)
     base_max, base_min, _ = _borehole_hoop(tensor, float(p.get("inclination", 0.0)), float(p.get("azimuth", 0.0)))
-    pw_min_psi = np.maximum((base_max - alpha * pp - ucs) / 2.0, 0.0)
-    pw_max_psi = (base_min - alpha * pp + tensile) / 2.0
+    # Consistent Kirsch criteria: base_max - Pw - alpha*Pp = UCS; base_min - Pw - alpha*Pp = -tensile.
+    pw_min_psi = np.maximum(base_max - alpha * pp - ucs, 0.0)
+    pw_max_psi = base_min - alpha * pp + tensile
     mw_min = pw_min_psi / np.maximum(0.052 * tvd_ft, 1e-9)
     mw_max = pw_max_psi / np.maximum(0.052 * tvd_ft, 1e-9)
     mw_min = np.clip(mw_min, 0.0, 25.0)
@@ -289,10 +304,13 @@ def compute(
     mw_max = np.maximum(mw_max, mw_min)
     mw_current = float(p.get("mud_weight") or 9.0)
 
-    # Effective principal stresses from the full tensor (ascending order).
+    # Effective principal stresses from the full tensor (ascending order) plus physical axes.
     eff = tensor - alpha * pp[:, None, None] * np.eye(3)
     princ = np.linalg.eigvalsh(eff)
     s3, s2, s1 = princ[:, 0], princ[:, 1], princ[:, 2]
+    sigv_eff = sv - alpha * pp
+    sighmin_eff = shmin - alpha * pp
+    sighmax_eff = shmax - alpha * pp
     mc_term = np.tan(np.pi / 4.0 + phi / 2.0) ** 2
     cohesion = float(p.get("cohesion") or ucs / (2.0 * np.tan(np.pi / 4.0 + phi / 2.0)))
     mc_fail = s1 - s3 * mc_term - 2.0 * cohesion * np.sqrt(mc_term) > 0.0
@@ -311,9 +329,9 @@ def compute(
 
     # Critical drawdown for sanding: reservoir pressure minus the critical
     # flowing bottomhole pressure. Pw_crit comes from the same vertical-well
-    # shear criterion as MW_MIN: Pw = (3*SHmax - SHmin - alpha*Pp - UCS)/2.
+    # shear criterion as MW_MIN: Pw = 3*SHmax - SHmin - alpha*Pp - UCS.
     # Zero means no drawdown capacity before shear failure at the sandface.
-    pw_crit = (3.0 * shmax - shmin - alpha * pp - ucs) / 2.0
+    pw_crit = 3.0 * shmax - shmin - alpha * pp - ucs
     cdp = np.maximum(pp - pw_crit, 0.0)
     planes = cal.get("fracture_planes")
     slip = _plane_slip(tensor, planes, pp, float(p.get("fracture_mu") or 0.6), float(p.get("fracture_cohesion") or 0.0))
@@ -331,7 +349,8 @@ def compute(
         "E": arr(el["E"], 3), "NU": arr(el["NU"], 4), "G": arr(el["G"], 3), "K": arr(el["K"], 3),
         "SV": arr(sv, 2), "PP": arr(pp, 2),
         "SHMIN": arr(shmin, 2), "SHMAX": arr(shmax, 2),
-        "SIGV_EFF": arr(s1, 2), "SIGHMIN_EFF": arr(s3, 2), "SIGHMAX_EFF": arr(s2, 2),
+        "SIGV_EFF": arr(sigv_eff, 2), "SIGHMIN_EFF": arr(sighmin_eff, 2), "SIGHMAX_EFF": arr(sighmax_eff, 2),
+        "SIG1_EFF": arr(s1, 2), "SIG2_EFF": arr(s2, 2), "SIG3_EFF": arr(s3, 2),
         "MW_MIN": arr(mw_min, 3), "MW_MAX": arr(mw_max, 3), "MW": [round(mw_current, 3)] * len(depth),
         "BO": [bool(np.isfinite(a) and mw_current < a) for a in mw_min],
         "MC_FAIL": [bool(v) for v in mc_fail],

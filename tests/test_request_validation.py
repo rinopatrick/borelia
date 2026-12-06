@@ -17,8 +17,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import SessionLocal, app
-from backend.models import Well
+from backend.main import app
 
 client = TestClient(app)
 INTERPRETER = {"X-User-Role": "interpreter"}

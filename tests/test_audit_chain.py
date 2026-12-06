@@ -16,11 +16,10 @@ chain issues. Both writers now go through `append_audit_entry`.
 from __future__ import annotations
 
 import hashlib
-import json
 
 from fastapi.testclient import TestClient
 
-from backend.audit import _canonical_payload, append_audit_entry
+from backend.audit import _canonical_payload, _canonical_payload_v1, _format_audit_ts, append_audit_entry
 from backend.database import SessionLocal
 from backend.main import app
 from backend.models import AuditLog
@@ -95,20 +94,40 @@ def test_entry_hash_matches_the_canonical_payload():
 
     mismatched = []
     for row in rows:
-        canonical = _canonical_payload(
+        status_val = int(row.status_code) if row.status_code is not None else 0
+        canonical_v2 = _canonical_payload(
             request_id=row.request_id or "",
             subject=row.auth_subject or "",
             role=row.auth_role or "viewer",
             method=row.method or "",
             path=row.route_path or "",
-            status_code=int(row.status_code) if row.status_code is not None else 0,
+            status_code=status_val,
+            payload_hash=row.payload_hash or "",
+            prev_hash=row.prev_hash or "",
+            well_id=row.well_id,
+            project_id=row.project_id,
+            action=row.action or "",
+            entity_type=row.entity_type or "",
+            entity_id=row.entity_id,
+            details=row.details or "",
+            user_label=row.user_label or "local",
+            created_at=_format_audit_ts(row.created_at),
+        )
+        canonical_v1 = _canonical_payload_v1(
+            request_id=row.request_id or "",
+            subject=row.auth_subject or "",
+            role=row.auth_role or "viewer",
+            method=row.method or "",
+            path=row.route_path or "",
+            status_code=status_val,
             payload_hash=row.payload_hash or "",
             prev_hash=row.prev_hash or "",
             well_id=row.well_id,
             project_id=row.project_id,
         )
-        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        if recomputed != (row.entry_hash or ""):
+        recomputed_v2 = hashlib.sha256(canonical_v2.encode("utf-8")).hexdigest()
+        recomputed_v1 = hashlib.sha256(canonical_v1.encode("utf-8")).hexdigest()
+        if (row.entry_hash or "").lower() not in {recomputed_v2, recomputed_v1}:
             mismatched.append(row.id)
     assert mismatched == [], f"entry_hash does not match its payload: {mismatched[:5]}"
 
@@ -130,16 +149,52 @@ def test_append_audit_entry_links_to_the_previous_row():
     assert _verify()["ok"] is True
 
 
+def _drop_update_trigger(db) -> None:
+    from sqlalchemy import text as sa_text
+
+    if db.bind.dialect.name == "postgresql":
+        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update ON audit_log"))
+    else:
+        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+
+
+def _restore_update_trigger(db) -> None:
+    from sqlalchemy import text as sa_text
+
+    if db.bind.dialect.name == "postgresql":
+        db.execute(
+            sa_text(
+                """
+                CREATE TRIGGER trg_audit_log_no_update
+                BEFORE UPDATE ON audit_log
+                FOR EACH ROW EXECUTE FUNCTION borelia_audit_log_immutable()
+                """
+            )
+        )
+    else:
+        db.execute(
+            sa_text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
+                BEFORE UPDATE ON audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_log is immutable');
+                END;
+                """
+            )
+        )
+
+
 def test_tampering_is_blocked_by_the_immutability_trigger():
     """The primary defence: an UPDATE on audit_log is refused outright."""
     import pytest as _pytest
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import DBAPIError
 
     db = SessionLocal()
     try:
         row = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
         assert row is not None
-        with _pytest.raises(IntegrityError):
+        with _pytest.raises(DBAPIError):
             db.query(AuditLog).filter(AuditLog.id == row.id).update(
                 {"payload_hash": "tampered"}
             )
@@ -165,7 +220,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
         row_id = row.id
         original_payload_hash = row.payload_hash or ""
 
-        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+        _drop_update_trigger(db)
         db.commit()
         try:
             db.execute(
@@ -175,13 +230,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
             db.commit()
         finally:
             # Restore the trigger so later tests still see it.
-            db.execute(sa_text("""
-                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
-                BEFORE UPDATE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log is immutable');
-                END;
-            """))
+            _restore_update_trigger(db)
             db.commit()
     finally:
         db.close()
@@ -195,7 +244,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
     # Restore the row so later tests see an intact chain again.
     db = SessionLocal()
     try:
-        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+        _drop_update_trigger(db)
         db.commit()
         try:
             db.execute(
@@ -204,13 +253,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
             )
             db.commit()
         finally:
-            db.execute(sa_text("""
-                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
-                BEFORE UPDATE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log is immutable');
-                END;
-            """))
+            _restore_update_trigger(db)
             db.commit()
     finally:
         db.close()

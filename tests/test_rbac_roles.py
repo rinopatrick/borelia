@@ -71,7 +71,6 @@ def test_interpreter_not_blocked_by_role_guard_on_same_endpoints():
 
 
 def test_jwt_mode_rejects_missing_bearer_token(monkeypatch):
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -89,8 +88,8 @@ def test_jwt_mode_rejects_missing_bearer_token(monkeypatch):
 
 
 def test_jwt_mode_accepts_valid_signed_token_for_viewer_read():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -99,7 +98,7 @@ def test_jwt_mode_accepts_valid_signed_token_for_viewer_read():
     main_mod.AUTH_CONFIG.jwt_secret = "test-secret"
     main_mod.AUTH_CONFIG.jwt_algorithms = ("HS256",)
 
-    token = jwt.encode({"sub": "u1", "role": "viewer"}, "test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": "u1", "role": "viewer", "exp": int(time.time()) + 3600}, "test-secret", algorithm="HS256")
     try:
         r = client.get("/api/wells", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
@@ -110,8 +109,8 @@ def test_jwt_mode_accepts_valid_signed_token_for_viewer_read():
 
 
 def test_jwt_mode_enforces_role_from_signed_token():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -120,7 +119,7 @@ def test_jwt_mode_enforces_role_from_signed_token():
     main_mod.AUTH_CONFIG.jwt_secret = "test-secret"
     main_mod.AUTH_CONFIG.jwt_algorithms = ("HS256",)
 
-    token = jwt.encode({"sub": "u2", "role": "viewer"}, "test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": "u2", "role": "viewer", "exp": int(time.time()) + 3600}, "test-secret", algorithm="HS256")
     payload = {
         "a": 1.0,
         "m": 2.0,
@@ -142,7 +141,6 @@ def test_jwt_mode_enforces_role_from_signed_token():
 
 
 def test_secrets_source_policy_allows_dev_without_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "dev")
     monkeypatch.delenv("BORELIA_SECRETS_SOURCE", raising=False)
@@ -151,7 +149,6 @@ def test_secrets_source_policy_allows_dev_without_source(monkeypatch):
 
 
 def test_secrets_source_policy_blocks_prod_without_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "prod")
     monkeypatch.delenv("BORELIA_SECRETS_SOURCE", raising=False)
@@ -159,13 +156,12 @@ def test_secrets_source_policy_blocks_prod_without_source(monkeypatch):
 
     try:
         main_mod._enforce_secrets_source_policy()
-        assert False, "expected RuntimeError"
+        raise AssertionError("expected RuntimeError")
     except RuntimeError as e:
         assert "BORELIA_SECRETS_SOURCE" in str(e)
 
 
 def test_secrets_source_policy_allows_prod_with_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "prod")
     monkeypatch.setenv("BORELIA_SECRETS_SOURCE", "vault")
@@ -254,8 +250,8 @@ def test_auto_zone_from_tops_interpreter_not_forbidden():
 
 
 def test_jwt_mode_enforces_issuer_and_audience_valid():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -270,7 +266,7 @@ def test_jwt_mode_enforces_issuer_and_audience_valid():
     main_mod.AUTH_CONFIG.jwt_audience = "borelia-api"
 
     token = jwt.encode(
-        {"sub": "u3", "role": "viewer", "iss": "borelia-auth", "aud": "borelia-api"},
+        {"sub": "u3", "role": "viewer", "iss": "borelia-auth", "aud": "borelia-api", "exp": int(time.time()) + 3600},
         "test-secret",
         algorithm="HS256",
     )
@@ -286,8 +282,8 @@ def test_jwt_mode_enforces_issuer_and_audience_valid():
 
 
 def test_jwt_mode_rejects_wrong_issuer():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -300,7 +296,7 @@ def test_jwt_mode_rejects_wrong_issuer():
     main_mod.AUTH_CONFIG.jwt_issuer = "expected-issuer"
     main_mod.AUTH_CONFIG.jwt_audience = None
 
-    token = jwt.encode({"sub": "u4", "role": "viewer", "iss": "wrong-issuer"}, "test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": "u4", "role": "viewer", "iss": "wrong-issuer", "exp": int(time.time()) + 3600}, "test-secret", algorithm="HS256")
     try:
         r = client.get("/api/wells", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 401
@@ -312,8 +308,8 @@ def test_jwt_mode_rejects_wrong_issuer():
 
 
 def test_jwt_mode_rejects_wrong_audience():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -326,7 +322,7 @@ def test_jwt_mode_rejects_wrong_audience():
     main_mod.AUTH_CONFIG.jwt_issuer = None
     main_mod.AUTH_CONFIG.jwt_audience = "expected-aud"
 
-    token = jwt.encode({"sub": "u5", "role": "viewer", "aud": "wrong-aud"}, "test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": "u5", "role": "viewer", "aud": "wrong-aud", "exp": int(time.time()) + 3600}, "test-secret", algorithm="HS256")
     try:
         r = client.get("/api/wells", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 401
@@ -338,8 +334,8 @@ def test_jwt_mode_rejects_wrong_audience():
 
 
 def test_jwt_mode_uses_roles_array_fallback():
+    import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -351,7 +347,7 @@ def test_jwt_mode_uses_roles_array_fallback():
     main_mod.AUTH_CONFIG.jwt_issuer = None
     main_mod.AUTH_CONFIG.jwt_audience = None
 
-    token = jwt.encode({"sub": "u6", "roles": ["interpreter"]}, "test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": "u6", "roles": ["interpreter"], "exp": int(time.time()) + 3600}, "test-secret", algorithm="HS256")
     payload = {
         "a": 1.0,
         "m": 2.0,
@@ -548,7 +544,7 @@ def test_audit_verify_export_hmac_signature(monkeypatch):
     monkeypatch.delenv("AUDIT_EXPORT_HMAC_ACTIVE_KID", raising=False)
     monkeypatch.setenv("AUDIT_EXPORT_HMAC_KEY", "unit-test-key")
 
-    r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("viewer"))
+    r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("admin"))
     assert r.status_code == 200
     data = r.json()
     payload = data["payload"]
@@ -567,7 +563,7 @@ def test_audit_verify_export_hmac_missing_key_fails():
     os.environ.pop("AUDIT_EXPORT_HMAC_KEYS_JSON", None)
     os.environ.pop("AUDIT_EXPORT_HMAC_ACTIVE_KID", None)
     try:
-        r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("viewer"))
+        r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("admin"))
         assert r.status_code == 500
     finally:
         if old is not None:
@@ -589,7 +585,7 @@ def test_audit_verify_export_hmac_uses_active_kid_from_keyring():
     os.environ.pop("AUDIT_EXPORT_HMAC_KEY", None)
 
     try:
-        r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("viewer"))
+        r = client.get("/api/audit-log/verify/export?sign=true", headers=_h("admin"))
         assert r.status_code == 200
         data = r.json()
         canonical = json.dumps(data["payload"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -623,7 +619,7 @@ def test_audit_verify_export_hmac_honors_requested_kid():
     os.environ["AUDIT_EXPORT_HMAC_KEYS_JSON"] = '{"k1":"key-one","k2":"key-two"}'
     os.environ["AUDIT_EXPORT_HMAC_ACTIVE_KID"] = "k2"
     try:
-        r = client.get("/api/audit-log/verify/export?sign=true&kid=k1", headers=_h("viewer"))
+        r = client.get("/api/audit-log/verify/export?sign=true&kid=k1", headers=_h("admin"))
         assert r.status_code == 200
         data = r.json()
         canonical = json.dumps(data["payload"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -650,7 +646,7 @@ def test_audit_verify_export_hmac_unknown_kid_fails():
     os.environ["AUDIT_EXPORT_HMAC_KEYS_JSON"] = '{"k1":"key-one"}'
     os.environ["AUDIT_EXPORT_HMAC_ACTIVE_KID"] = "k1"
     try:
-        r = client.get("/api/audit-log/verify/export?sign=true&kid=missing", headers=_h("viewer"))
+        r = client.get("/api/audit-log/verify/export?sign=true&kid=missing", headers=_h("admin"))
         assert r.status_code == 400
     finally:
         if old_json is None:
@@ -669,7 +665,7 @@ def test_audit_verify_signature_endpoint_valid_and_mismatch():
     old = os.environ.get("AUDIT_EXPORT_HMAC_KEY")
     os.environ["AUDIT_EXPORT_HMAC_KEY"] = "unit-test-key"
     try:
-        exported = client.get("/api/audit-log/verify/export?sign=true", headers=_h("viewer"))
+        exported = client.get("/api/audit-log/verify/export?sign=true", headers=_h("admin"))
         assert exported.status_code == 200
         data = exported.json()
 
@@ -724,7 +720,7 @@ def test_audit_verify_signature_endpoint_unknown_kid_returns_fail_reason():
     os.environ.pop("AUDIT_EXPORT_HMAC_KEY", None)
 
     try:
-        exported = client.get("/api/audit-log/verify/export?sign=true&kid=k1", headers=_h("viewer"))
+        exported = client.get("/api/audit-log/verify/export?sign=true&kid=k1", headers=_h("admin"))
         assert exported.status_code == 200
         data = exported.json()
 
@@ -810,7 +806,7 @@ def test_audit_verify_signature_post_interpreter_ok_and_mismatch():
     old = os.environ.get("AUDIT_EXPORT_HMAC_KEY")
     os.environ["AUDIT_EXPORT_HMAC_KEY"] = "unit-test-key"
     try:
-        exported = client.get("/api/audit-log/verify/export?sign=true", headers=_h("viewer"))
+        exported = client.get("/api/audit-log/verify/export?sign=true", headers=_h("admin"))
         assert exported.status_code == 200
         data = exported.json()
 
@@ -889,7 +885,7 @@ def test_ops_metrics_recent_shape_and_limit():
     _ = client.get("/api/wells", headers=_h("viewer"))
     _ = client.get("/api/projects", headers=_h("viewer"))
 
-    r = client.get("/api/ops/metrics/recent?limit=5", headers=_h("viewer"))
+    r = client.get("/api/ops/metrics/recent?limit=5", headers=_h("admin"))
     assert r.status_code == 200
     data = r.json()
     assert "events" in data
@@ -914,7 +910,7 @@ def test_ops_metrics_recent_filters():
 
     r = client.get(
         "/api/ops/metrics/recent?limit=20&status_min=400&path_contains=does-not-exist",
-        headers=_h("viewer"),
+        headers=_h("admin"),
     )
     assert r.status_code == 200
     data = r.json()
@@ -923,9 +919,10 @@ def test_ops_metrics_recent_filters():
         assert "does-not-exist" in str(e.get("path", "")).lower()
 
 
-def test_ops_metrics_recent_unknown_role_allowed_as_viewer_floor():
-    r = client.get("/api/ops/metrics/recent", headers=_h("unknown"))
-    assert r.status_code == 200
+def test_ops_metrics_recent_unknown_role_denied_requires_admin():
+    assert client.get("/api/ops/metrics/recent", headers=_h("unknown")).status_code == 403
+    assert client.get("/api/ops/metrics/recent", headers=_h("viewer")).status_code == 403
+    assert client.get("/api/ops/metrics/recent", headers=_h("admin")).status_code == 200
 
 
 def test_ops_slo_status_shape_and_access():
@@ -1163,7 +1160,8 @@ def test_ops_evidence_status_shape_and_acceptance_gate():
     os.environ["OPS_TRACE_BACKEND_URL"] = "http://jaeger.local:16686"
 
     try:
-        r = client.get("/api/ops/evidence-status", headers=_h("viewer"))
+        assert client.get("/api/ops/evidence-status", headers=_h("viewer")).status_code == 403
+        r = client.get("/api/ops/evidence-status", headers=_h("admin"))
         assert r.status_code == 200
         data = r.json()
         assert data.get("ok") is True
@@ -1181,7 +1179,7 @@ def test_ops_evidence_status_shape_and_acceptance_gate():
 
         os.environ["OPS_DASHBOARD_URL"] = "http://127.0.0.1:9/unreachable"
         os.environ["OPS_TRACE_BACKEND_URL"] = "http://127.0.0.1:9/unreachable"
-        r2 = client.get("/api/ops/evidence-status?probe=true", headers=_h("viewer"))
+        r2 = client.get("/api/ops/evidence-status?probe=true", headers=_h("admin"))
         assert r2.status_code == 200
         data2 = r2.json()
         assert data2.get("probes_enabled") is True
@@ -1190,7 +1188,7 @@ def test_ops_evidence_status_shape_and_acceptance_gate():
         assert data2.get("ready_for_phase2_acceptance") is False
 
         os.environ.pop("OPS_TRACE_BACKEND_URL", None)
-        r3 = client.get("/api/ops/evidence-status", headers=_h("viewer"))
+        r3 = client.get("/api/ops/evidence-status", headers=_h("admin"))
         assert r3.status_code == 200
         data3 = r3.json()
         assert data3.get("trace_backend_configured") is False
@@ -1272,7 +1270,8 @@ def test_ops_security_evidence_status_valid_signature_happy_path():
         os.environ["BACKUP_DRILL_SIGNING_KEY"] = key
 
         try:
-            r = client.get("/api/ops/security-evidence-status", headers=_h("viewer"))
+            assert client.get("/api/ops/security-evidence-status", headers=_h("viewer")).status_code == 403
+            r = client.get("/api/ops/security-evidence-status", headers=_h("admin"))
             assert r.status_code == 200
             data = r.json()
             assert data.get("ok") is True
@@ -1319,7 +1318,8 @@ def test_ops_security_evidence_status_detects_mismatch():
         os.environ.pop("BACKUP_DRILL_SIGNING_KEY", None)
 
         try:
-            r = client.get("/api/ops/security-evidence-status", headers=_h("viewer"))
+            assert client.get("/api/ops/security-evidence-status", headers=_h("viewer")).status_code == 403
+            r = client.get("/api/ops/security-evidence-status", headers=_h("admin"))
             assert r.status_code == 200
             data = r.json()
             assert data.get("ok") is False
@@ -1384,7 +1384,8 @@ def test_ops_security_evidence_status_resolves_latest_nested_artifact_dir():
         os.environ["BACKUP_DRILL_SIGNING_KEY"] = key
 
         try:
-            r = client.get("/api/ops/security-evidence-status", headers=_h("viewer"))
+            assert client.get("/api/ops/security-evidence-status", headers=_h("viewer")).status_code == 403
+            r = client.get("/api/ops/security-evidence-status", headers=_h("admin"))
             assert r.status_code == 200
             data = r.json()
             assert data.get("ok") is True
@@ -1674,7 +1675,8 @@ def test_ops_security_evidence_manifest_sign_happy_path():
         os.environ["AUDIT_EXPORT_HMAC_ACTIVE_KID"] = "k1"
 
         try:
-            r = client.get("/api/ops/security-evidence/manifest?sign=true", headers=_h("viewer"))
+            assert client.get("/api/ops/security-evidence/manifest?sign=true", headers=_h("viewer")).status_code == 403
+            r = client.get("/api/ops/security-evidence/manifest?sign=true", headers=_h("admin"))
             assert r.status_code == 200
             data = r.json()
             assert data.get("ok") is True
@@ -1877,7 +1879,8 @@ def test_ops_contracts_sign_hmac_with_requested_kid(monkeypatch):
     os.environ.pop("AUDIT_EXPORT_HMAC_KEY", None)
 
     try:
-        r = client.get("/api/ops/contracts?sign=true&kid=k1", headers=_h("viewer"))
+        assert client.get("/api/ops/contracts?sign=true&kid=k1", headers=_h("viewer")).status_code == 403
+        r = client.get("/api/ops/contracts?sign=true&kid=k1", headers=_h("admin"))
         assert r.status_code == 200
         data = r.json()
         sig = str(data.get("signature") or "")
@@ -2215,7 +2218,7 @@ def test_snapshot_approval_optimistic_lock_and_history(monkeypatch):
         approved = r_ok.json()
         assert approved.get("approved") is True
         assert approved.get("approval_status") == "approved"
-        assert approved.get("approved_by") == "qa-a"
+        assert approved.get("approved_by") == "local"
         assert approved.get("snapshot_version") == 2
         history = approved.get("approval_history") or []
         assert len(history) == 1
@@ -2261,7 +2264,7 @@ def test_ops_runbook_unknown_role_allowed_as_viewer_floor():
 def test_refresh_and_revocation_helpers(monkeypatch):
     from backend.models import RevokedToken
     from backend.security import (
-        AuthConfig, create_access_token, create_refresh_token, decode_token,
+        AuthConfig, create_refresh_token, decode_token,
         is_token_revoked, revoke_token,
     )
 

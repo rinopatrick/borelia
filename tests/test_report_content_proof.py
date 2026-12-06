@@ -14,7 +14,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import FormationTop, Well, Zone
+from backend.models import Zone
 
 client = TestClient(app)
 HEADERS = {"X-User-Role": "interpreter"}

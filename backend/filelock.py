@@ -7,7 +7,7 @@ locks and snapshots needs an OS-level lock as well.
 Works on Windows (`msvcrt`) and POSIX (`fcntl`). The lock is advisory: every
 writer in this codebase must use it.
 
-The lock file name is a hash of the requested logical path and always lives in
+The lock file name is a hash of the normalized logical path and always lives in
 BORELIA_ARTIFACT_DIR. Callers never control a filesystem path here, which keeps
 the lock primitive free of path traversal.
 """
@@ -35,13 +35,15 @@ def _lock_root() -> str:
 @contextmanager
 def interprocess_lock(path: str, timeout: float = 10.0):
     """Hold an exclusive lock for the logical `path` for the duration of the block."""
-    digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+    normalized = os.path.normcase(os.path.abspath(str(path)))
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     root = _lock_root()
     os.makedirs(root, exist_ok=True)
     lock_path = os.path.join(root, f"state-{digest}.lock")
 
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + timeout
+    acquired = False
     try:
         while True:
             try:
@@ -50,6 +52,7 @@ def interprocess_lock(path: str, timeout: float = 10.0):
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -58,10 +61,11 @@ def interprocess_lock(path: str, timeout: float = 10.0):
         yield
     finally:
         try:
-            if os.name == "nt":
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            if acquired:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)

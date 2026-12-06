@@ -14,15 +14,18 @@ import json
 import os
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 from typing import Any
 
 import numpy as np
 
 try:
+    from http_utils import safe_urlopen
     from models import CurveData, LogRun, Project, Well
 except ImportError:
+    from backend.http_utils import safe_urlopen
     from backend.models import CurveData, LogRun, Project, Well
 
 def local(tag: str) -> str:
@@ -78,7 +81,7 @@ def http_request(method: str, url: str, body: bytes | None, headers: dict[str, s
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
+        with safe_urlopen(req, timeout=timeout, context=context) as resp:
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read()
@@ -323,7 +326,8 @@ def osdu_pull_logs(db, well: Well, wellbore_id: str, limit: int = 100,
     ``Curves``/``curves`` and rows from ``LogData``/``logData``/``Data``.
     """
     cfg = cfg or osdu_config()
-    path = cfg["welllogs_path"].format(wellbore_id=wellbore_id)
+    encoded_wellbore = urllib.parse.quote(str(wellbore_id), safe="")
+    path = cfg["welllogs_path"].format(wellbore_id=encoded_wellbore)
     status, body = osdu_request(cfg, "GET", f"{path}?limit={max(1, min(limit, 1000))}")
     if not (200 <= status < 300):
         raise RuntimeError(f"OSDU HTTP {status}: {str(body)[:300]}")

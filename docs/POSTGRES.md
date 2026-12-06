@@ -19,15 +19,18 @@ store for those files.
 
 ## Schema
 
+Run Alembic from the repository root (where `alembic.ini` lives):
+
 ```bash
-cd backend
-alembic upgrade head
+python -m alembic upgrade head
 ```
 
-`render_as_batch` is enabled only for SQLite. The app-level audit chain remains
-the single writer for `audit_log`; no database trigger is installed on it because
-an independent trigger would fork the hash chain. Operational DDL/DML auditing
-should use the existing `/api/audit-log` and `/api/ops` evidence instead.
+`render_as_batch` is enabled only for SQLite. Append-only database triggers
+(`trg_audit_log_no_update` and `trg_audit_log_no_delete`, backed by
+`borelia_audit_log_immutable()`) protect `audit_log` rows from tampering; no
+independent hash-computing trigger is installed because the application audit
+chain must remain the single hash writer. Operational DDL/DML auditing should
+use `/api/audit-log` and `/api/ops` evidence instead.
 
 ## Copy from SQLite
 
@@ -44,9 +47,11 @@ python -m backend.pg_tools verify --source ... --target ...
 python -m backend.pg_tools rollback --target ... --confirm
 ```
 
-After a successful copy, run `alembic stamp head` because the copy does not
-include Alembic's `alembic_version` table. `rollback` deletes every row in every
-Borelia table in the target; it requires `--confirm`.
+`backend.pg_tools copy` runs `alembic upgrade head` automatically on the
+target before inserting rows, so `alembic_version` is already stamped at
+`head`. Run `python -m alembic check` afterwards if you want to verify schema
+parity. `rollback` deletes every row in every Borelia table in the target; it
+requires `--confirm`.
 
 ## Multi-instance CI
 

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend import main as main_mod
 from backend.main import SessionLocal, app
-from backend.models import Project, ProjectMember, User, Well
+from backend.models import Project, ProjectMember, Well
 
 client = TestClient(app)
 SECRET = "acl-test-secret-0123456789abcdef"

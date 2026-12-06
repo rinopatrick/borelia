@@ -67,3 +67,36 @@ def require_interpreter(request: Request) -> str:
 
 def require_admin(request: Request) -> str:
     return require_role("admin", request)
+
+
+def get_well_log_run(db, wid: int, lr_id=None, *, required: bool = True):
+    """Look up a LogRun strictly scoped to `wid`, raising 404 on missing/foreign runs."""
+    from fastapi import HTTPException
+
+    try:
+        from models import LogRun
+    except ImportError:
+        from backend.models import LogRun
+
+    if lr_id is not None and lr_id != "":
+        if isinstance(lr_id, bool):
+            raise HTTPException(status_code=400, detail="Invalid log_run_id")
+        try:
+            run_id = int(lr_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid log_run_id")
+        lr = db.query(LogRun).filter(LogRun.id == run_id, LogRun.well_id == wid).first()
+        if lr is None:
+            raise HTTPException(status_code=404, detail="Log run not found")
+        return lr
+
+    lr = (
+        db.query(LogRun)
+        .filter(LogRun.well_id == wid)
+        .order_by(LogRun.num_points.desc(), LogRun.id.desc())
+        .first()
+    )
+    if lr is None and required:
+        raise HTTPException(status_code=404, detail="No log run found for well")
+    return lr
+

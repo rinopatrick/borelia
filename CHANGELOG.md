@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, the API is not yet stable.
 
+## [Unreleased]
+
 ## [0.30.0] - 2026-11-04
 
 ### Added
@@ -19,9 +21,9 @@ While the major version is `0`, the API is not yet stable.
 
 ## [0.29.0] - 2026-11-03
 
-### Changed (BREAKING)
+### Changed
 
-- **Renamed GeoLog to Borelia** (trademark clearance). Migration for operators:
+- **BREAKING: Renamed GeoLog to Borelia** (trademark clearance). Migration for operators:
   1. env: rename every `GEOLOG_*` to `BORELIA_*` (no backward-compat alias);
   2. DB file: copy/rename `geolog.db` to `borelia.db` (or point `BORELIA_DB_PATH` at the old file);
   3. compose: volume `geolog-data` is now `borelia-data`.
@@ -41,14 +43,9 @@ While the major version is `0`, the API is not yet stable.
 
 ## [0.27.0] - 2026-10-31
 
-### Added
+### Changed
 
-- **Real click-through E2E.** `scripts/e2e_clickthrough.js` seeds data via API then drives real button clicks: wedge tuning chart, kh allocation split, anomaly flags with CUSUM trend. Zero-JS-error gate.
-- **Monte Carlo SLO guard.** `prospect-maps` rejects cells x iterations above 2,000,000 with HTTP 400 (measured 200x200x20000 at ~60 s without the cap).
-- **Deterministic petrophysics kernels.** `backend/petro_deterministic.py` shares VCL/PHIE/Sw math with the endpoint; validated on Volve F-1 (IGR exact at 15/135, PHIE mean resid < 0.02, Sw rank-track > 0.7).
-- **NPD LOT sanity anchor.** 500 casing-shoe LOT records (`test_data/npd_lot/`, NLOD 2.0) with `lot_gradient_band`; default shmin gradient sits near data median.
-- **Checkshot velocity inversion.** `POST /api/projects/{pid}/velocity-models/invert-checkshot` fits interval velocities by piecewise least squares with holdout RMSE and optional save as `layers` model. Synthetic recovery exact.
-- **Lateral NTG correlation.** `prospect-maps` accepts `correlation: lateral` - one mean-preserving Gaussian field per iteration (exponential covariance via FFT) so neighbouring cells move together, plus UI toggle.
+- **Release consolidation:** Pre-tag release notes consolidated into `[0.28.0]` (same-day batch containing deterministic petrophysics kernels, NPD LOT sanity anchor, checkshot inversion, lateral NTG correlation, click-through E2E, and Monte Carlo cap).
 
 ## [0.26.0] - 2026-10-31
 
@@ -65,12 +62,6 @@ While the major version is `0`, the API is not yet stable.
 
 ### Added
 
-- **Volve F-1 petrophysics calibration.** `POST /api/wells/{wid}/petro-calibration`
-  fits GR endpoints and shale porosity against reference curves
-  (`test_data/volve_f1/`, Equinor open data with licence notice). On that
-  fixture: VSH MAE 0.25 → 0.07, PHIE MAE 0.063 → 0.006 vs the min-max/0.3
-  defaults. New `gr_clean`, `gr_shale`, `phi_sh` columns on `PetroParams`
-  with migration.
 - **RealPore NCS plug transform check.** `POST
   /api/wells/{wid}/plug-transform-check` fits a log-linear
   porosity-permeability transform on laboratory plug tables (no log run
@@ -79,8 +70,10 @@ While the major version is `0`, the API is not yet stable.
   (`test_data/realpore_ncs/`). Reports R² 0.53, residual σ 0.10 log10,
   median laboratory Sw 57.7%.
 
-### CI
+### Changed
 
+- **Volve F-1 calibration:** builds on the `petro-calibration` workflow
+  introduced in `[0.23.0]` with `test_data/volve_f1/` Equinor licence notice.
 - Coverage floor 80% for new physics engines now includes
   `backend/core_validation.py`.
 
@@ -107,7 +100,7 @@ While the major version is `0`, the API is not yet stable.
   Test fixture ships with Equinor licence notice; consistency check,
   not core-lab validation.
 
-### CI
+### Changed
 
 - Coverage floor 80% for the new physics engines (`cell_maps`,
   `allocation`, `anomaly`, `petro_calibration`, `wedge`, `wavelet`).
@@ -181,7 +174,7 @@ While the major version is `0`, the API is not yet stable.
 
 ## [0.18.0] - 2026-10-30
 
-### Fixed
+### Added
 
 - **Density-neutron PHIE.** Sensitivity and uncertainty now use RHOB+NPHI effective porosity when available, falling back to NPHI.
 - **Portfolio dependency matrices.** Full symmetric PSD volume/risk correlation matrices with validation and Cholesky sampling.
@@ -367,7 +360,6 @@ While the major version is `0`, the API is not yet stable.
 ### Fixed
 
 - Core CSV picker accepts XLSX/XLSM; image picker accepts DLIS.
-
 
 ### Added
 
@@ -657,23 +649,28 @@ and the schema may change between 0.x versions.
 - Deleted `backend/schemas.py`: 108 lines of Pydantic schemas that nothing
   imported — an abandoned attempt at the validation layer `validation.py` now
   provides.
+- **Known limitations (baseline `0.1.0`):** `backend/main.py` held legacy routes;
+  several endpoints had status-only checks; `AUTH_MODE=jwt` verified tokens without
+  external IdP login; `template-unlock` requires `admin` while `template-lock` accepts `interpreter`.
 
-### Known limitations
-
-- `backend/main.py` still holds a few routes (correlation markers and profile,
-  health, bulk tops update, the tops export) plus the middleware.
-- Coverage of `backend/main.py` is low; many endpoints have no numeric
-  verification beyond a status code. The petrophysics that do have golden-value
-  tests are `/compute-sw` and the density-porosity path.
-- No auth provider integration: `AUTH_MODE=jwt` verifies tokens but issues none.
-- `template-unlock` requires the admin role while `template-lock` accepts an
-  interpreter, so an interpreter can sign off a template that only an admin can
-  reopen. Deliberate, but worth confirming it matches your process.
-
-[Unreleased]: https://github.com/rinopatrick/borelia/compare/v0.29.0...HEAD
-[0.29.0]: https://github.com/rinopatrick/borelia/compare/v0.28.0...v0.29.0
+[Unreleased]: https://github.com/rinopatrick/borelia/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/rinopatrick/borelia/compare/v0.29.0...v0.30.0
+[0.29.0]: https://github.com/rinopatrick/borelia/compare/v0.19.0...v0.29.0
+[0.19.0]: https://github.com/rinopatrick/borelia/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/rinopatrick/borelia/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/rinopatrick/borelia/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/rinopatrick/borelia/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/rinopatrick/borelia/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/rinopatrick/borelia/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/rinopatrick/borelia/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/rinopatrick/borelia/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/rinopatrick/borelia/compare/v0.10.1...v0.11.0
+[0.10.1]: https://github.com/rinopatrick/borelia/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/rinopatrick/borelia/compare/v0.9.1...v0.10.0
+[0.9.0]: https://github.com/rinopatrick/borelia/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/rinopatrick/borelia/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/rinopatrick/borelia/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rinopatrick/borelia/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rinopatrick/borelia/compare/v0.2.0...v0.6.0
+[0.2.0]: https://github.com/rinopatrick/borelia/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rinopatrick/borelia/releases/tag/v0.1.0

@@ -101,17 +101,42 @@ def payback_month(rows: list[dict[str, float]], assumptions: EconomicAssumptions
     return None
 
 
+def _opt_float(data: dict[str, Any], key: str, default: float) -> float:
+    raw = data.get(key)
+    if raw is None or raw == "":
+        return float(default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a finite number")
+    value = float(raw)
+    if not np.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return value
+
+
+def _opt_int(data: dict[str, Any], key: str, default: int) -> int:
+    raw = data.get(key)
+    if raw is None or raw == "":
+        return int(default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be an integer")
+    return int(raw)
+
+
 def _sample_fit(fit: dict[str, Any], rng: np.random.Generator, data: dict[str, Any]) -> dict[str, Any]:
-    qi_pct = min(0.9, max(0.0, float(data.get("qi_uncertainty_pct", 20.0) or 20.0) / 100.0))
-    di_pct = min(0.9, max(0.0, float(data.get("di_uncertainty_pct", 20.0) or 20.0) / 100.0))
-    b_sigma = min(0.9, max(0.0, float(data.get("b_uncertainty", 0.1) or 0.1)))
+    qi_pct = min(0.9, max(0.0, _opt_float(data, "qi_uncertainty_pct", 20.0) / 100.0))
+    di_pct = min(0.9, max(0.0, _opt_float(data, "di_uncertainty_pct", 20.0) / 100.0))
+    b_sigma = min(0.9, max(0.0, _opt_float(data, "b_uncertainty", 0.1)))
     sampled = dict(fit)
-    sampled["qi"] = max(1e-6, float(fit["qi"] * max(0.05, 1.0 + rng.normal(0.0, qi_pct))))
+    if qi_pct > 0.0:
+        sampled["qi"] = max(1e-6, float(fit["qi"] * max(0.05, 1.0 + rng.normal(0.0, qi_pct))))
     if fit["model"] == "exponential":
-        sampled["d"] = max(1e-8, float(fit["d"] * max(0.05, 1.0 + rng.normal(0.0, di_pct))))
+        if di_pct > 0.0:
+            sampled["d"] = max(1e-8, float(fit["d"] * max(0.05, 1.0 + rng.normal(0.0, di_pct))))
     else:
-        sampled["di"] = max(1e-8, float(fit["di"] * max(0.05, 1.0 + rng.normal(0.0, di_pct))))
-        sampled["b"] = float(min(1.5, max(0.05, fit["b"] + rng.normal(0.0, b_sigma))))
+        if di_pct > 0.0:
+            sampled["di"] = max(1e-8, float(fit["di"] * max(0.05, 1.0 + rng.normal(0.0, di_pct))))
+        if b_sigma > 0.0:
+            sampled["b"] = float(min(1.5, max(0.05, fit["b"] + rng.normal(0.0, b_sigma))))
     return sampled
 
 
@@ -132,8 +157,8 @@ def evaluate(
     base_eur = float(sum(row["oil_bbl"] for row in base_rows))
     base_npv = npv(base_rows, assumptions)
 
-    iterations = int(min(5000, max(50, int(data.get("iterations", 500) or 500))))
-    seed = int(data.get("seed", 42) or 42)
+    iterations = int(min(5000, max(50, _opt_int(data, "iterations", 500))))
+    seed = _opt_int(data, "seed", 42)
     rng = np.random.default_rng(seed)
     eur_samples = []
     npv_samples = []

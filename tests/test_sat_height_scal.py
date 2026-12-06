@@ -4,7 +4,6 @@ Tuscaloosa bimodal must score R2<0.5 (model knows its limits).
 
 from __future__ import annotations
 
-import pytest
 
 
 def _load(name: str):

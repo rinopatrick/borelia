@@ -1,8 +1,10 @@
 """Borelia — Oil & Gas Well Log Viewer."""
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import traceback
 import uuid
@@ -23,6 +25,21 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.routing import Match, Route
+
+
+def _enforce_rename_policy() -> None:
+    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
+    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
+    if stale:
+        raise RuntimeError(
+            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
+            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
+        )
+
+
+# Validate environment before Borelia submodule imports/schema bootstrap so stale vars abort before touching the DB.
+_enforce_rename_policy()
 
 try:
     from timeutils import utcnow
@@ -40,10 +57,13 @@ try:
     from jobs import (
         get_job as _get_job,
         list_jobs as _list_jobs,
+        purge_old_jobs,
         recover_jobs as _recover_jobs,
+        shutdown_jobs,
+        startup_jobs,
     )
-    from observability import record_request
-    from schema import bootstrap_schema
+    from observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
+    from schema import bootstrap_schema, db_advisory_lock
     from version import __api_version__, __version__
     from well_state import get_well_lock as _get_well_lock
     from routers.audit import router as audit_router
@@ -91,10 +111,13 @@ except ImportError:
     from backend.jobs import (
         get_job as _get_job,
         list_jobs as _list_jobs,
+        purge_old_jobs,
         recover_jobs as _recover_jobs,
+        shutdown_jobs,
+        startup_jobs,
     )
-    from backend.observability import record_request
-    from backend.schema import bootstrap_schema
+    from backend.observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
+    from backend.schema import bootstrap_schema, db_advisory_lock
     from backend.version import __api_version__, __version__
     from backend.well_state import get_well_lock as _get_well_lock
     from backend.routers.audit import router as audit_router
@@ -151,18 +174,23 @@ try:
         Well,
     )
     from security import (
+        DEV_ENVIRONMENTS,
         ROLE_RANK,
         AuthConfig,
+        consume_ws_ticket,
         current_env,
         is_token_revoked,
+        purge_expired_revoked_tokens,
         resolve_auth_context,
         role_from_request,
+        sync_file_secrets,
     )
+    from state_backend import enabled as _db_state_enabled, purge_expired_rate_limits
     from api_version import APIVersionAliasMiddleware
     from error_reporting import report_exception
     from tracing import setup_tracing, shutdown_tracing
     from uploads import BodySizeLimitMiddleware
-    from acl import ProjectAccessMiddleware, can_access_project, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
+    from acl import ProjectAccessMiddleware, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
 except ImportError:
     from backend.database import SessionLocal, get_db
     from backend.las_parser import CURVE_TRACKS, LASParser
@@ -179,20 +207,24 @@ except ImportError:
         Well,
     )
     from backend.security import (
+        DEV_ENVIRONMENTS,
         ROLE_RANK,
         AuthConfig,
+        consume_ws_ticket,
         current_env,
         is_token_revoked,
+        purge_expired_revoked_tokens,
         resolve_auth_context,
         role_from_request,
+        sync_file_secrets,
     )
+    from backend.state_backend import enabled as _db_state_enabled, purge_expired_rate_limits
     from backend.api_version import APIVersionAliasMiddleware
     from backend.error_reporting import report_exception
     from backend.tracing import setup_tracing, shutdown_tracing
     from backend.uploads import BodySizeLimitMiddleware
-    from backend.acl import ProjectAccessMiddleware, can_access_project, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
+    from backend.acl import ProjectAccessMiddleware, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
 
-# Create tables
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -200,6 +232,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger("borelia")
 
+
+def _enforce_secrets_source_policy() -> None:
+    """Fail fast in non-dev environments when secrets source is not configured."""
+    env = (os.getenv("BORELIA_ENV") or os.getenv("ENV") or "dev").strip().lower()
+    secrets_source = (os.getenv("BORELIA_SECRETS_SOURCE") or "").strip()
+    strict = (os.getenv("BORELIA_ENFORCE_SECRETS_SOURCE", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if not strict:
+        return
+    if env in DEV_ENVIRONMENTS:
+        return
+    if not secrets_source:
+        raise RuntimeError("BORELIA_SECRETS_SOURCE is required for non-dev environments")
 
 
 # Schema is owned by Alembic. Dev/test migrate here; production must run
@@ -221,6 +265,60 @@ _docs_enabled = _env in {"dev", "local", "test", "ci"} or (
     (os.getenv("BORELIA_ENABLE_DOCS") or "").strip().lower() in {"1", "true", "yes", "on"}
 )
 
+_RETENTION_STOP = threading.Event()
+_RETENTION_THREAD: threading.Thread | None = None
+
+
+def run_retention_sweep() -> dict[str, int]:
+    """Purge expired revoked tokens, rate-limit rows, old jobs, and stale metric files."""
+    tokens = purge_expired_revoked_tokens()
+    rate_limits = purge_expired_rate_limits() if _db_state_enabled() else 0
+    jobs_purged = purge_old_jobs()
+    metric_files = purge_stale_metric_files()
+    return {
+        "revoked_tokens": int(tokens),
+        "rate_limits": int(rate_limits),
+        "jobs": int(jobs_purged),
+        "metric_files": int(metric_files),
+    }
+
+
+def _retention_loop() -> None:
+    while not _RETENTION_STOP.wait(3600):
+        try:
+            run_retention_sweep()
+        except Exception:
+            logger.debug("Retention sweep failed", exc_info=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _RETENTION_THREAD
+    startup_jobs()
+    _startup_security_guards()
+    _auto_seed()
+    _RETENTION_STOP.clear()
+    if _RETENTION_THREAD is None or not _RETENTION_THREAD.is_alive():
+        _RETENTION_THREAD = threading.Thread(
+            target=_retention_loop, name="borelia-retention-gc", daemon=True
+        )
+        _RETENTION_THREAD.start()
+    try:
+        yield
+    finally:
+        _RETENTION_STOP.set()
+        if _RETENTION_THREAD is not None and _RETENTION_THREAD.is_alive():
+            _RETENTION_THREAD.join(timeout=1.0)
+        _RETENTION_THREAD = None
+        shutdown_jobs(wait=True)
+        try:
+            flush_metrics()
+        except Exception:
+            pass
+        shutdown_metrics(wait=True)
+        _shutdown_security_guards()
+
+
 app = FastAPI(
     title="Borelia",
     description="Oil & Gas Well Log Viewer",
@@ -229,6 +327,7 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None,
     default_response_class=SafeJSONResponse,
+    lifespan=lifespan,
 )
 
 
@@ -295,19 +394,41 @@ if AUTH_CONFIG.mode == "header":
 # Kept as an alias: existing call sites in this module use the private name.
 _require_role = require_role
 
-# CORS is opt-in. The bundled frontend is served from this same origin, so it
-# needs none. A wildcard origin combined with credentials would let any site a
-# logged-in user visits read the whole database.
-_cors_origins = [o.strip() for o in (os.getenv("BORELIA_CORS_ORIGINS") or "").split(",") if o.strip()]
-if _cors_origins:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+class DynamicCORSMiddleware:
+    """Pure-ASGI dynamic CORS wrapper reading BORELIA_CORS_ORIGINS safely."""
+
+    def __init__(self, app):
+        self.app = app
+        self._cached_raw: str | None = None
+        self._cached_cors = None
+
+    def _cors(self):
+        raw = os.getenv("BORELIA_CORS_ORIGINS") or ""
+        if raw != self._cached_raw:
+            origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+            self._cached_raw = raw
+            self._cached_cors = (
+                CORSMiddleware(
+                    self.app,
+                    allow_origins=origins,
+                    allow_credentials=True,
+                    allow_methods=["*"],
+                    allow_headers=["*"],
+                )
+                if origins
+                else None
+            )
+        return self._cached_cors
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        cors = self._cors()
+        if cors is None:
+            await self.app(scope, receive, send)
+            return
+        await cors(scope, receive, send)
 
 
 
@@ -333,7 +454,9 @@ def _extract_trace_id_from_traceparent(traceparent: str) -> str:
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        request_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex[:16]
+        raw_rid = (request.headers.get("X-Request-ID") or "").replace("\r", "").replace("\n", "").strip()
+        raw_rid = "".join(ch for ch in raw_rid if ch >= " " and ch != "\x7f")
+        request_id = raw_rid[:64] if raw_rid else uuid.uuid4().hex[:16]
         trace_id = _extract_trace_id_from_traceparent(request.headers.get("traceparent", ""))
         request.state.request_id = request_id
         request.state.trace_id = trace_id
@@ -372,12 +495,20 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if _is_public_request(request):
             return await call_next(request)
+        sync_file_secrets(AUTH_CONFIG)
         try:
             auth_ctx = resolve_auth_context(request, AUTH_CONFIG)
         except HTTPException as e:
             return SafeJSONResponse(status_code=e.status_code, content={"detail": e.detail})
-        if auth_ctx.source == "jwt" and is_token_revoked((auth_ctx.claims or {}).get("jti")):
-            return SafeJSONResponse(status_code=401, content={"detail": "token revoked"})
+        if auth_ctx.source == "jwt":
+            claims = auth_ctx.claims or {}
+            if is_token_revoked(
+                claims.get("jti"),
+                subject=auth_ctx.subject,
+                iat=claims.get("iat"),
+                iat_ns=claims.get("iat_ns"),
+            ):
+                return SafeJSONResponse(status_code=401, content={"detail": "token revoked"})
         request.state.user_role = auth_ctx.role
         request.state.auth_subject = auth_ctx.subject
         request.state.auth_source = auth_ctx.source
@@ -386,7 +517,8 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
 
 
 def _https_required() -> bool:
-    return (os.getenv("BORELIA_REQUIRE_HTTPS", "false") or "false").strip().lower() in {"1", "true", "yes", "on"}
+    raw = (os.getenv("BORELIA_REQUIRE_HTTPS") or os.getenv("BORELIA_FORCE_HTTPS") or "false").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Optional HTTPS redirect plus baseline response hardening headers."""
@@ -398,6 +530,12 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             and request.method not in {"OPTIONS"}
             and request.url.path != "/api/health"
         ):
+            allowed_raw = (os.getenv("BORELIA_ALLOWED_HOSTS") or "").strip()
+            if allowed_raw:
+                allowed = {h.strip().lower() for h in allowed_raw.split(",") if h.strip()}
+                req_host = (request.url.hostname or "").lower()
+                if req_host not in allowed:
+                    return SafeJSONResponse(status_code=400, content={"detail": "Untrusted host header"})
             return RedirectResponse(str(request.url.replace(scheme="https")), status_code=308)
 
         response = await call_next(request)
@@ -413,7 +551,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
                 "font-src 'self' https://fonts.gstatic.com data:; "
                 "img-src 'self' data: blob:; "
-                "connect-src 'self' ws: wss:; "
+                "connect-src 'self'; "
                 "worker-src 'self' blob:; "
                 "object-src 'none'; "
                 "base-uri 'self'; "
@@ -466,14 +604,23 @@ class RBACWriteGuardMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         method = request.method.upper()
         path = request.url.path
-        if method in {"POST", "PUT", "DELETE"} and path.startswith("/api/"):
+        if method in {"POST", "PUT", "PATCH", "DELETE"} and path.startswith("/api/"):
             role = role_from_request(request)
+            parts = [p for p in path.split("/") if p]
 
             # Only the two POST query endpoints are viewer-safe. The old
             # "/api/log-runs/" prefix also matched curve writes (filter,
             # curve-override, curve-edit, depth-shift).
             viewer_safe_post = path.startswith("/api/log-runs/") and path.endswith(
                 ("/data", "/data-decimated")
+            )
+            is_member_delete = (
+                method == "DELETE"
+                and len(parts) == 5
+                and parts[0] == "api"
+                and parts[1] in {"projects", "wells"}
+                and parts[2].isdigit()
+                and parts[3] == "members"
             )
 
             # Admin-only paths (structural/destructive)
@@ -483,11 +630,11 @@ class RBACWriteGuardMiddleware(BaseHTTPMiddleware):
             required = "interpreter"
             if path in admin_exact_post and method == "POST":
                 required = "admin"
-            elif path in {"/api/users/token", "/api/users/revoke"}:
+            elif path in {"/api/users/token", "/api/users/revoke", "/api/users/ws-ticket"}:
                 required = "viewer"
             elif any(path.startswith(p) for p in admin_prefixes):
                 required = "admin"
-            elif method == "DELETE":
+            elif method == "DELETE" and not is_member_delete:
                 required = "admin"
             elif method == "POST" and viewer_safe_post:
                 required = "viewer"
@@ -496,32 +643,49 @@ class RBACWriteGuardMiddleware(BaseHTTPMiddleware):
                 return SafeJSONResponse(status_code=403, content={"detail": f"{required} role required"})
 
             # Interpretation lock enforcement (admins can override)
-            # Lock applies to writes under /api/wells/{wid}/...
+            # Lock applies to writes under /api/wells/{wid}/... and /api/log-runs/{lr_id}/...
             if role != "admin":
-                parts = [p for p in path.split("/") if p]
-                # ['api','wells','{wid}',...]
+                wid = None
                 if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells":
                     try:
                         wid = int(parts[2])
                     except Exception:
                         wid = None
-                    if wid is not None:
-                        # allow snapshot/lock metadata operations while locked
-                        allow_when_locked = (
-                            f"/api/wells/{wid}/snapshots",
-                            f"/api/wells/{wid}/lock-status",
-                        )
-                        if not any(path.startswith(p) for p in allow_when_locked):
-                            lock = _get_well_lock(wid)
-                            if lock.get("locked", False):
-                                return SafeJSONResponse(
-                                    status_code=423,
-                                    content={
-                                        "detail": "well is locked by approved snapshot",
-                                        "locked": True,
-                                        "lock": lock,
-                                    },
-                                )
+                elif (
+                    len(parts) >= 3
+                    and parts[0] == "api"
+                    and parts[1] == "log-runs"
+                    and not (method == "POST" and viewer_safe_post)
+                ):
+                    try:
+                        lr_id = int(parts[2])
+                    except Exception:
+                        lr_id = None
+                    if lr_id is not None:
+                        _lock_db = SessionLocal()
+                        try:
+                            _lr = _lock_db.query(LogRun.well_id).filter(LogRun.id == lr_id).first()
+                            if _lr is not None:
+                                wid = int(_lr[0])
+                        finally:
+                            _lock_db.close()
+                if wid is not None:
+                    # allow snapshot/lock metadata operations while locked
+                    allow_when_locked = (
+                        f"/api/wells/{wid}/snapshots",
+                        f"/api/wells/{wid}/lock-status",
+                    )
+                    if not any(path.startswith(p) for p in allow_when_locked):
+                        lock = _get_well_lock(wid)
+                        if lock.get("locked", False):
+                            return SafeJSONResponse(
+                                status_code=423,
+                                content={
+                                    "detail": "well is locked by approved snapshot",
+                                    "locked": True,
+                                    "lock": lock,
+                                },
+                            )
 
         return await call_next(request)
 
@@ -549,10 +713,44 @@ class ErrorLoggingMiddleware(BaseHTTPMiddleware):
 class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
     """Append-only provenance records for successful auth-critical writes."""
     async def dispatch(self, request: Request, call_next):
+        if _is_public_request(request):
+            return await call_next(request)
         method = request.method.upper()
         path = request.url.path
-        if method not in {"POST", "PUT", "DELETE"} or not path.startswith("/api/"):
+        if method not in {"POST", "PUT", "PATCH", "DELETE"} or not path.startswith("/api/"):
             return await call_next(request)
+
+        # Resolve well_id / project_id before call_next so DELETEs still record parent scope.
+        well_id = None
+        project_id = None
+        parts = [p for p in path.split("/") if p]
+        try:
+            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells":
+                well_id = int(parts[2])
+            elif len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
+                project_id = int(parts[2])
+            elif len(parts) >= 3 and parts[0] == "api" and parts[1] == "log-runs":
+                lr_id = int(parts[2])
+                _lookup_db = SessionLocal()
+                try:
+                    _lr = _lookup_db.query(LogRun.well_id).filter(LogRun.id == lr_id).first()
+                    if _lr is not None:
+                        well_id = int(_lr[0])
+                finally:
+                    _lookup_db.close()
+        except Exception:
+            pass
+
+        if well_id is not None and project_id is None:
+            _lookup_db = SessionLocal()
+            try:
+                _w = _lookup_db.query(Well.project_id).filter(Well.id == well_id).first()
+                if _w is not None:
+                    project_id = int(_w[0])
+            except Exception:
+                pass
+            finally:
+                _lookup_db.close()
 
         # Uploads and very large JSON bodies are not copied into the audit
         # middleware: buffering them here would defeat the upload limit and
@@ -575,20 +773,7 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
 
         role = (getattr(request.state, "user_role", None) or "viewer").strip().lower()
         subject = (getattr(request.state, "auth_subject", None) or "").strip()
-        request_id = str(getattr(request.state, "request_id", "") or request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16])
-
-        # best effort well/project extraction
-        well_id = None
-        project_id = None
-        parts = [p for p in path.split("/") if p]
-        try:
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells":
-                well_id = int(parts[2])
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
-                project_id = int(parts[2])
-        except Exception:
-            pass
-
+        request_id = str(getattr(request.state, "request_id", "") or request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16])[:64]
         payload_hash = hashlib.sha256(body).hexdigest() if body else ""
 
         db = SessionLocal()
@@ -611,61 +796,66 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
                 status_code=int(response.status_code),
                 payload_hash=payload_hash,
             )
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            logger.error(
+                "Audit trail persistence failed for %s %s (request_id=%s): %s",
+                method,
+                path,
+                request_id,
+                exc,
+                exc_info=True,
+            )
+            record_audit_failure()
+            response.headers["X-Audit-Status"] = "failed"
         finally:
             db.close()
 
         return response
 
 app.add_middleware(RBACWriteGuardMiddleware)
-app.add_middleware(ErrorLoggingMiddleware)
 app.add_middleware(ImmutableAuditTrailMiddleware)
 app.add_middleware(ProjectAccessMiddleware)
 app.add_middleware(AuthContextMiddleware)
+app.add_middleware(ErrorLoggingMiddleware)
 app.add_middleware(RequestMetricsMiddleware)
 app.add_middleware(RequestIdMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
-# Outermost: reject declared oversized bodies before auth or audit work.
-app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Rewrite /api/v1 -> /api before routing; response header reports v1.
 app.add_middleware(APIVersionAliasMiddleware)
+# Streaming body limit before auth or audit work.
+app.add_middleware(BodySizeLimitMiddleware)
+# Outermost: attach CORS headers on all responses (including 401/403/413).
+app.add_middleware(DynamicCORSMiddleware)
 
 # Optional OpenTelemetry instrumentation; a no-op unless enabled and installed.
 setup_tracing(app)
 
 
-def _enforce_rename_policy() -> None:
-    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
-    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
-    if stale:
-        raise RuntimeError(
-            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
-            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
-        )
-
-def _enforce_secrets_source_policy() -> None:
-    """Fail fast in non-dev environments when secrets source is not configured."""
-    env = (os.getenv("BORELIA_ENV") or os.getenv("ENV") or "dev").strip().lower()
-    secrets_source = (os.getenv("BORELIA_SECRETS_SOURCE") or "").strip()
-    strict = (os.getenv("BORELIA_ENFORCE_SECRETS_SOURCE", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-    if not strict:
-        return
-    if env in {"dev", "local", "test"}:
-        return
-    if not secrets_source:
-        raise RuntimeError("BORELIA_SECRETS_SOURCE is required for non-dev environments")
-
-
-@app.on_event("shutdown")
 def _shutdown_security_guards():
     shutdown_tracing()
 
 
-@app.on_event("startup")
 def _startup_security_guards():
     _enforce_rename_policy()
     _enforce_secrets_source_policy()
+    raw_cors = [o.strip() for o in (os.getenv("BORELIA_CORS_ORIGINS") or "").split(",") if o.strip()]
+    if "*" in raw_cors:
+        raise RuntimeError("BORELIA_CORS_ORIGINS cannot contain wildcard '*' when credentials are enabled")
+    if current_env() not in DEV_ENVIRONMENTS and AUTH_CONFIG.mode == "jwt":
+        sync_file_secrets(AUTH_CONFIG)
+        if not (AUTH_CONFIG.jwt_secret or AUTH_CONFIG.jwt_public_key or AUTH_CONFIG.jwt_jwks_url):
+            raise RuntimeError(
+                "jwt auth misconfigured in non-dev env: set AUTH_JWT_SECRET, AUTH_JWT_PUBLIC_KEY, or AUTH_JWT_JWKS_URL"
+            )
+        if (
+            AUTH_CONFIG.jwt_secret
+            and not AUTH_CONFIG.jwt_public_key
+            and not AUTH_CONFIG.jwt_jwks_url
+            and len(AUTH_CONFIG.jwt_secret.encode("utf-8")) < 32
+        ):
+            raise RuntimeError("AUTH_JWT_SECRET must be at least 32 bytes in non-dev environments")
     try:
         recovered = _recover_jobs()
         if recovered:
@@ -682,105 +872,110 @@ def seed_demo_data(db: Session = None) -> bool:
     console codepage (cp1252) cannot encode emoji, which aborted startup.
     """
     owns_session = db is None
-    db = db if db is not None else SessionLocal()
-    try:
-        if db.query(Project).count() > 0:
-            return False  # Already seeded
+    lock_ctx = (
+        db_advisory_lock(0x424F52454C494102, "demo-seed.lock", timeout=60.0)
+        if owns_session
+        else nullcontext()
+    )
+    with lock_ctx:
+        session = db if db is not None else SessionLocal()
+        try:
+            if session.query(Project).count() > 0:
+                return False  # Already seeded
 
-        # Find demo LAS file (try multiple paths for Docker compat)
-        _here = os.path.dirname(os.path.abspath(__file__))
-        demo_paths = [
-            os.path.join(_here, "demo.las"),
-            os.path.join(_here, "..", "data", "hawkins_01.las"),
-            os.path.join(_here, "data", "hawkins_01.las"),
-        ]
-        demo_las = next((p for p in demo_paths if os.path.isfile(p)), None)
-        if not demo_las:
-            print("[seed] no demo LAS found, skipping")
-            return False
-
-        las = LASParser.parse_file(demo_las)
-        fname = os.path.basename(demo_las)
-
-        proj = Project(name="Demo Field Study", field_name="Demo Field", operator="Borelia Demo", country="US")
-        db.add(proj)
-        db.flush()
-
-        # ── Helper: create a well + log run + curves from LAS data ──
-        def _seed_well(name, uwi, operator, depth_offset=0.0, tops_offset=0.0):
-            well = Well(
-                project_id=proj.id, name=name, uwi=uwi,
-                operator=operator, total_depth=las.well.stop + depth_offset,
-                depth_unit="FT",
-            )
-            db.add(well)
-            db.flush()
-
-            curves_def = [{"mnemonic": c.mnemonic, "unit": c.unit, "description": c.description} for c in las.curves]
-            lr = LogRun(
-                well_id=well.id, run_number=1, filename=fname,
-                las_version=las.version,
-                start_depth=las.well.start + depth_offset,
-                stop_depth=las.well.stop + depth_offset,
-                step=las.well.step, null_value=las.well.null,
-                num_points=len(las.depth),
-                curves_json=json.dumps(curves_def),
-            )
-            db.add(lr)
-            db.flush()
-
-            for curve in las.curves:
-                arr = las.data.get(curve.mnemonic)
-                if arr is not None:
-                    valid = arr[~np.isnan(arr)]
-                    db.add(CurveData(
-                        log_run_id=lr.id, mnemonic=curve.mnemonic,
-                        unit=curve.unit, description=curve.description,
-                        num_points=len(arr),
-                        min_value=float(np.min(valid)) if len(valid) else None,
-                        max_value=float(np.max(valid)) if len(valid) else None,
-                        data_binary=arr.tobytes(),
-                    ))
-
-            # Formation tops (offset for structural dip between wells)
-            tops_data = [
-                ("Formation A", las.well.start + (las.well.stop - las.well.start) * 0.15 + tops_offset, "#e74c3c", "Sandstone"),
-                ("Formation B", las.well.start + (las.well.stop - las.well.start) * 0.45 + tops_offset, "#3498db", "Limestone"),
-                ("Formation C", las.well.start + (las.well.stop - las.well.start) * 0.75 + tops_offset, "#2ecc71", "Shale"),
+            # Find demo LAS file (try multiple paths for Docker compat)
+            _here = os.path.dirname(os.path.abspath(__file__))
+            demo_paths = [
+                os.path.join(_here, "demo.las"),
+                os.path.join(_here, "..", "data", "hawkins_01.las"),
+                os.path.join(_here, "data", "hawkins_01.las"),
             ]
-            for tname, depth, color, lith in tops_data:
-                db.add(FormationTop(well_id=well.id, formation_name=tname, depth=depth, color=color, lithology=lith))
+            demo_las = next((p for p in demo_paths if os.path.isfile(p)), None)
+            if not demo_las:
+                print("[seed] no demo LAS found, skipping")
+                return False
 
-            return well, len(las.curves), len(las.depth), len(tops_data)
+            las = LASParser.parse_file(demo_las)
+            fname = os.path.basename(demo_las)
 
-        # Well 1: reference well
-        w1, nc1, np1, nt1 = _seed_well(
-            name=las.well.well_name or "DEMO-01",
-            uwi=las.well.uwi or "00-000-00000",
-            operator=las.well.operator or "Borelia Demo",
-        )
-        # Well 2: offset well (25 ft structural dip, for correlation demo)
-        w2, nc2, np2, nt2 = _seed_well(
-            name="DEMO-02", uwi="00-000-00001", operator="Borelia Demo",
-            depth_offset=25.0, tops_offset=12.0,
-        )
+            proj = Project(name="Demo Field Study", field_name="Demo Field", operator="Borelia Demo", country="US")
+            session.add(proj)
+            session.flush()
 
-        db.commit()
-        print(
-            f"[seed] Auto-seeded: {w1.name} ({nc1} curves, {np1} pts), "
-            f"{w2.name} ({nc2} curves, {np2} pts), {nt1} tops each"
-        )
-        return True
-    except Exception as e:
-        db.rollback()
-        print(f"[seed] Auto-seed failed: {e}")
-        return False
-    finally:
-        if owns_session:
-            db.close()
+            # ── Helper: create a well + log run + curves from LAS data ──
+            def _seed_well(name, uwi, operator, depth_offset=0.0, tops_offset=0.0):
+                well = Well(
+                    project_id=proj.id, name=name, uwi=uwi,
+                    operator=operator, total_depth=las.well.stop + depth_offset,
+                    depth_unit="FT",
+                )
+                session.add(well)
+                session.flush()
+
+                curves_def = [{"mnemonic": c.mnemonic, "unit": c.unit, "description": c.description} for c in las.curves]
+                lr = LogRun(
+                    well_id=well.id, run_number=1, filename=fname,
+                    las_version=las.version,
+                    start_depth=las.well.start + depth_offset,
+                    stop_depth=las.well.stop + depth_offset,
+                    step=las.well.step, null_value=las.well.null,
+                    num_points=len(las.depth),
+                    curves_json=json.dumps(curves_def),
+                )
+                session.add(lr)
+                session.flush()
+
+                for curve in las.curves:
+                    arr = las.data.get(curve.mnemonic)
+                    if arr is not None:
+                        valid = arr[~np.isnan(arr)]
+                        session.add(CurveData(
+                            log_run_id=lr.id, mnemonic=curve.mnemonic,
+                            unit=curve.unit, description=curve.description,
+                            num_points=len(arr),
+                            min_value=float(np.min(valid)) if len(valid) else None,
+                            max_value=float(np.max(valid)) if len(valid) else None,
+                            data_binary=arr.tobytes(),
+                        ))
+
+                # Formation tops (offset for structural dip between wells)
+                tops_data = [
+                    ("Formation A", las.well.start + (las.well.stop - las.well.start) * 0.15 + tops_offset, "#e74c3c", "Sandstone"),
+                    ("Formation B", las.well.start + (las.well.stop - las.well.start) * 0.45 + tops_offset, "#3498db", "Limestone"),
+                    ("Formation C", las.well.start + (las.well.stop - las.well.start) * 0.75 + tops_offset, "#2ecc71", "Shale"),
+                ]
+                for tname, depth, color, lith in tops_data:
+                    session.add(FormationTop(well_id=well.id, formation_name=tname, depth=depth, color=color, lithology=lith))
+
+                return well, len(las.curves), len(las.depth), len(tops_data)
+
+            # Well 1: reference well
+            w1, nc1, np1, nt1 = _seed_well(
+                name=las.well.well_name or "DEMO-01",
+                uwi=las.well.uwi or "00-000-00000",
+                operator=las.well.operator or "Borelia Demo",
+            )
+            # Well 2: offset well (25 ft structural dip, for correlation demo)
+            w2, nc2, np2, nt2 = _seed_well(
+                name="DEMO-02", uwi="00-000-00001", operator="Borelia Demo",
+                depth_offset=25.0, tops_offset=12.0,
+            )
+
+            session.commit()
+            print(
+                f"[seed] Auto-seeded: {w1.name} ({nc1} curves, {np1} pts), "
+                f"{w2.name} ({nc2} curves, {np2} pts), {nt1} tops each"
+            )
+            return True
+        except Exception as e:
+            session.rollback()
+            print(f"[seed] Auto-seed failed: {e}")
+            return False
+        finally:
+            if owns_session:
+                session.close()
 
 
-@app.on_event("startup")
 def _auto_seed():
     """Seed demo data if database is empty. Gate behind BORELIA_ENABLE_DEMO_SEED=true."""
     if os.environ.get("BORELIA_ENABLE_DEMO_SEED", "false").lower() != "true":
@@ -846,10 +1041,11 @@ def api_version(request: Request):
 
 
 @app.delete("/api/tops/{tid}", status_code=204)
-def delete_top(tid: int, db: Session = Depends(get_db)):
+def delete_top(tid: int, request: Request, db: Session = Depends(get_db)):
     t = db.query(FormationTop).filter(FormationTop.id == tid).first()
     if not t:
         raise HTTPException(404, "Formation top not found")
+    require_well_access(db, request, t.well_id, write=True)
     db.delete(t)
     db.commit()
 
@@ -888,6 +1084,9 @@ def replace_correlation_markers(data: dict, request: Request, db: Session = Depe
     well_b_id = int(well_b_id_raw)
     require_well_access(db, request, well_a_id, write=True)
     require_well_access(db, request, well_b_id, write=True)
+    if role_from_request(request) != "admin":
+        if _get_well_lock(well_a_id).get("locked") or _get_well_lock(well_b_id).get("locked"):
+            raise HTTPException(423, "well is locked by approved snapshot")
     markers = data.get("markers", [])
     # Validate every marker before touching the database. The delete below runs
     # in the same transaction, so a bad marker would have rolled back — but
@@ -945,6 +1144,9 @@ def save_correlation_profile(data: dict, request: Request, db: Session = Depends
     well_b_id = int(well_b_id_raw)
     require_well_access(db, request, well_a_id, write=True)
     require_well_access(db, request, well_b_id, write=True)
+    if role_from_request(request) != "admin":
+        if _get_well_lock(well_a_id).get("locked") or _get_well_lock(well_b_id).get("locked"):
+            raise HTTPException(423, "well is locked by approved snapshot")
     existing = db.query(CorrelationProfile).filter(
         ((CorrelationProfile.well_a_id == well_a_id) & (CorrelationProfile.well_b_id == well_b_id)) |
         ((CorrelationProfile.well_a_id == well_b_id) & (CorrelationProfile.well_b_id == well_a_id))
@@ -968,10 +1170,13 @@ def save_correlation_profile(data: dict, request: Request, db: Session = Depends
 
 # ─── Formation Top Edit ──────────────────────────────────────
 @app.put("/api/tops/{tid}")
-def update_top(tid: int, data: dict, db: Session = Depends(get_db)):
+def update_top(tid: int, data: dict, request: Request, db: Session = Depends(get_db)):
     t = db.query(FormationTop).filter(FormationTop.id == tid).first()
     if not t:
         raise HTTPException(404, "Formation top not found")
+    require_well_access(db, request, t.well_id, write=True)
+    if role_from_request(request) != "admin" and _get_well_lock(t.well_id).get("locked", False):
+        raise HTTPException(423, "well is locked by approved snapshot")
     # Was a bare setattr loop: {"depth": "abc"} reached the FLOAT column and
     # {"depth": null} hit its NOT NULL constraint, both surfacing as 500.
     for field, value in pick_typed(
@@ -1082,10 +1287,11 @@ def get_curve_config():
 
 
 @app.delete("/api/annotations/{aid}")
-def delete_annotation(aid: int, db: Session = Depends(get_db)):
+def delete_annotation(aid: int, request: Request, db: Session = Depends(get_db)):
     ann = db.query(Annotation).filter(Annotation.id == aid).first()
     if not ann:
         raise HTTPException(404, "Annotation not found")
+    require_well_access(db, request, ann.well_id, write=True)
     db.delete(ann)
     db.commit()
     return {"status": "ok"}
@@ -1107,10 +1313,11 @@ def delete_annotation(aid: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/completion/{cid}")
-def delete_completion_component(cid: int, db: Session = Depends(get_db)):
+def delete_completion_component(cid: int, request: Request, db: Session = Depends(get_db)):
     row = db.query(CompletionData).filter(CompletionData.id == cid).first()
     if not row:
         raise HTTPException(404, "Completion component not found")
+    require_well_access(db, request, row.well_id, write=True)
     db.delete(row)
     db.commit()
     return {"status": "ok"}
@@ -1533,7 +1740,7 @@ def regression_smoke(db: Session = Depends(get_db), _role: str = Depends(require
 
 # ─── Advanced Visualization: Multi-Well / Seismic Tie / Image Log / Formation Tester ───
 @app.get("/api/well-compare")
-def wells_compare(ids: str, db: Session = Depends(get_db)):
+def wells_compare(ids: str, request: Request, db: Session = Depends(get_db)):
     well_ids = []
     for token in str(ids or "").split(","):
         token = token.strip()
@@ -1553,6 +1760,7 @@ def wells_compare(ids: str, db: Session = Depends(get_db)):
         well = db.query(Well).filter(Well.id == wid).first()
         if not well:
             continue
+        require_well_access(db, request, wid)
         lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
         if not lr:
             continue
@@ -1620,15 +1828,19 @@ class CollabRoom:
     async def disconnect(self, well_id: str, ws):
         key = str(well_id)
         if key in self.connections:
-            self.connections[key] = [(w, uid, n, r) for w, uid, n, r in self.connections[key] if w is not ws]
-            await self._broadcast_peers(key)
+            remaining = [(w, uid, n, r) for w, uid, n, r in self.connections[key] if w is not ws]
+            if remaining:
+                self.connections[key] = remaining
+                await self._broadcast_peers(key)
+            else:
+                self.connections.pop(key, None)
 
     async def broadcast(self, well_id: str, message: dict, exclude_ws=None):
         key = str(well_id)
         if key not in self.connections:
             return
         dead = []
-        for ws, uid, name, role in self.connections[key]:
+        for ws, _uid, _name, _role in self.connections[key]:
             if ws is exclude_ws:
                 continue
             try:
@@ -1654,49 +1866,77 @@ class CollabRoom:
 
 collab_rooms = CollabRoom()
 
+_MAX_WS_MESSAGE_BYTES = 65536
+
+
 @app.websocket("/ws/collab/{well_id}")
 async def websocket_collab(websocket: WebSocket, well_id: int):
+    sync_file_secrets(AUTH_CONFIG)
+    if websocket.query_params.get("token"):
+        await websocket.close(code=1008)
+        return
+    ticket = (websocket.query_params.get("ticket") or "").strip()
     auth_header = websocket.headers.get("authorization") or ""
-    token = websocket.query_params.get("token") or (
-        auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-    )
-    if AUTH_CONFIG.mode == "jwt":
-        if not token:
+    bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if ticket:
+        consumed = consume_ws_ticket(ticket)
+        if not consumed:
+            await websocket.close(code=1008)
+            return
+        acl_subject, role = consumed
+        user_id = acl_subject or websocket.query_params.get("user", f"anon_{id(websocket)}")
+    elif AUTH_CONFIG.mode == "jwt":
+        if not bearer:
             await websocket.close(code=1008)
             return
         class _AuthRequest:
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = {"Authorization": f"Bearer {bearer}"}
         try:
             auth_ctx = resolve_auth_context(_AuthRequest(), AUTH_CONFIG)
         except HTTPException:
             await websocket.close(code=1008)
             return
+        claims = auth_ctx.claims or {}
+        if is_token_revoked(
+            claims.get("jti"),
+            subject=auth_ctx.subject,
+            iat=claims.get("iat"),
+            iat_ns=claims.get("iat_ns"),
+        ):
+            await websocket.close(code=1008)
+            return
         role = auth_ctx.role
-        user_id = auth_ctx.subject or websocket.query_params.get("user", f"anon_{id(websocket)}")
+        acl_subject = auth_ctx.subject or ""
+        user_id = acl_subject or f"anon_{id(websocket)}"
     else:
         role = (websocket.headers.get(AUTH_CONFIG.header_role_name)
                 or websocket.query_params.get("role") or "viewer").lower()
         role = role if role in ROLE_RANK else "viewer"
         user_id = websocket.query_params.get("user", f"anon_{id(websocket)}")
+        acl_subject = "local"
     user_name = websocket.query_params.get("name", user_id)
-    # WebSocket auth verifies the token but does not go through the HTTP ACL
-    # middleware, so apply the project membership check here as well.
+    # WebSocket auth verifies the token/ticket and must verify well existence & ACL.
     db = SessionLocal()
     try:
         row = db.query(Well.project_id).filter(Well.id == well_id).first()
-        if row is not None:
-            acl_subject = (auth_ctx.subject or "local") if AUTH_CONFIG.mode == "jwt" else "local"
-            if not can_access_well(db, well_id, acl_subject, role):
-                await websocket.close(code=1008)
-                return
+        if row is None:
+            await websocket.close(code=1008)
+            return
+        if not can_access_well(db, well_id, acl_subject, role):
+            await websocket.close(code=1008)
+            return
     finally:
         db.close()
     await collab_rooms.connect(well_id, websocket, user_id, user_name, role)
     try:
         while True:
             data = await websocket.receive_text()
+            if len(data.encode("utf-8")) > _MAX_WS_MESSAGE_BYTES:
+                continue
             msg = _json.loads(data)
             if not isinstance(msg, dict):
+                continue
+            if str(msg.get("type") or "").strip().lower() == "peers":
                 continue
             msg["user_id"] = user_id
             msg["name"] = user_name
@@ -1714,17 +1954,32 @@ frontend_dir = os.path.join(os.path.dirname(__file__), "..", "frontend")
 if os.path.isdir(frontend_dir):
     app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
 
+_SPA_INDEX = os.path.join(frontend_dir, "index.html")
 
-@app.middleware("http")
-async def spa_fallback(request: Request, call_next):
-    response = await call_next(request)
-    if (
-        response.status_code == 404
-        and request.method == "GET"
-        and not request.url.path.startswith("/api")
-        and not request.url.path.startswith("/static")
-    ):
-        index = os.path.join(frontend_dir, "index.html")
-        if os.path.isfile(index):
-            return FileResponse(index)
-    return response
+
+@app.get("/", include_in_schema=False)
+def spa_root():
+    if os.path.isfile(_SPA_INDEX):
+        return FileResponse(_SPA_INDEX)
+    raise HTTPException(404, "Frontend not found")
+
+
+async def spa_catchall(request: Request):
+    if os.path.isfile(_SPA_INDEX):
+        return FileResponse(_SPA_INDEX)
+    raise HTTPException(404, "Frontend not found")
+
+
+class _SPARoute(Route):
+    """Catch-all SPA route that yields to /api, /static and /ws routing and redirect_slashes."""
+
+    def matches(self, scope):
+        path = str(scope.get("path") or "")
+        if path == "/api" or path.startswith(("/api/", "/static/", "/ws/")):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
+app.router.routes.append(
+    _SPARoute("/{full_path:path}", endpoint=spa_catchall, methods=["GET"], include_in_schema=False)
+)

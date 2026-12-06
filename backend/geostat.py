@@ -11,14 +11,16 @@ import numpy as np
 def _variogram(distance, range_m, sill, nugget, model):
     distance = np.asarray(distance, dtype=float)
     span = max(float(range_m), 1e-9)
-    scaled = np.clip(distance / span, 0.0, 1.0)
+    h = np.maximum(distance / span, 0.0)
     if model == "exponential":
-        shape = 1.0 - np.exp(-3.0 * scaled)
+        shape = 1.0 - np.exp(-3.0 * h)
     elif model == "gaussian":
-        shape = 1.0 - np.exp(-3.0 * scaled ** 2)
+        shape = 1.0 - np.exp(-3.0 * (h ** 2))
     else:
-        shape = 1.5 * scaled - 0.5 * scaled ** 3
-    return float(nugget) + (float(sill) - float(nugget)) * shape
+        scaled = np.minimum(h, 1.0)
+        shape = 1.5 * scaled - 0.5 * (scaled ** 3)
+    gamma = float(nugget) + (float(sill) - float(nugget)) * shape
+    return np.where(distance <= 0.0, 0.0, gamma)
 
 
 def _transform(points: np.ndarray, ratio: float, azimuth_deg: float) -> np.ndarray:
@@ -74,7 +76,7 @@ def krige_grid(
     # nearest samples only, so sparse far-field picks cannot distort the
     # local estimate. Distances are measured in the anisotropy-transformed
     # frame, matching the covariance model below.
-    neighbors = max(1, min(int(max_neighbors), len(values)))
+    neighbors = max(1, min(int(max_neighbors), 64, len(values)))
     node_coordinates = np.asarray(
         [[inline, crossline] for inline in grid_inlines for crossline in grid_crosslines],
         dtype=float,
@@ -109,11 +111,14 @@ def krige_grid(
         try:
             weights = np.linalg.solve(system, target)
             estimates[node_index] = float(weights[:-1] @ local_values)
-            kriging_variance[node_index] = max(0.0, float(pair_cov[0, 0] - weights[:-1] @ node_cov))
+            kriging_variance[node_index] = max(
+                0.0, float(sill - (weights[:-1] @ node_cov + weights[-1]))
+            )
         except np.linalg.LinAlgError:
             weights = 1.0 / (local_distances + 1e-9)
             weights /= weights.sum()
             estimates[node_index] = float(weights @ local_values)
+            kriging_variance[node_index] = float(sill)
     grid = [
         [round(float(estimates[row * len(grid_crosslines) + column]), 4) for column in range(len(grid_crosslines))]
         for row in range(len(grid_inlines))

@@ -7,7 +7,6 @@ the variogram range, (c) stay seeded-reproducible, (d) reject bad input.
 
 from __future__ import annotations
 
-import pytest
 
 
 def test_correlated_field_matches_marginal():

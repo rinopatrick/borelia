@@ -44,8 +44,7 @@ def _index(row: SeismicLine) -> dict:
                 return json.load(handle)
         except (OSError, json.JSONDecodeError):
             pass
-    with open(row.file_path, "rb") as handle:
-        return index_segy(handle.read())
+    return index_segy(row.file_path)
 
 
 def _serialized(row: SeismicMigration) -> dict:
@@ -103,9 +102,7 @@ def migrate_3d(line_id: int, data: dict, request: Request, db: Session = Depends
     aperture = data.get("aperture_m")
     aperture = max(1.0, float(aperture)) if aperture else None
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
-        volume = volume_cube(content, _index(row), max_inlines, max_crosslines, max_samples)
+        volume = volume_cube(row.file_path, _index(row), max_inlines, max_crosslines, max_samples)
         migrated = kirchhoff_migrate(
             volume["cube"],
             volume["inlines"],

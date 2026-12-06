@@ -48,11 +48,12 @@ def test_fault_geometry_depth_analytic():
         crossline_spacing_m=25.0,
         velocity_m_s=2500.0,
     )
-    # 100 + 8*inline ms; at 2500 m/s the depth difference is 10 m per line.
+    # sample=100 + 8*inline at sample_interval_ms=2.0 -> 200 + 16*inline ms.
+    # At 2500 m/s, 16 ms/line TWT corresponds to 20.0 m per inline (10.0 m per 8 ms lag).
     assert geometry["domain"] == "depth"
     assert geometry["throw_m"] == pytest.approx(10.0)
-    assert geometry["dip_inline_m_per_line"] == pytest.approx(10.0)
-    assert geometry["dip_angle_deg"] == pytest.approx(np.degrees(np.arctan(10.0 / 25.0)), abs=0.001)
+    assert geometry["dip_inline_m_per_line"] == pytest.approx(20.0)
+    assert geometry["dip_angle_deg"] == pytest.approx(np.degrees(np.arctan(20.0 / 25.0)), abs=0.001)
 
 
 def test_grv_base_analytic():

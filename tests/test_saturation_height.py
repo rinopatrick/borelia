@@ -30,9 +30,10 @@ def test_brooks_corey_fit():
 
 def test_lambda_thomeer_skelt_fit():
     pc = np.array([5.0, 10.0, 20.0, 40.0, 80.0, 120.0])
+    # Hyperbolic Thomeer (1960): Sw = 1 - exp(-G / ln(Pc / Pe)) for Pc > Pe (here Pe=2.0 < min(Pc), G=1.5).
     cases = {
         "lambda": (20.0, 1.5, lambda p, pe, lam: np.power(1 + p / pe, -lam)),
-        "thomeer": (10.0, 1.5, lambda p, pe, g: 1 - np.exp(-g * pe / p)),
+        "thomeer": (2.0, 1.5, lambda p, pe, g: 1.0 - np.exp(-g / np.log(p / pe))),
         "skelt_harrison": (15.0, 2.0, lambda p, pe, n: np.power(1 + np.power(p / pe, n), -1 / n)),
     }
     for kind, (p1, p2, formula) in cases.items():
@@ -40,3 +41,6 @@ def test_lambda_thomeer_skelt_fit():
         fitted = fit_model(kind, pc, sw)
         assert fitted["r2"] > 0.99, (kind, fitted)
         assert np.allclose(apply_model(kind, fitted["parameters"], pc), sw, atol=2e-2), kind
+        if kind == "thomeer":
+            assert abs(fitted["parameters"]["pe"] - p1) < 1e-2
+            assert abs(fitted["parameters"]["g"] - p2) < 1e-2

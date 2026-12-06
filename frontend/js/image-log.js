@@ -26,11 +26,15 @@
     renderAssetSelect() {
       const select = $('imgAsset');
       select.innerHTML = this.state.assets.length
-        ? this.state.assets.map((a) => `<option value="${a.id}" ${a.id === this.state.selectedId ? 'selected' : ''}>${esc(a.image_type || 'image')} · ${num(a.depth_top, 1)}–${num(a.depth_bottom, 1)} m</option>`).join('')
+        ? this.state.assets.map((a) => `<option value="${Number(a.id)}" ${a.id === this.state.selectedId ? 'selected' : ''}>${esc(a.image_type || 'image')} · ${num(a.depth_top, 1)}–${num(a.depth_bottom, 1)} m</option>`).join('')
         : '<option value="">No image assets</option>';
     },
 
     renderNoAsset() {
+      if (this.state.imageUrl) {
+        URL.revokeObjectURL(this.state.imageUrl);
+        this.state.imageUrl = null;
+      }
       this.state.asset = null;
       $('imgEmpty').hidden = false;
       $('imgCaption').textContent = 'no asset';
@@ -108,7 +112,7 @@
       $('imgPickCount').textContent = `${rows.length} FEATURE${rows.length === 1 ? '' : 'S'}`;
       $('imgPickRows').innerHTML = rows.length ? rows.map((r) => {
         const quality = r.r2 != null && r.r2 >= 0.8 ? 'Good' : 'Fair';
-        return `<tr class="px-pick-row" tabindex="0" aria-selected="${r.id === this.state.selectedPick}" data-id="${r.id}">
+        return `<tr class="px-pick-row" tabindex="0" aria-selected="${r.id === this.state.selectedPick}" data-id="${Number(r.id)}">
           <td>${num(r.depth, 1)}</td><td>${num(r.dip_angle, 1)}</td><td>${num(r.dip_azimuth, 0)}</td><td>${num(r.r2, 2)}</td>
           <td><span class="px-quality ${quality === 'Fair' ? 'px-fair' : ''}">${quality}</span></td>
           <td><input class="px-pick-approved" type="checkbox" ${r.approved ? 'checked' : ''} aria-label="Approve pick at ${num(r.depth, 1)} metres"></td></tr>`;
@@ -271,9 +275,9 @@
         body: `<div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:10px">
             <label style="color:var(--px-muted);font-size:9px">Type<input id="imgEditType" class="px-text-control" value="${esc(a.image_type || '')}" style="width:100%;margin-top:3px"></label>
             <label style="color:var(--px-muted);font-size:9px">Source<input id="imgEditSource" class="px-text-control" value="${esc(a.source || '')}" style="width:100%;margin-top:3px"></label>
-            <label style="color:var(--px-muted);font-size:9px">Depth top<input id="imgEditTop" class="px-text-control" type="number" step="0.1" value="${a.depth_top}" style="width:100%;margin-top:3px"></label>
-            <label style="color:var(--px-muted);font-size:9px">Depth base<input id="imgEditBottom" class="px-text-control" type="number" step="0.1" value="${a.depth_bottom}" style="width:100%;margin-top:3px"></label>
-            <label style="color:var(--px-muted);font-size:9px">Radius (m)<input id="imgEditRadius" class="px-text-control" type="number" step="0.001" value="${a.borehole_radius ?? ''}" style="width:100%;margin-top:3px"></label>
+            <label style="color:var(--px-muted);font-size:9px">Depth top<input id="imgEditTop" class="px-text-control" type="number" step="0.1" value="${esc(a.depth_top)}" style="width:100%;margin-top:3px"></label>
+            <label style="color:var(--px-muted);font-size:9px">Depth base<input id="imgEditBottom" class="px-text-control" type="number" step="0.1" value="${esc(a.depth_bottom)}" style="width:100%;margin-top:3px"></label>
+            <label style="color:var(--px-muted);font-size:9px">Radius (m)<input id="imgEditRadius" class="px-text-control" type="number" step="0.001" value="${esc(a.borehole_radius ?? '')}" style="width:100%;margin-top:3px"></label>
           </div>`,
         primaryLabel: 'Save asset',
         onPrimary: async () => {

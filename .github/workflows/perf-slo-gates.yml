@@ -13,6 +13,7 @@ permissions:
 jobs:
   slo-load-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       BORELIA_ENV: ci
       BORELIA_ENFORCE_SECRETS_SOURCE: "false"
@@ -21,12 +22,17 @@ jobs:
       OPS_SLO_ERROR_RATE: "0.01"
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
 
       - name: Install app dependencies
         run: |
@@ -39,7 +45,7 @@ jobs:
           nohup python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 > /tmp/borelia-api.log 2>&1 &
           echo $! > /tmp/borelia-api.pid
           for i in {1..40}; do
-            if curl -sf http://127.0.0.1:8000/docs >/dev/null; then
+            if curl -sf http://127.0.0.1:8000/api/health >/dev/null; then
               echo "API ready"
               exit 0
             fi
@@ -48,17 +54,6 @@ jobs:
           echo "API failed to start"
           cat /tmp/borelia-api.log || true
           exit 1
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Install JS dependencies
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
 
       - name: Run Phase-3 SLO load gate
         run: |

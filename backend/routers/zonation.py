@@ -6,6 +6,7 @@ import numpy as np
 import io
 import csv
 import math
+from xml.sax.saxutils import escape as _xml_escape
 
 try:
     from timeutils import utcnow
@@ -14,10 +15,16 @@ except ImportError:
 
 try:
     from database import get_db
+    from http_utils import csv_safe_cell, sanitize_filename
     from models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
+    from petro_deterministic import porosity_blend as _porosity_blend
+    from saturation import saturation as _saturation
 except ImportError:
     from backend.database import get_db
+    from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
+    from backend.petro_deterministic import porosity_blend as _porosity_blend
+    from backend.saturation import saturation as _saturation
 
 router = APIRouter(prefix="/api/wells/{wid}", tags=["zonation"])
 
@@ -84,8 +91,19 @@ def _find_pay_intervals(pay_mask, depth, gap_merge_ft=2.0):
     return merged
 
 
-def _compute_zone_stats(intervals, depth, vsh, phie, sw, step):
-    """Compute per-zone statistics."""
+def _compute_zone_stats(
+    intervals,
+    depth,
+    vsh,
+    phie,
+    sw,
+    step,
+    pay_mask=None,
+    vsh_max: float = 0.35,
+    phie_min: float = 0.10,
+    sw_max: float = 0.60,
+):
+    """Compute per-zone statistics using cutoff-filtered net pay and NTG = net / gross <= 1.0."""
     zones = []
     for i, (s, e) in enumerate(intervals):
         top = float(depth[s])
@@ -97,20 +115,25 @@ def _compute_zone_stats(intervals, depth, vsh, phie, sw, step):
         phie_slice = phie[s:e+1] if phie is not None else None
         sw_slice = sw[s:e+1] if sw is not None else None
 
-        # Count pay samples within zone (for net pay)
-        if vsh_slice is not None and phie_slice is not None and sw_slice is not None:
+        if pay_mask is not None:
+            pay_slice = np.asarray(pay_mask[s:e+1], dtype=bool)
+            pay_in_zone = int(np.sum(pay_slice))
+            net_pay = min(pay_in_zone * step, gross) if gross > 0 else 0.0
+        elif vsh_slice is not None and phie_slice is not None and sw_slice is not None:
             valid_mask = (
-                ~np.isnan(vsh_slice) & ~np.isnan(phie_slice) & ~np.isnan(sw_slice)
+                ~np.isnan(vsh_slice)
+                & ~np.isnan(phie_slice)
+                & ~np.isnan(sw_slice)
+                & (vsh_slice < vsh_max)
+                & (phie_slice > phie_min)
+                & (sw_slice < sw_max)
             )
-            pay_in_zone = np.sum(valid_mask)
-            net_pay = pay_in_zone * step
+            pay_in_zone = int(np.sum(valid_mask))
+            net_pay = min(pay_in_zone * step, gross) if gross > 0 else 0.0
         else:
-            pay_in_zone = npts
             net_pay = gross
 
-        ntg = gross / net_pay if net_pay > 0 else 0.0
-        if ntg > 1:
-            ntg = 1.0 / ntg  # normalize if inverted
+        ntg = min(1.0, max(0.0, net_pay / gross)) if gross > 0 else 0.0
 
         def _avg(arr_slice):
             if arr_slice is None:
@@ -190,26 +213,29 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
     phie_arr, phie_mn = _extract_curve(db, lr.id, ["PHIE", "PHID", "PHI_E"])
     sw_arr, sw_mn = _extract_curve(db, lr.id, ["SW", "SWE"])
 
-    # Fallback: compute PHIE from RHOB if missing
+    # Fallback: compute PHIE from RHOB/NPHI via shared kernel if missing
     if phie_arr is None:
-        rhob_arr, _ = _extract_curve(db, lr.id, ["RHOB", "ZDEN", "DEN"])
-        if rhob_arr is not None:
-            phie_arr = np.clip((2.65 - rhob_arr) / (2.65 - 1.0), 0, 1)
+        rhob_arr, _ = _extract_curve(db, lr.id, ["RHOB", "RHOZ", "ZDEN", "DEN"])
+        nphi_arr, _ = _extract_curve(db, lr.id, ["NPHI", "NPHI_LS"])
+        if rhob_arr is not None or nphi_arr is not None:
+            ln = len(depth)
+            r_in = rhob_arr[:ln] if rhob_arr is not None and len(rhob_arr) >= ln else np.full(ln, np.nan)
+            n_in = nphi_arr[:ln] if nphi_arr is not None and len(nphi_arr) >= ln else np.full(ln, np.nan)
+            v_in = vsh_arr[:ln] if vsh_arr is not None and len(vsh_arr) >= ln else np.zeros(ln)
+            phie_arr = _porosity_blend(n_in, r_in, np.nan_to_num(v_in, nan=0.0))
             phie_mn = "PHIE_from_RHOB"
 
-    # Fallback: compute SW from Archie if missing
+    # Fallback: compute SW via shared Archie kernel if missing
     if sw_arr is None and phie_arr is not None:
         rt_arr, _ = _extract_curve(db, lr.id, ["RT", "RILD", "RILM", "RMED", "RES"])
         if rt_arr is not None:
             params = db.query(PetroParams).filter(PetroParams.well_id == wid).first()
-            a = params.a if params else 1.0
-            m = params.m if params else 2.0
-            n = params.n if params else 2.0
-            rw = params.rw if params else 0.1
-            with np.errstate(divide='ignore', invalid='ignore'):
-                sw_arr = np.clip(
-                    (a * rw / (phie_arr ** m * rt_arr + 1e-10)) ** (1.0 / n), 0, 1
-                )
+            a = params.a if params and params.a is not None else 1.0
+            m = params.m if params and params.m is not None else 2.0
+            n = params.n if params and params.n is not None else 2.0
+            rw = params.rw if params and params.rw is not None else 0.1
+            ln = min(len(rt_arr), len(phie_arr))
+            sw_arr = _saturation("archie", rt_arr[:ln], phie_arr[:ln], 0.0, a=a, m=m, n=n, rw=rw)
             sw_mn = "SW_from_Archie"
 
     if vsh_arr is None:
@@ -236,12 +262,23 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
     )
 
     intervals = _find_pay_intervals(pay_mask, depth, gap_merge_ft)
-    zones = _compute_zone_stats(intervals, depth, vsh_arr, phie_arr, sw_arr, step)
+    zones = _compute_zone_stats(
+        intervals,
+        depth,
+        vsh_arr,
+        phie_arr,
+        sw_arr,
+        step,
+        pay_mask=pay_mask,
+        vsh_max=vsh_max,
+        phie_min=phie_min,
+        sw_max=sw_max,
+    )
 
     # Overall summary
     total_gross = sum(z["gross_ft"] for z in zones)
     total_net = sum(z["net_pay_ft"] for z in zones)
-    overall_ntg = total_gross / total_net if total_net > 0 else 0
+    overall_ntg = min(1.0, max(0.0, total_net / total_gross)) if total_gross > 0 else 0.0
 
     # Weighted averages
     def _wavg(zones, key, weight_key="net_pay_ft"):
@@ -386,23 +423,24 @@ def zone_report_csv(wid: int, db: Session = Depends(get_db)):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Well", well.name if well else f"Well_{wid}", "", ""])
-    writer.writerow(["UWI", well.uwi if well else "", "", ""])
+    writer.writerow(["Well", csv_safe_cell(well.name if well else f"Well_{wid}"), "", ""])
+    writer.writerow(["UWI", csv_safe_cell(well.uwi if well else ""), "", ""])
     writer.writerow([])
     writer.writerow(["Zone", "Top Depth", "Base Depth", "Gross (ft)"])
     total_gross = 0
     for z in zones:
         gross = abs(z.bottom_depth - z.top_depth)
         total_gross += gross
-        writer.writerow([z.name, f"{z.top_depth:.1f}", f"{z.bottom_depth:.1f}", f"{gross:.1f}"])
+        writer.writerow([csv_safe_cell(z.name), f"{z.top_depth:.1f}", f"{z.bottom_depth:.1f}", f"{gross:.1f}"])
     writer.writerow([])
     writer.writerow(["TOTAL", "", "", f"{total_gross:.1f}"])
 
     output.seek(0)
+    fname = sanitize_filename(f"zone_report_well_{wid}.csv")
     return StreamingResponse(
         io.BytesIO(output.getvalue().encode()),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=zone_report_well_{wid}.csv"},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
@@ -424,9 +462,9 @@ def zone_report_pdf(wid: int, db: Session = Depends(get_db)):
     elements = []
 
     # Header
-    elements.append(Paragraph(f"Zone Report — {well.name if well else f'Well {wid}'}", styles["Title"]))
+    elements.append(Paragraph(f"Zone Report — {_xml_escape(str(well.name if well else f'Well {wid}'))}", styles["Title"]))
     if well and well.uwi:
-        elements.append(Paragraph(f"UWI: {well.uwi}", styles["Normal"]))
+        elements.append(Paragraph(f"UWI: {_xml_escape(str(well.uwi))}", styles["Normal"]))
     elements.append(Paragraph(f"Generated: {utcnow().strftime('%Y-%m-%d %H:%M UTC')}", styles["Normal"]))
     elements.append(Spacer(1, 10*mm))
 

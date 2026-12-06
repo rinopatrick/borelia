@@ -3,14 +3,20 @@
   "version": "0.30.0",
   "private": true,
   "scripts": {
+    "lint": "eslint frontend/js scripts",
     "e2e:smoke": "node scripts/e2e_panel_smoke.js",
     "e2e:roles": "node scripts/e2e_role_gate_smoke.js",
     "e2e:wedge": "node scripts/e2e_wedge_cellmaps.js",
     "e2e:clicks": "node scripts/e2e_clickthrough.js",
-    "e2e": "node scripts/e2e_panel_smoke.js && node scripts/e2e_role_gate_smoke.js && node scripts/e2e_wedge_cellmaps.js && node scripts/e2e_clickthrough.js",
+    "e2e:wave4": "node scripts/e2e_wave4.js",
+    "e2e:seismic3d": "node scripts/e2e_seismic_3d.js",
+    "e2e": "node scripts/e2e_panel_smoke.js && node scripts/e2e_role_gate_smoke.js && node scripts/e2e_wedge_cellmaps.js && node scripts/e2e_clickthrough.js && node scripts/e2e_wave4.js && node scripts/e2e_seismic_3d.js",
     "slo:heavy": "node scripts/slo_heavy_gate.js"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "playwright": "^1.64.1"
   }
 }

@@ -12,7 +12,6 @@ import pytest
 
 def _load():
     import csv
-    import numpy as np
 
     with open("test_data/volve_f1/input.csv") as handle:
         inp = list(csv.DictReader(handle))

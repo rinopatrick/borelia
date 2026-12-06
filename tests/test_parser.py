@@ -1,5 +1,5 @@
 """Tests for Borelia LAS parser and API endpoints."""
-import sys, os, io, json, math
+import sys, os, math
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if ROOT not in sys.path:
@@ -218,9 +218,10 @@ def test_duplicate_canonical_mnemonics_keep_columns_aligned():
 
 
 def test_percent_unit_porosity_normalized_to_fraction():
-    """PERC porosity curves become fractions; PU curves are left alone."""
+    """PERC porosity curves become fractions with V/V unit; PU curves are left alone."""
     p = _parse(PERCENT_LAS)
     assert p.data['NPHI'][0] == 0.40, f"Expected 0.40, got {p.data['NPHI'][0]}"
+    assert next(c for c in p.curves if c.mnemonic == 'NPHI').unit == 'V/V'
     assert p.data['DPOR'][0] == 0.25, f"PU must not be rescaled, got {p.data['DPOR'][0]}"
     print("✅ test_percent_unit_porosity_normalized_to_fraction")
 
@@ -237,7 +238,7 @@ def test_column_count_mismatch_is_reported():
 def test_empty_las():
     """Empty string should not crash."""
     try:
-        p = _parse("")
+        _parse("")
         # Should either return empty or raise — should NOT crash
         print("✅ test_empty_las (returned empty)")
     except Exception:
@@ -246,7 +247,7 @@ def test_empty_las():
 def test_malformed_las():
     """Malformed input should not crash."""
     try:
-        p = _parse("NOT A LAS FILE\nJUST RANDOM TEXT\n12345")
+        _parse("NOT A LAS FILE\nJUST RANDOM TEXT\n12345")
         print("✅ test_malformed_las (returned)")
     except Exception:
         print("✅ test_malformed_las (raised gracefully)")

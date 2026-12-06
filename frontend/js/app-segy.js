@@ -199,7 +199,7 @@ Object.assign(BoreliaApp.prototype, {
     },
 
     async loadSeismicProspects() {
-        const projectId = this._segyLine?.project_id;
+        const projectId = this._segyLine?.project_id || this.getActiveProjectId?.();
         if (!projectId) {
             this._segyProspects = [];
             this._renderProspectList();
@@ -306,12 +306,19 @@ Object.assign(BoreliaApp.prototype, {
         const rows = this._segyProspects || [];
         host.innerHTML = rows.length
             ? rows.map(item => {
+                if (!item.result) {
+                    const area = Number.isFinite(Number(item.area_m2)) ? ` · area ${Math.round(Number(item.area_m2)).toLocaleString()} m²` : '';
+                    const contact = Number.isFinite(Number(item.contact_depth_m)) ? ` · contact ${Number(item.contact_depth_m).toFixed(1)} m` : '';
+                    return `<div style="padding:2px 0"><strong>${escapeHtml(item.name)}</strong> · ${escapeHtml(item.fluid_type || 'oil')} · GRV ${Math.round(item.grv_m3 || 0).toLocaleString()} m³${area}${contact}</div>`;
+                }
                 const result = item.result || {};
                 const volume = result.stoiip || result.giip || {};
-                const label = result.fluid_type === 'oil' ? 'STOIIP' : 'GIIP';
+                const fluid = result.fluid_type || item.fluid_type || 'oil';
+                const label = fluid === 'oil' ? 'STOIIP' : 'GIIP';
                 const extra = result.boe?.p50_bbl != null ? ` · BOE ${Math.round(result.boe.p50_bbl).toLocaleString()} bbl` : '';
                 const risk = result.risk || {};
-                return `<div style="padding:2px 0"><strong>${escapeHtml(item.name)}</strong> · ${escapeHtml(item.fluid_type || 'oil')} · GRV ${Math.round(item.grv_m3 || 0).toLocaleString()} m³ · ${label} P90/P50/P10 ${Math.round(volume.p90_m3 || 0).toLocaleString()} / ${Math.round(volume.p50_m3 || 0).toLocaleString()} / ${Math.round(volume.p10_m3 || 0).toLocaleString()} m³${extra} · risk ${Math.round((risk.probability ?? 1) * 100)}%</div>`;
+                const riskText = risk.probability != null ? ` · risk ${Math.round(Number(risk.probability) * 100)}%` : '';
+                return `<div style="padding:2px 0"><strong>${escapeHtml(item.name)}</strong> · ${escapeHtml(fluid)} · GRV ${Math.round(item.grv_m3 || 0).toLocaleString()} m³ · ${label} P90/P50/P10 ${Math.round(volume.p90_m3 || 0).toLocaleString()} / ${Math.round(volume.p50_m3 || 0).toLocaleString()} / ${Math.round(volume.p10_m3 || 0).toLocaleString()} m³${extra}${riskText}</div>`;
             }).join('')
             : 'No prospects evaluated yet.';
     },
@@ -404,12 +411,10 @@ Object.assign(BoreliaApp.prototype, {
         const bottom = h - 34;
         const plotW = right - left;
         const plotH = bottom - top;
-        const tMin = Math.min(...times);
-        const tMax = Math.max(...times);
+        const [tMin, tMax] = arrayMinMax(times);
         const norm = values => {
-            const finite = values.filter(value => Number.isFinite(Number(value)));
-            const min = Math.min(...finite);
-            const max = Math.max(...finite);
+            const finite = values.map(Number).filter(Number.isFinite);
+            const [min, max] = finite.length ? arrayMinMax(finite) : [0, 1];
             return { min, span: Math.max(1e-9, max - min) };
         };
         const sNorm = norm(seismic);
@@ -437,7 +442,7 @@ Object.assign(BoreliaApp.prototype, {
         ctx.fillText('synthetic', left + plotW * 0.52 + 4, top + 12);
         for (let index = 0; index <= 4; index += 1) {
             const value = tMin + (index / 4) * (tMax - tMin);
-            const y = bottom - (index / 4) * plotH;
+            const y = top + (index / 4) * plotH;
             ctx.fillText(`${Math.round(value)} ms`, 4, y + 4);
         }
         ctx.fillStyle = '#c9d1d9';
@@ -527,8 +532,8 @@ Object.assign(BoreliaApp.prototype, {
         const plotW = right - left, plotH = bottom - top;
         const xs = result.thickness_m;
         const all = result.curves ? Object.values(result.curves).flatMap(c => c.peak_amplitude) : [];
-        const maxA = Math.max(...all.map(Number).filter(Number.isFinite), 1e-9);
-        const xMax = Math.max(...xs, 1);
+        const maxA = Math.max(arrayMax(all.map(Number).filter(Number.isFinite), 1e-9), 1e-9);
+        const xMax = Math.max(arrayMax(xs, 1), 1);
         const colors = ['#58a6ff', '#3fb950', '#f778ba', '#d29922', '#a371f7'];
         // P10-P90 band
         if (result.p10?.length) {
@@ -571,7 +576,7 @@ Object.assign(BoreliaApp.prototype, {
         if (table) {
             const rows = Object.entries(result.curves || {}).map(([freq, curve]) => {
                 const analytic = curve.analytic_tuning_m;
-                return `<tr><td>${freq} Hz</td><td>${curve.tuning_thickness_m} m</td><td>${analytic} m (λ/4)</td></tr>`;
+                return `<tr><td>${escapeHtml(freq)} Hz</td><td>${escapeHtml(curve.tuning_thickness_m)} m</td><td>${escapeHtml(analytic)} m (λ/4)</td></tr>`;
             }).join('');
             table.innerHTML = `<table class="px-table"><tr><th>Freq</th><th>Tuning</th><th>Analytic λ/4</th></tr>${rows}</table>`;
         }
@@ -657,7 +662,7 @@ Object.assign(BoreliaApp.prototype, {
         const plotW = right - left;
         const plotH = bottom - top;
         const values = section.data.flat().filter(value => Number.isFinite(Number(value)));
-        const maxAbs = Math.max(...values.map(value => Math.abs(Number(value))), 1e-9);
+        const maxAbs = Math.max(arrayMax(values.map(value => Math.abs(Number(value))), 1e-9), 1e-9);
         for (let y = 0; y < rows; y += 1) {
             for (let x = 0; x < cols; x += 1) {
                 const norm = Math.max(-1, Math.min(1, Number(section.data[y][x]) / maxAbs));
@@ -811,7 +816,7 @@ Object.assign(BoreliaApp.prototype, {
         if (!host) return;
         const compartments = this._segyCompartments || [];
         host.innerHTML = compartments.length
-            ? compartments.map(item => `<span style="margin-right:14px">C${item.id} · ${Math.round(item.grv_m3).toLocaleString()} m³ · ${Math.round(item.area_m2).toLocaleString()} m²</span>`).join('')
+            ? compartments.map(item => `<span style="margin-right:14px">C${escapeHtml(item.id)} · ${Math.round(item.grv_m3).toLocaleString()} m³ · ${Math.round(item.area_m2).toLocaleString()} m²</span>`).join('')
             : 'No compartments built yet.';
     },
 
@@ -879,7 +884,7 @@ Object.assign(BoreliaApp.prototype, {
         const top = 22;
         const bottom = h - 30;
         const flat = grid.flat().filter(Number.isFinite);
-        const maxV = Math.max(...flat, 1e-9);
+        const maxV = Math.max(arrayMax(flat, 1e-9), 1e-9);
         const isProb = layer === 'hydrocarbon_probability';
         for (let y = 0; y < rows; y += 1) {
             for (let x = 0; x < cols; x += 1) {
@@ -1063,8 +1068,7 @@ Object.assign(BoreliaApp.prototype, {
         const plotW = right - left;
         const plotH = bottom - top;
         const values = grid.flat().filter(value => Number.isFinite(Number(value)));
-        const min = Math.min(...values);
-        const max = Math.max(...values);
+        const [min, max] = values.length ? arrayMinMax(values) : [0, 1];
         const span = Math.max(1e-9, max - min);
         for (let row = 0; row < rows; row += 1) {
             for (let col = 0; col < cols; col += 1) {
@@ -1091,7 +1095,7 @@ Object.assign(BoreliaApp.prototype, {
         const crosslines = surface.crosslines || [];
         for (let index = 0; index <= 4; index += 1) {
             const gx = left + (index / 4) * plotW;
-            const gy = bottom - (index / 4) * plotH;
+            const gy = top + (index / 4) * plotH;
             ctx.fillText(String(crosslines[Math.round((index / 4) * Math.max(0, crosslines.length - 1))] ?? ''), gx - 10, h - 10);
             ctx.fillText(String(inlines[Math.round((index / 4) * Math.max(0, inlines.length - 1))] ?? ''), 6, gy + 4);
         }
@@ -1318,10 +1322,8 @@ Object.assign(BoreliaApp.prototype, {
         const all = points.concat(...links.map(link => link.polygon || []));
         const inlineValues = all.map(point => Number(point.inline)).filter(Number.isFinite);
         const crosslineValues = all.map(point => Number(point.crossline)).filter(Number.isFinite);
-        const inlineMin = Math.min(...inlineValues);
-        const inlineMax = Math.max(...inlineValues);
-        const crosslineMin = Math.min(...crosslineValues);
-        const crosslineMax = Math.max(...crosslineValues);
+        const [inlineMin, inlineMax] = arrayMinMax(inlineValues);
+        const [crosslineMin, crosslineMax] = arrayMinMax(crosslineValues);
         const left = 52;
         const right = w - 18;
         const top = 18;
@@ -1441,8 +1443,8 @@ Object.assign(BoreliaApp.prototype, {
         const faults = this._segyFaults || [];
         const horizonsHtml = rows.length
             ? rows.map(h => {
-                const sectionLabel = h.mode && h.mode !== 'line' ? ` · ${escapeHtml(h.mode)} ${h.section_value}` : '';
-                return `<span style="margin-right:12px"><span style="display:inline-block;width:10px;height:10px;background:${escapeHtml(h.color || '#f0883e')};border-radius:2px"></span> ${escapeHtml(h.name)}${sectionLabel} (${(h.picks || []).length})</span>`;
+                const sectionLabel = h.mode && h.mode !== 'line' ? ` · ${escapeHtml(h.mode)} ${escapeHtml(h.section_value)}` : '';
+                return `<span style="margin-right:12px"><span style="display:inline-block;width:10px;height:10px;background:${safeColor(h.color, '#f0883e')};border-radius:2px"></span> ${escapeHtml(h.name)}${sectionLabel} (${(h.picks || []).length})</span>`;
             }).join('')
             : 'No horizons picked yet.';
         const faultsHtml = faults.length
@@ -1453,12 +1455,12 @@ Object.assign(BoreliaApp.prototype, {
             ? links.map(link => {
                 const geometry = link.geometry || {};
                 const throwText = geometry.throw_m != null
-                    ? ` · throw ±${geometry.throw_m} m`
-                    : (geometry.throw_ms != null ? ` · throw ±${geometry.throw_ms} ms TWT` : '');
+                    ? ` · throw ±${escapeHtml(geometry.throw_m)} m`
+                    : (geometry.throw_ms != null ? ` · throw ±${escapeHtml(geometry.throw_ms)} ms TWT` : '');
                 const dipText = geometry.dip_angle_deg != null
-                    ? ` · dip ${geometry.dip_angle_deg}°`
-                    : (geometry.dip_inline_ms_per_line != null ? ` · time dip ${geometry.dip_inline_ms_per_line}/${geometry.dip_crossline_ms_per_line} ms/line` : '');
-                return `<span style="margin-right:12px;color:#ff7b72">${escapeHtml(link.name)} · inline ${link.inline_start}-${link.inline_end} · ${(link.points || []).length} pts${throwText}${dipText}</span>`;
+                    ? ` · dip ${escapeHtml(geometry.dip_angle_deg)}°`
+                    : (geometry.dip_inline_ms_per_line != null ? ` · time dip ${escapeHtml(geometry.dip_inline_ms_per_line)}/${escapeHtml(geometry.dip_crossline_ms_per_line)} ms/line` : '');
+                return `<span style="margin-right:12px;color:#ff7b72">${escapeHtml(link.name)} · inline ${escapeHtml(link.inline_start)}-${escapeHtml(link.inline_end)} · ${(link.points || []).length} pts${throwText}${dipText}</span>`;
             }).join('')
             : 'No 3D fault links.';
         host.innerHTML = `${horizonsHtml}<div style="margin-top:4px">${faultsHtml}</div><div style="margin-top:4px">${linksHtml}</div>`;

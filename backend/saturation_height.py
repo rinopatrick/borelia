@@ -4,7 +4,7 @@ Supported empirical models:
 - J-function: Sw = a * J^b
 - Brooks-Corey: Sw = (Pe / Pc)^lambda
 - Lambda: Sw = (1 + Pc/Pe)^(-lambda)
-- Thomeer: Sw = 1 - exp(-G * Pe / Pc)
+- Thomeer: Sw = 1 - exp(-G / ln(Pc / Pe)) for Pc > Pe, else 1.0
 - Skelt-Harrison: Sw = (1 + (Pc/Pe)^n)^(-1/n)
 
 Brooks-Corey requires Pc to fall as Sw rises (negative log-log slope);
@@ -16,6 +16,18 @@ from __future__ import annotations
 import numpy as np
 
 MODEL_TYPES = ("j_function", "brooks_corey", "lambda", "thomeer", "skelt_harrison")
+
+
+def default_sigma_cos(test_type: str | None) -> tuple[float, float]:
+    """Return test-type/fluid-system default (sigma dynes/cm, cos_theta)."""
+    kind = str(test_type or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if any(tok in kind for tok in ("micp", "mercury", "hg")):
+        return 480.0, 0.766044
+    if "oil" in kind:
+        return 30.0, 1.0
+    if "gas" in kind:
+        return 50.0, 1.0
+    return 72.0, 1.0
 
 _ALIASES = {
     "j": "j_function",
@@ -97,11 +109,41 @@ def fit_model(model_type: str, pc: np.ndarray, sw: np.ndarray,
         params = {"pe": pe, "lambda": lam}
     elif kind == "thomeer":
         from scipy.optimize import curve_fit
+
         def f(p, pe, g):
-            return 1.0 - np.exp(-max(g, 1e-9) * max(pe, 1e-9) / np.clip(p, 1e-12, None))
+            p_arr = np.asarray(p, dtype=np.float64)
+            pe_val = max(float(pe), 1e-12)
+            g_val = max(float(g), 1e-12)
+            out = np.ones_like(p_arr, dtype=np.float64)
+            above = p_arr > pe_val
+            if np.any(above):
+                denom = np.maximum(np.log(p_arr[above] / pe_val), 1e-12)
+                out[above] = 1.0 - np.exp(-g_val / denom)
+            return out
+
+        min_pc = float(np.min(pc))
+        # Closed-form Thomeer linearization: 1 / (-ln(1 - Sw)) = (1/G)*ln(Pc) - ln(Pe)/G
+        v_lin = 1.0 / np.maximum(-np.log(np.clip(1.0 - sw, 1e-12, 1.0 - 1e-12)), 1e-12)
+        alpha, beta = np.polyfit(np.log(pc), v_lin, 1)
+        if np.isfinite(alpha) and alpha > 1e-6:
+            g0 = float(1.0 / alpha)
+            pe0 = float(np.exp(-beta / alpha))
+        else:
+            g0 = 1.0
+            pe0 = min_pc * 0.5
+        if not np.isfinite(pe0) or pe0 <= 0 or pe0 >= min_pc:
+            pe0 = min_pc * 0.5
+        g0 = max(g0, 1e-3) if np.isfinite(g0) else 1.0
+
         try:
-            popt, _ = curve_fit(f, pc, sw, p0=[max(float(np.median(pc)), 1e-6), 1.0],
-                                bounds=([1e-9, 1e-9], [np.inf, np.inf]), maxfev=20000)
+            popt, _ = curve_fit(
+                f,
+                pc,
+                sw,
+                p0=[pe0, g0],
+                bounds=([1e-12, 1e-9], [min_pc * (1.0 - 1e-6), np.inf]),
+                maxfev=20000,
+            )
         except Exception as exc:
             raise ValueError(f"thomeer fit failed: {exc}")
         pe, g = float(popt[0]), float(popt[1])
@@ -141,7 +183,13 @@ def apply_model(model_type: str, params: dict, pc: np.ndarray,
         elif kind == "lambda":
             sw = np.power(1.0 + pc / max(float(params.get("pe", 1.0)), 1e-9), -float(params.get("lambda", 1.0)))
         elif kind == "thomeer":
-            sw = 1.0 - np.exp(-float(params.get("g", 1.0)) * float(params.get("pe", 1.0)) / pc)
+            pe_val = max(float(params.get("pe", 1.0)), 1e-12)
+            g_val = max(float(params.get("g", 1.0)), 0.0)
+            sw = np.ones_like(pc, dtype=np.float64)
+            above = pc > pe_val
+            if np.any(above):
+                denom = np.maximum(np.log(pc[above] / pe_val), 1e-12)
+                sw[above] = 1.0 - np.exp(-g_val / denom)
         elif kind == "skelt_harrison":
             n = max(float(params.get("n", 1.0)), 1e-9)
             sw = np.power(1.0 + np.power(pc / max(float(params.get("pe", 1.0)), 1e-9), n), -1.0 / n)

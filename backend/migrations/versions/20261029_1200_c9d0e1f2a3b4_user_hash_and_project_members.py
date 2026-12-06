@@ -16,7 +16,7 @@ import hashlib
 import secrets
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision: str = "c9d0e1f2a3b4"
@@ -43,15 +43,16 @@ def _hash_secret(secret: str) -> str:
 def upgrade() -> None:
     op.add_column("users", sa.Column("token_hash", sa.String(length=255), nullable=True))
 
-    conn = op.get_bind()
-    rows = conn.execute(
-        sa.text("SELECT id, token FROM users WHERE token IS NOT NULL AND token != ''")
-    ).fetchall()
-    for user_id, token in rows:
-        conn.execute(
-            sa.text("UPDATE users SET token_hash = :token_hash, token = '' WHERE id = :user_id"),
-            {"token_hash": _hash_secret(str(token)), "user_id": user_id},
-        )
+    if not context.is_offline_mode():
+        conn = op.get_bind()
+        rows = conn.execute(
+            sa.text("SELECT id, token FROM users WHERE token IS NOT NULL AND token != ''")
+        ).fetchall()
+        for user_id, token in rows:
+            conn.execute(
+                sa.text("UPDATE users SET token_hash = :token_hash, token = '' WHERE id = :user_id"),
+                {"token_hash": _hash_secret(str(token)), "user_id": user_id},
+            )
 
     op.create_table(
         "project_members",

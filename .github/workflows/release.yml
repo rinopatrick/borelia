@@ -6,28 +6,135 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  image:
+  pre-release-gates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          npm ci
+
+      - name: Static lint and security gates
+        run: |
+          python -m compileall -q backend tests scripts
+          python -m ruff check backend scripts tests run.py
+          python -m bandit -q -r backend scripts run.py -ll
+          npm run lint
+          npm audit --audit-level=high
+
+      - name: Migration and schema parity gates
+        env:
+          BORELIA_ENV: ci
+          BORELIA_DB_PATH: ${{ runner.temp }}/release-migration.db
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+
+      - name: Version parity and coverage gates
+        run: |
+          python -m pytest tests/test_version.py -q
+          bash scripts/coverage_gate.sh
+
+  build-and-scan:
+    needs: pre-release-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build local release candidate image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: borelia:release
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy container image scan (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: borelia:release
+          vuln-type: "os,library"
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Boot smoke container and probe health/version
+        run: |
+          set -euo pipefail
+          docker run -d --name borelia-release-smoke -p 8000:8000 \
+            -e BORELIA_ENV=dev \
+            -e BORELIA_ENABLE_DEMO_SEED=true \
+            borelia:release
+          for i in {1..60}; do
+            if curl -sf http://127.0.0.1:8000/api/health >/dev/null; then
+              curl -sf http://127.0.0.1:8000/api/version
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "release container failed health check"
+          docker logs borelia-release-smoke || true
+          exit 1
+
+      - name: Stop smoke container
+        if: always()
+        run: docker rm -f borelia-release-smoke || true
+
+  image:
+    needs: build-and-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -35,12 +142,12 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=tag
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
           labels: |
             org.opencontainers.image.title=Borelia
             org.opencontainers.image.description=Well log interpretation platform
@@ -48,7 +155,7 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: true
@@ -58,13 +165,14 @@ jobs:
           sbom: true
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign image
         run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           generate_release_notes: true
           name: Borelia ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}

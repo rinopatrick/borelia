@@ -6,25 +6,30 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install Python dependencies
-COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir reportlab \
-    && pip install --no-cache-dir -r /app/backend/requirements.txt
-
-# Copy application files
-COPY backend/ ./backend/
-COPY frontend/ ./frontend/
-COPY run.py ./run.py
-COPY requirements.txt ./requirements.txt
-# Needed at startup: backend/schema.py runs migrations, which read this file.
-COPY alembic.ini ./alembic.ini
-
-# Create writable SQLite data directory
-RUN mkdir -p /app/backend/data
-
-# Create non-root user and grant app ownership
-RUN useradd -m -u 10001 borelia \
+# Patch OS security updates and create non-root user + writable SQLite data directory
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 borelia \
+    && mkdir -p /app/backend/data \
     && chown -R borelia:borelia /app
+
+# Install pinned Python dependencies, then strip build/packaging tooling from runtime image
+COPY --chown=borelia:borelia backend/requirements.txt /app/backend/requirements.txt
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt \
+    && python -m pip uninstall -y pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.11/ensurepip/_bundled \
+              /usr/local/lib/python3.11/site-packages/pip* \
+              /usr/local/lib/python3.11/site-packages/setuptools* \
+              /usr/local/lib/python3.11/site-packages/wheel*
+
+# Copy application files (alembic.ini required at startup for migration verification)
+COPY --chown=borelia:borelia backend/ ./backend/
+COPY --chown=borelia:borelia frontend/ ./frontend/
+COPY --chown=borelia:borelia run.py ./run.py
+COPY --chown=borelia:borelia requirements.txt ./requirements.txt
+COPY --chown=borelia:borelia alembic.ini ./alembic.ini
+
 USER borelia
 
 EXPOSE 8000
@@ -35,4 +40,4 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
 # Schema migrations are a deploy step, not a worker startup step. Set
 # BORELIA_ENV=prod and run `alembic upgrade head` once before starting workers.
 ENV BORELIA_ENV=prod
-CMD ["sh", "-c", "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers ${BORELIA_WORKERS:-2}"]
+CMD ["sh", "-c", "exec python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers ${BORELIA_WORKERS:-2} --proxy-headers --forwarded-allow-ips \"${BORELIA_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}\""]

@@ -39,12 +39,18 @@ Object.assign(BoreliaApp.prototype, {
         const a = document.getElementById('corrWellA');
         const b = document.getElementById('corrWellB');
         if (!a || !b) return;
-        const opts = this.wells.map(w => `<option value="${w.id}">${escapeHtml(w.name)}</option>`).join('');
+        const keepA = a.value;
+        const keepB = b.value;
+        const idSet = new Set(this.wells.map(w => String(w.id)));
+        const opts = this.wells.map(w => `<option value="${Number(w.id)}">${escapeHtml(w.name)}</option>`).join('');
         a.innerHTML = opts;
         b.innerHTML = opts;
-        if (this.wells.length > 0) a.value = String(this.wells[0].id);
-        if (this.wells.length > 1) b.value = String(this.wells[1].id);
+        if (keepA && idSet.has(keepA)) a.value = keepA;
+        else if (this.wells.length > 0) a.value = String(this.wells[0].id);
+        if (keepB && idSet.has(keepB)) b.value = keepB;
+        else if (this.wells.length > 1) b.value = String(this.wells[1].id);
         else if (this.wells.length > 0) b.value = String(this.wells[0].id);
+        this._corrDataset = null;
     }
 ,
 
@@ -147,35 +153,27 @@ Object.assign(BoreliaApp.prototype, {
             btn.classList.toggle('active', this.corrShowTops);
             btn.setAttribute('aria-pressed', this.corrShowTops ? 'true' : 'false');
         }
-        this.renderCorrelation();
+        if (this._corrDataset) this._drawCorrelationCanvas();
+        else this.renderCorrelation();
     }
 ,
 
-    async renderCorrelation() {
-        const canvas = document.getElementById('correlationCanvas');
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        canvas.width = canvas.parentElement.clientWidth;
-        canvas.height = canvas.parentElement.clientHeight || 500;
+    scheduleCorrelationRedraw() {
+        if (this._corrRaf) return;
+        this._corrRaf = requestAnimationFrame(() => {
+            this._corrRaf = null;
+            this._drawCorrelationCanvas();
+        });
+    }
+,
 
-        const wellAId = parseInt(document.getElementById('corrWellA')?.value || '0');
-        const wellBId = parseInt(document.getElementById('corrWellB')?.value || '0');
-        const requestedCurve = document.getElementById('corrCurve')?.value || 'GR';
-        const shift = parseFloat(document.getElementById('corrShift')?.value || '0');
-        const stretch = parseFloat(document.getElementById('corrStretch')?.value || '1') || 1;
-        const snapToTops = !!document.getElementById('corrSnapTops')?.checked;
-
-        if (!wellAId || !wellBId) {
-            ctx.fillStyle='#8b949e'; ctx.font='14px DM Sans'; ctx.fillText('Select wells', 40, 40); return;
-        }
-
+    async _loadCorrelationDataset(wellAId, wellBId, requestedCurve) {
         const pairKey = `${wellAId}:${wellBId}`;
         if (this._corrLoadedKey !== pairKey) {
             await this._loadCorrelationMarkers();
             await this._loadCorrelationProfile();
             this._corrLoadedKey = pairKey;
         }
-
         const [wa, wb] = await Promise.all([
             this._api(`/wells/${wellAId}`),
             this._api(`/wells/${wellBId}`),
@@ -184,9 +182,9 @@ Object.assign(BoreliaApp.prototype, {
         const runA = this._activeLogRunForWell(wa);
         const runB = this._activeLogRunForWell(wb);
         if (!runA || !runB) {
-            ctx.fillStyle='#8b949e'; ctx.font='14px DM Sans'; ctx.fillText('Both wells need log runs', 40, 40); return;
+            this._corrDataset = { wellAId, wellBId, requestedCurve, missingRuns: true };
+            return this._corrDataset;
         }
-
         const da = await this._api(`/log-runs/${runA.id}/data`, {method:'POST', body: JSON.stringify({curve_mnemonics:[requestedCurve], start_depth:runA.start_depth, stop_depth:runA.stop_depth})});
         const db = await this._api(`/log-runs/${runB.id}/data`, {method:'POST', body: JSON.stringify({curve_mnemonics:[requestedCurve], start_depth:runB.start_depth, stop_depth:runB.stop_depth})});
 
@@ -214,9 +212,58 @@ Object.assign(BoreliaApp.prototype, {
                 }
             }
         }
+        this._corrDataset = {
+            wellAId,
+            wellBId,
+            requestedCurve,
+            wa,
+            wb,
+            valsA,
+            valsB,
+            depthA: da.DEPTH || [],
+            rawDepthB: db.DEPTH || [],
+            actualCurve,
+            missingRuns: false,
+        };
+        return this._corrDataset;
+    }
+,
 
-        const depthA = da.DEPTH || [];
-        const rawDepthB = db.DEPTH || [];
+    async renderCorrelation({ forceReload = false } = {}) {
+        const canvas = document.getElementById('correlationCanvas');
+        if (!canvas) return;
+        const wellAId = parseInt(document.getElementById('corrWellA')?.value || '0', 10);
+        const wellBId = parseInt(document.getElementById('corrWellB')?.value || '0', 10);
+        const requestedCurve = document.getElementById('corrCurve')?.value || 'GR';
+        if (!wellAId || !wellBId) {
+            const ctx = canvas.getContext('2d');
+            canvas.width = canvas.parentElement.clientWidth || 800;
+            canvas.height = canvas.parentElement.clientHeight || 500;
+            ctx.fillStyle='#8b949e'; ctx.font='14px DM Sans'; ctx.fillText('Select wells', 40, 40); return;
+        }
+        if (forceReload || !this._corrDataset || this._corrDataset.wellAId !== wellAId || this._corrDataset.wellBId !== wellBId || this._corrDataset.requestedCurve !== requestedCurve) {
+            await this._loadCorrelationDataset(wellAId, wellBId, requestedCurve);
+        }
+        this._drawCorrelationCanvas();
+    }
+,
+
+    _drawCorrelationCanvas() {
+        const canvas = document.getElementById('correlationCanvas');
+        if (!canvas || !this._corrDataset) return;
+        const ctx = canvas.getContext('2d');
+        canvas.width = canvas.parentElement.clientWidth || 800;
+        canvas.height = canvas.parentElement.clientHeight || 500;
+
+        if (this._corrDataset.missingRuns) {
+            ctx.fillStyle='#8b949e'; ctx.font='14px DM Sans'; ctx.fillText('Both wells need log runs', 40, 40); return;
+        }
+
+        const { requestedCurve, wa, wb, valsA, valsB, depthA, rawDepthB, actualCurve } = this._corrDataset;
+        const shift = parseFloat(document.getElementById('corrShift')?.value || '0') || 0;
+        const stretch = parseFloat(document.getElementById('corrStretch')?.value || '1') || 1;
+        const snapToTops = !!document.getElementById('corrSnapTops')?.checked;
+
         const midB = rawDepthB.length ? (rawDepthB[0] + rawDepthB[rawDepthB.length - 1]) / 2 : 0;
         let depthB = rawDepthB.map(d => (d - midB) * stretch + midB + shift);
         if (snapToTops && this._corrTopCache.a.length && this._corrTopCache.b.length) {
@@ -668,7 +715,8 @@ Object.assign(BoreliaApp.prototype, {
                 this.corrSelectedTop = best.key;
                 const infoTop = document.getElementById('corrInfo');
                 if (infoTop) infoTop.textContent = `Selected top: ${best.label} (${best.well})`;
-                this.renderCorrelation();
+                if (this._corrDataset) this._drawCorrelationCanvas();
+                else this.renderCorrelation();
                 return;
             }
         }
@@ -766,7 +814,7 @@ Object.assign(BoreliaApp.prototype, {
             if (document.getElementById('corrSnapTops')?.checked) bDepth = this._nearestCorrTopDepth('b', bDepth);
             mk.bDepth = bDepth;
         }
-        this.renderCorrelation();
+        this.scheduleCorrelationRedraw();
     }
 ,
 
@@ -800,8 +848,8 @@ Object.assign(BoreliaApp.prototype, {
             const stepAbs = Number.isFinite(Number(this.currentLogRun.step)) ? Math.abs(Number(this.currentLogRun.step)).toFixed(4) : 'n/a';
             const versionLabel = this._formatLASVersion(this.currentLogRun.version || this.currentLogRun.las_version);
             const versionClass = versionLabel.includes('3.0') ? 'las-badge las-badge-v3' : 'las-badge las-badge-v2';
-            const versionBadge = versionLabel ? ` <span class="${versionClass}">${versionLabel}</span>` : '';
-            statsEl.innerHTML = `Run ${runNo} • ${escapeHtml(file)} • ${this.currentLogRun.num_points} pts • ${depthText} ${escapeHtml(well.depth_unit)} • step ${stepAbs}${versionBadge}`;
+            const versionBadge = versionLabel ? ` <span class="${versionClass}">${escapeHtml(versionLabel)}</span>` : '';
+            statsEl.innerHTML = `Run ${Number(runNo)} • ${escapeHtml(file)} • ${Number(this.currentLogRun.num_points) || 0} pts • ${depthText} ${escapeHtml(well.depth_unit)} • step ${stepAbs}${versionBadge}`;
         }
     }
 ,
@@ -809,17 +857,19 @@ Object.assign(BoreliaApp.prototype, {
     _renderCurvePanel(curves) {
         const panel = document.getElementById('curvePanel');
         if (!panel) return;
+        const parsedCurves = safeJsonParse(this.currentLogRun?.curves_json, null);
+        const depthMn = (Array.isArray(parsedCurves) && parsedCurves[0]?.mnemonic) ? parsedCurves[0].mnemonic : 'DEPT';
 
-        panel.innerHTML = curves.filter(c => c.mnemonic !== (this.currentLogRun?.curves_json ? JSON.parse(this.currentLogRun.curves_json)[0]?.mnemonic : 'DEPT')).map(c => {
+        panel.innerHTML = curves.filter(c => c.mnemonic !== depthMn).map(c => {
             const cfg = this.curveConfig[c.mnemonic] || {};
-            const color = cfg.color || '#58a6ff';
+            const color = safeColor(cfg.color, '#58a6ff');
             const track = cfg.track || '?';
             return `
                 <div class="curve-row">
                     <span class="curve-dot" style="background:${color}"></span>
                     <span class="curve-name">${escapeHtml(c.mnemonic)}</span>
                     <span class="curve-unit">${escapeHtml(c.unit || '')}</span>
-                    <span class="curve-track">T${track}</span>
+                    <span class="curve-track">T${escapeHtml(track)}</span>
                     <span class="curve-range">${c.min_value?.toFixed(2)} – ${c.max_value?.toFixed(2)}</span>
                 </div>
             `;
@@ -833,19 +883,20 @@ Object.assign(BoreliaApp.prototype, {
 
         panel.innerHTML = this.formationTops.map(t => `
             <div class="top-row">
-                <span class="top-color" style="background:${t.color}"></span>
+                <span class="top-color" style="background:${safeColor(t.color, '#f0883e')}"></span>
                 <span class="top-name">${escapeHtml(t.formation_name)}</span>
-                <span class="top-depth">${t.depth?.toFixed(1)} ${t.depth_unit || 'FT'}</span>
+                <span class="top-depth">${t.depth?.toFixed(1)} ${escapeHtml(t.depth_unit || 'FT')}</span>
                 <span class="top-lith">${escapeHtml(t.lithology || '')}</span>
-                <button class="btn-icon-sm" data-action="app.editTop" data-args='[${t.id}]' title="Edit">
+                <button class="btn-icon-sm" data-action="app.editTop" data-args='[${Number(t.id)}]' title="Edit">
                     <i data-lucide="pencil"></i>
                 </button>
-                <button class="btn-icon-sm" data-action="app.deleteTop" data-args='[${t.id}]' title="Delete">
+                <button class="btn-icon-sm" data-action="app.deleteTop" data-args='[${Number(t.id)}]' title="Delete">
                     <i data-lucide="x"></i>
                 </button>
             </div>
         `).join('');
         if (typeof lucide !== 'undefined') lucide.createIcons();
+        this._applyRoleGates?.();
     }
 ,
 });

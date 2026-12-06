@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import pathlib
-import pytest
 
-from backend.jobs import create_job, get_job, list_jobs, update_job, JOBS_FILE
-from backend.observability import record_request, _load_metrics, METRICS_FILE
+from backend.jobs import create_job, get_job, list_jobs, update_job
+from backend.observability import record_request, _load_metrics
 
 
 def test_job_file_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     test_jobs_file = str(tmp_path / "jobs.json")
     monkeypatch.setattr("backend.jobs.JOBS_FILE", test_jobs_file)
 
@@ -32,6 +31,7 @@ def test_job_file_persistence(tmp_path, monkeypatch):
 
 
 def test_metrics_file_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     test_metrics_file = str(tmp_path / "metrics.json")
     monkeypatch.setattr("backend.observability.METRICS_FILE", test_metrics_file)
 

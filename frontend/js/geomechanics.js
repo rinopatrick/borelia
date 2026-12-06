@@ -35,7 +35,7 @@
     renderModels() {
       const select = $('geoModel');
       select.innerHTML = this.state.models.length
-        ? this.state.models.map((m) => `<option value="${m.id}" ${m.id === this.state.selectedId ? 'selected' : ''}>Model v${esc(m.version)} · ${esc(m.status)}</option>`).join('')
+        ? this.state.models.map((m) => `<option value="${Number(m.id)}" ${m.id === this.state.selectedId ? 'selected' : ''}>Model v${esc(m.version)} · ${esc(m.status)}</option>`).join('')
         : '<option value="">No model</option>';
       this.renderBadges();
       if (this.state.model) {
@@ -198,7 +198,7 @@
       $('geoProfileMeta').textContent = `${num(s.depth_top, 0)}–${num(s.depth_bottom, 0)} m MD`;
       $('geoProvMeta').textContent = `${this.state.model?.status || 'draft'} · v${this.state.model?.version || '—'}`;
       $('geoMudWindow').innerHTML = `${num(s.mw_min, 1)}–${num(s.mw_max, 1)} <span class="px-kpi-unit">ppg</span>`;
-      $('geoBreakouts').innerHTML = `${s.breakout_count ?? 0} <span class="px-kpi-unit">intervals</span>`;
+      $('geoBreakouts').innerHTML = `${Number(s.breakout_count ?? 0)} <span class="px-kpi-unit">intervals</span>`;
       $('geoComputeState').textContent = `Computed ${new Date().toLocaleTimeString()} · ${s.points} samples`;
       $('geoWindowMeta').textContent = `${num(s.depth_top, 0)}–${num(s.depth_bottom, 0)} m · criteria set 04`;
       this.renderProvenance(prov);
@@ -245,7 +245,7 @@
         const a = start, b = end;
         const slice = (arr) => arr ? arr.slice(a, b + 1) : [];
         const pct = (arr) => { const vals = slice(arr).filter((v) => v !== null); return vals.length ? Math.round(vals.filter(Boolean).length / vals.length * 100) : 0; };
-        const max = (arr) => { const vals = slice(arr).filter((v) => v !== null); return vals.length ? Math.max(...vals) : 0; };
+        const max = (arr) => { const vals = slice(arr).filter((v) => v !== null && Number.isFinite(Number(v))); return vals.length ? (window.arrayMax ? window.arrayMax(vals.map(Number), 0) : vals.reduce((a, b) => Math.max(a, Number(b)), -Infinity)) : 0; };
         const bo = pct(c.BO), mc = pct(c.MC_FAIL), hb = pct(c.HB_FAIL), dp = pct(c.DP_FAIL), sand = max(c.SAND_CDP);
         const risk = bo >= 50 ? 'px-high' : (bo > 0 || sand > 0 ? 'px-watch' : 'px-low');
         const label = bo >= 50 ? 'Review · BO' : sand > 0 ? 'Watch · sanding' : 'Watch';
@@ -272,15 +272,28 @@
       canvas.width = w * dpr; canvas.height = h * dpr;
       const ctx = canvas.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
       if (!result) {
-        ctx.fillStyle = 'var(--px-muted)'; ctx.font = '11px Geologica'; ctx.textAlign = 'center';
+        const mutedColor = getComputedStyle(document.documentElement).getPropertyValue('--px-muted').trim() || '#8b949e';
+        ctx.fillStyle = mutedColor; ctx.font = '11px Geologica'; ctx.textAlign = 'center';
         ctx.fillText('Create a model and compute to see the pressure profile.', w / 2, h / 2);
         return;
       }
       const c = result.curves, n = c.DEPTH.length;
       const pad = { l: 54, r: 14, t: 14, b: 36 };
       const depths = c.DEPTH.map(Number), tvd = c.TVD.map(Number);
-      const d0 = Math.min(...depths), d1 = Math.max(...depths);
-      const maxP = Math.max(...c.SV, ...c.SHMAX, ...c.MW_MAX.map((v) => (v ?? 0) * 0.052 * (tvd[0] || 1)), 1);
+      const isSi = String(window.app?.currentWell?.unit_system || '').toLowerCase() === 'si'
+        || String(window.app?.currentWell?.depth_unit || '').toLowerCase().startsWith('m');
+      const tvdScale = isSi ? 3.280839895 : 1;
+      const depthUnit = isSi ? 'm' : 'ft';
+      const [d0, d1] = (window.arrayMinMax ? window.arrayMinMax(depths) : [depths[0] || 0, depths[depths.length - 1] || 1]);
+      let maxP = 1;
+      for (let i = 0; i < n; i++) {
+        const sv = Number(c.SV?.[i]);
+        const shmax = Number(c.SHMAX?.[i]);
+        const mwMaxP = Number(c.MW_MAX?.[i] ?? 0) * 0.052 * (Number(tvd[i] || 0) * tvdScale);
+        if (Number.isFinite(sv) && sv > maxP) maxP = sv;
+        if (Number.isFinite(shmax) && shmax > maxP) maxP = shmax;
+        if (Number.isFinite(mwMaxP) && mwMaxP > maxP) maxP = mwMaxP;
+      }
       const px = (p) => pad.l + (p / maxP) * (w - pad.l - pad.r);
       const py = (d) => pad.t + ((d - d0) / Math.max(1, d1 - d0)) * (h - pad.t - pad.b);
       ctx.strokeStyle = '#2a3446'; ctx.lineWidth = 1;
@@ -295,12 +308,13 @@
         ctx.fillStyle = '#9aa8b8'; ctx.textAlign = 'center'; ctx.fillText(Math.round(p).toLocaleString(), px(p), h - 20);
       }
       ctx.fillStyle = '#9aa8b8'; ctx.textAlign = 'center'; ctx.fillText('Pressure (psi)', (pad.l + w - pad.r) / 2, h - 2);
-      ctx.save(); ctx.translate(13, h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText('Measured depth (m)', 0, 0); ctx.restore();
+      ctx.save(); ctx.translate(13, h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(`Measured depth (${depthUnit})`, 0, 0); ctx.restore();
 
       const band = [];
       for (let i = 0; i < n; i++) {
         if (c.MW_MIN[i] == null || c.MW_MAX[i] == null) continue;
-        band.push([px((c.MW_MIN[i] || 0) * 0.052 * (tvd[i] || 0)), py(depths[i]), px((c.MW_MAX[i] || 0) * 0.052 * (tvd[i] || 0)), py(depths[i])]);
+        const tvdFt = (tvd[i] || 0) * tvdScale;
+        band.push([px((c.MW_MIN[i] || 0) * 0.052 * tvdFt), py(depths[i]), px((c.MW_MAX[i] || 0) * 0.052 * tvdFt), py(depths[i])]);
       }
       if (band.length) {
         ctx.beginPath();
@@ -347,12 +361,19 @@
 
   window.GeomechanicsView = View;
   document.addEventListener('DOMContentLoaded', () => {
+    const panel = $('geomechanicsPanel');
     const redraw = () => {
-      if ($('geomechanicsPanel')?.style.display === 'none') return;
+      if (!panel || panel.style.display === 'none') return;
       View.drawProfile(View.state.result);
     };
-    if (window.ResizeObserver) new ResizeObserver(redraw).observe($('geomechanicsPanel'));
-    window.addEventListener('resize', redraw);
+    if (window.ResizeObserver && panel && !panel._geoRoBound) {
+      panel._geoRoBound = true;
+      new ResizeObserver(redraw).observe(panel);
+    }
+    if (!View._resizeBound) {
+      View._resizeBound = true;
+      window.addEventListener('resize', redraw);
+    }
     $('geoModel')?.addEventListener('change', async (e) => {
       View.state.selectedId = Number(e.target.value) || null;
       View.state.model = View.state.models.find((m) => m.id === View.state.selectedId) || null;

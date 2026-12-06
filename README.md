@@ -2,7 +2,7 @@
 
 Comprehensive, production-style subsurface interpretation platform for oil & gas workflows. Borelia combines high-performance log visualization, petrophysical computation, correlation, zonation, quality control, and export/reporting in a FastAPI + SQLite + Canvas-based stack.
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Framework-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)
 ![SQLite](https://img.shields.io/badge/SQLite-Database-003B57?style=flat-square&logo=sqlite&logoColor=white)
@@ -189,7 +189,7 @@ Interactive OpenAPI docs are available when server is running:
 ### Audit Signature Verification Contract (Compliance)
 
 Export endpoint:
-- `GET /api/audit-log/verify/export?sign=true&kid=<optional>`
+- `GET /api/audit-log/verify/export?sign=true&kid=<optional>` (`sign=true` requires `admin` role)
 - returns: `payload`, `signature`, `signature_alg`, `signature_kid`
 
 Verify endpoints:
@@ -219,10 +219,10 @@ Signing key env config:
 
 End-to-end `curl` examples:
 
-1) Export signed payload
+1) Export signed payload (admin role)
 ```bash
 curl -s "http://localhost:8000/api/audit-log/verify/export?sign=true&kid=k1" \
-  -H "X-User-Role: viewer" > /tmp/audit_export.json
+  -H "X-User-Role: admin" > /tmp/audit_export.json
 ```
 
 2) Verify via GET endpoint
@@ -311,26 +311,25 @@ borelia-app/
 │   ├── seed.py            demo data seeding
 │   ├── demo.las
 │   ├── requirements.txt
-│   └── routers/           wells, log_runs, projects, audit, ops, qc,
-│                          correlation, zonation, units, templates,
-│                          reports, users
+│   └── routers/           34 domain routers (wells*, projects, log_runs, seismic,
+│                          prospects, structure, correlation, zonation, geomechanics,
+│                          nmr, core, qc, units, templates, reports*, audit, ops,
+│                          users, interop, fence, map, migration, wedge, velocity,
+│                          image_logs, petro_uncertainty)
 ├── frontend/
 │   ├── index.html
 │   ├── assets/
 │   ├── css/
 │   │   ├── style.css
 │   │   └── sprint26.css
-│   └── js/
-│       ├── app.js
-│       └── log-renderer.js
+│   └── js/                modular workbench scripts + vendored Lucide
 ├── data/
 │   ├── public_sample.las
 │   ├── hawkins_01.las
 │   └── public/
 ├── tests/
-│   └── test_parser.py
-├── test-data/
-├── test_data/
+│   └── test_*.py
+├── test_data/             real fixtures (dlisio, kgs, npd_lot, realpore_ncs, scal_pc, volve_f1)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── run.py
@@ -378,7 +377,7 @@ Phase 2 regression dataset evidence:
 
 ### Phase 3a security + backup gates
 ```bash
-bash scripts/backup_restore_drill.sh backend/data/borelia.db
+bash scripts/backup_restore_drill.sh backend/borelia.db backend/artifacts
 ```
 
 Optional signing env for backup drill evidence:
@@ -389,17 +388,19 @@ Optional signing env for backup drill evidence:
 Security CI workflow:
 - `.github/workflows/security-gates.yml`
 - Checks:
-  - `bandit -q -r backend -lll` (high severity gate)
-  - `pip-audit -r requirements.txt`
+  - `bandit -q -r backend scripts run.py -ll` (medium/high severity gate)
+  - `pip-audit` across `requirements.txt`, `requirements-dev.txt`, and `requirements-observability.txt`
+  - `npm audit --audit-level=high`
+  - Trivy filesystem + container image scan (`HIGH`/`CRITICAL`)
   - backup/restore drill smoke
   - API attestation gate for `artifacts/backup-drill` (`scripts/security_evidence_attest.py`)
   - signed manifest gate (`/api/ops/security-evidence/manifest?sign=true`)
   - hardcoded secret token regex gate
 
 Ops status endpoints:
-- `/api/ops/security-posture-status`
-- `/api/ops/security-evidence-status`
-- `/api/ops/security-evidence/manifest`
+- `/api/ops/security-posture-status` (GET, viewer+)
+- `/api/ops/security-evidence-status` (GET, admin)
+- `/api/ops/security-evidence/manifest` (GET, admin; `sign=true` signs payload)
 - `/api/ops/security-evidence/manifest/verify-signature` (GET viewer+, POST interpreter+)
 - `/api/ops/security-evidence/attest` (POST, interpreter+)
 - `/api/ops/security-evidence/attest/latest` (GET, viewer+)
@@ -410,7 +411,7 @@ Ops status endpoints:
 - `503` gate failure response is schema-based (`OpsSecurityEvidenceGateErrorResponse`) and includes `gate_reason_code` + `gate_failed_count` + `gate_passed_count` + `gate_total_count` + `gate_pass_ratio` + `gate_fail_ratio` + `gate_consistency_ok` + `gate_consistency_reason` + `strict_required_checks` + `defaulted_checks` + `requested_checks` + `ignored_checks` + `duplicate_checks` + `evaluated_checks` + `failed_checks`
 - `/api/ops/security-evidence/gate/check` (POST, interpreter+, always 200 with gate payload, supports `max_age_seconds` + `min_retention_days` + `required_checks` + `strict_required_checks`)
 - Contracts registry version for gate family is now `1.14`
-- `/api/ops/evidence-status?probe=true`
+- `/api/ops/evidence-status?probe=true` (`probe=true` requires `admin` role)
 
 Security governance docs:
 - `docs/BRANCH_PROTECTION_CHECKLIST.md`
@@ -429,7 +430,7 @@ Configuration reference:
 | `AUTH_MODE` | `header` in dev, `jwt` elsewhere | `header` trusts the `X-User-Role` request header. `jwt` requires a verified bearer token. `header` is refused when `BORELIA_ENV` is non-dev |
 | `AUTH_JWT_SECRET` | — | HMAC secret for `AUTH_MODE=jwt` |
 | `AUTH_JWT_ISSUER` / `AUTH_JWT_AUDIENCE` | — | Optional JWT claim checks (OIDC-ready) |
-| `AUTH_JWT_ALGORITHMS` | `HS256` | Comma-separated allowed algorithms |
+| `AUTH_JWT_ALGORITHMS` | `RS256` (when JWKS/public key set) or `HS256` | Comma-separated allowed algorithms |
 | `BORELIA_CORS_ORIGINS` | unset | Comma-separated allowed origins. Unset disables CORS entirely; the bundled frontend is same-origin and needs none |
 | `BORELIA_DB_PATH` | `backend/borelia.db` | SQLite file location |
 | `BORELIA_ARTIFACT_DIR` | `backend/artifacts` | File backend state, image/core assets and security evidence |
@@ -442,7 +443,7 @@ Configuration reference:
 | `BORELIA_AUTH_FAILURE_LIMIT` / `BORELIA_AUTH_LOCKOUT_SECONDS` | `5` / `900` | Per-account failures before lockout and lockout duration |
 | `BORELIA_MAX_UPLOAD_BYTES` | `268435456` (256 MiB) | Per-file upload cap; streamed, never read unbounded |
 | `BORELIA_MAX_BODY_BYTES` | `67108864` (64 MiB) | Non-multipart request body cap |
-| `BORELIA_PBKDF2_ITERATIONS` | `240000` | Local user-secret hash cost |
+| `BORELIA_PBKDF2_ITERATIONS` | `600000` | Local user-secret hash cost |
 | `BORELIA_TRUST_PROXY` | `false` | Honour `X-Forwarded-For` for rate limiting; enable only behind a trusted proxy |
 | `BORELIA_ENABLE_DEMO_SEED` | `false` | Seed demo wells on first startup |
 | `BORELIA_ENFORCE_SECRETS_SOURCE` | `true` | Require `BORELIA_SECRETS_SOURCE` in non-dev |
@@ -471,14 +472,18 @@ the live schema and refuses to start if a table or column is missing.
 
 ```bash
 BORELIA_ENV=prod python -m alembic upgrade head
-BORELIA_ENV=prod python -m uvicorn backend.main:app --workers 2
+BORELIA_ENV=prod BORELIA_SECRETS_SOURCE=vault \
+  AUTH_JWT_ISSUER=https://idp.example.com/ \
+  AUTH_JWT_AUDIENCE=borelia-api \
+  AUTH_JWT_JWKS_URL=https://idp.example.com/.well-known/jwks.json \
+  python -m uvicorn backend.main:app --workers 2
 ```
 
 ```bash
 python -m alembic upgrade head          # apply migrations
 python -m alembic check                 # fail if a model changed without a migration
 python -m alembic revision --autogenerate -m "add X"   # new migration
-python -m alembic downgrade -1          # roll back one
+python -m alembic downgrade -1          # dev/test rollback only; in production restore a backup (docs/DEPLOYMENT.md)
 ```
 
 `alembic check` is a CI gate. If you change a model without adding a migration,
@@ -496,8 +501,7 @@ not enough — `create_all()` only ever created missing *tables*, never missing
 one. Add a migration.
 
 Notes:
-- Parser tests run without server.
-- API tests in `test_parser.py` require Borelia running at `http://localhost:8000`.
+- Parser and API tests in `tests/test_parser.py` run in-process via FastAPI `TestClient` (no external server needed).
 
 ---
 
@@ -579,21 +583,15 @@ backend/
 ├── curve_corrections.py  density-porosity + bad-hole QC
 ├── curve_plausibility.py stored-curve sanity checks
 ├── migrations/        Alembic revisions
-└── routers/           users, log_runs, projects, audit, ops, qc,
-                       correlation, zonation, units, templates, reports,
-                       wells (core CRUD/snapshots), wells_uploads,
-                       wells_data, wells_exports, wells_compute,
-                       wells_analytics
+└── routers/           34 modular API routers under `backend/routers/`
 ```
 
-DLIS/LIS parsing uses `dlisio` on Python 3.10+. On Python 3.9 the package is
-skipped and uploads fall back to the heuristic scan with a warning.
+DLIS/LIS parsing uses `dlisio` on Python 3.11+.
 
-### Real DLIS/LIS files (optional)
+### Real DLIS/LIS files
 ```bash
-BORELIA_DLIS_SAMPLE=/path/file.dlis \
-BORELIA_LIS_SAMPLE=/path/file.lis \
 python -m pytest tests/test_dlis_lis_real_samples.py -q
+# Optional operator sample overrides:
+# BORELIA_DLIS_SAMPLE=/path/file.dlis BORELIA_LIS_SAMPLE=/path/file.lis python -m pytest tests/test_dlis_lis_real_samples.py -q
 ```
-Samples are not committed; see `tests/test_dlis_lis_real_samples.py` for the
-NumPy/dlisio constraint.
+Committed DLIS/LIS fixtures live in `test_data/dlisio/` (`206_05a-_3_DWL_DWL_WIRE_258276498.DLIS` and `MUD_LOG_1.LIS`); see `tests/test_dlis_lis_real_samples.py`.

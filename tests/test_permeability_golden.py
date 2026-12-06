@@ -2,8 +2,8 @@
 
 Coates and Timur values are hand-computed from the published formulas so the
 test pins the arithmetic, not a re-run of the code:
-  Coates: k = C * phi^4 / Swir^2
-  Timur:  k = a * phi^4.4 / Swir^2
+  Coates: k = C * phi^4 * ((1 - Swir) / Swir)^2
+  Timur:  k = a * (100 * phi)^4.4 / (100 * Swir)^2
 """
 
 from __future__ import annotations
@@ -36,9 +36,9 @@ def test_permeability_coates_matches_hand_calculation(make_well):
                     headers=HEADERS)
     assert r.status_code == 200, r.text
     k = r.json()["k_values"]["coates"]
-    # k = 10000 * 0.21^4 / 0.35^2
-    assert k[0] == pytest.approx(10000.0 * 0.21**4 / 0.35**2, rel=1e-3)
-    assert k[1] == pytest.approx(10000.0 * 0.20**4 / 0.36**2, rel=1e-3)
+    # k = 10000 * phi^4 * ((1 - Swir) / Swir)^2
+    assert k[0] == pytest.approx(10000.0 * 0.21**4 * ((1.0 - 0.35) / 0.35) ** 2, rel=1e-3)
+    assert k[1] == pytest.approx(10000.0 * 0.20**4 * ((1.0 - 0.36) / 0.36) ** 2, rel=1e-3)
 
 
 def test_permeability_timur_matches_hand_calculation(make_well):
@@ -48,8 +48,8 @@ def test_permeability_timur_matches_hand_calculation(make_well):
                     headers=HEADERS)
     assert r.status_code == 200, r.text
     k = r.json()["k_values"]["timur"]
-    # k = 0.136 * phi^4.4 / Swir^2
-    assert k[0] == pytest.approx(0.136 * 0.21**4.4 / 0.35**2, rel=1e-3)
+    # Timur (1968) percent-basis: k = 0.136 * (100 * phi)^4.4 / (100 * Swir)^2 ≈ 73.0 mD
+    assert k[0] == pytest.approx(0.136 * (21.0**4.4) / (35.0**2), rel=1e-3)
 
 
 def test_permeability_rejects_unknown_model(make_well):

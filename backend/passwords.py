@@ -14,7 +14,9 @@ import os
 import secrets
 
 ALGORITHM = "pbkdf2_sha256"
-DEFAULT_ITERATIONS = 240_000
+DEFAULT_ITERATIONS = 600_000
+MIN_ITERATIONS = 50_000
+MAX_ITERATIONS = 5_000_000
 SALT_BYTES = 16
 
 
@@ -23,7 +25,7 @@ def _iterations() -> int:
         value = int(os.getenv("BORELIA_PBKDF2_ITERATIONS", str(DEFAULT_ITERATIONS)) or DEFAULT_ITERATIONS)
     except ValueError:
         return DEFAULT_ITERATIONS
-    return value if value >= 50_000 else DEFAULT_ITERATIONS
+    return value if MIN_ITERATIONS <= value <= MAX_ITERATIONS else DEFAULT_ITERATIONS
 
 
 def hash_secret(secret: str, iterations: int | None = None) -> str:
@@ -54,11 +56,13 @@ def verify_secret(secret: str, encoded: str | None) -> bool:
         if algorithm != ALGORITHM:
             return False
         rounds = int(rounds_raw)
+        if not (MIN_ITERATIONS <= rounds <= MAX_ITERATIONS):
+            return False
         salt = base64.b64decode(salt_raw.encode("ascii"), validate=True)
         expected = base64.b64decode(digest_raw.encode("ascii"), validate=True)
+        actual = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt, rounds)
     except (ValueError, TypeError):
         return False
-    actual = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt, rounds)
     return hmac.compare_digest(actual, expected)
 
 

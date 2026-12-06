@@ -20,7 +20,7 @@ Source data originate from NPD Diskos (NOLD 2.0); 600+ well datasets were
 hand-digitised. Lithology descriptions are transcribed as-is and the
 translation to geological terms is incomplete per the source readme.
 
-Use in GeoLog: validate log-derived PHIE/perm transforms and Sw baselines
+Use in Borelia: validate log-derived PHIE/perm transforms and Sw baselines
 against laboratory plug measurements — the missing core-lab leg of the
 petrophysics production-grade claim. NOT checkshot-calibrated, NOT SCAL
 capillary pressure: no Pc curves in this subset.

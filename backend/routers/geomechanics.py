@@ -6,20 +6,24 @@ import csv
 import io
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 try:
+    from acl import request_subject
     from database import get_db
     import geomechanics as geo
-    from models import GeomechanicsModel, GeomechanicsRun, LogRun, Well
+    from models import GeomechanicsModel, GeomechanicsRun, LogRun, Well, Zone
     from semantics import apply_run_semantics
+    from timeutils import utcnow
 except ImportError:
+    from backend.acl import request_subject
     from backend.database import get_db
     from backend import geomechanics as geo
-    from backend.models import GeomechanicsModel, GeomechanicsRun, LogRun, Well
+    from backend.models import GeomechanicsModel, GeomechanicsRun, LogRun, Well, Zone
     from backend.semantics import apply_run_semantics
+    from backend.timeutils import utcnow
 
 router = APIRouter(prefix="/api/wells/{wid}/geomechanics", tags=["geomechanics"])
 
@@ -49,22 +53,34 @@ def _calibration(row: GeomechanicsModel) -> dict:
     except json.JSONDecodeError:
         return {}
 
-def _new_model(wid: int, data: dict, db: Session) -> GeomechanicsModel:
+def _validated_zone_id(db: Session, wid: int, raw_zone) -> int | None:
+    if raw_zone in (None, ""):
+        return None
+    try:
+        zid = int(raw_zone)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "zone_id must be an integer")
+    if db.query(Zone.id).filter(Zone.id == zid, Zone.well_id == wid).first() is None:
+        raise HTTPException(404, "Zone not found")
+    return zid
+
+def _new_model(wid: int, data: dict, db: Session, created_by: str = "") -> GeomechanicsModel:
     latest = db.query(GeomechanicsModel).filter(
         GeomechanicsModel.well_id == wid
     ).order_by(GeomechanicsModel.version.desc()).first()
+    zone_id = _validated_zone_id(db, wid, data.get("zone_id"))
     params = data.get("params") or {}
     calibration = data.get("calibration") or {}
     row = GeomechanicsModel(
         well_id=wid,
-        zone_id=data.get("zone_id"),
+        zone_id=zone_id,
         version=(latest.version + 1) if latest else 1,
         status="draft",
         model_type=str(data.get("model_type") or "screening"),
         params_json=json.dumps(params, sort_keys=True),
         calibration_json=json.dumps(calibration, sort_keys=True),
         input_hash=geo._hash_payload({"params": params, "calibration": calibration}),
-        created_by=str(data.get("created_by") or "api"),
+        created_by=str(created_by or "api"),
     )
     db.add(row)
     db.flush()
@@ -81,14 +97,16 @@ def list_models(wid: int, db: Session = Depends(get_db)):
          "model_type": r.model_type, "input_hash": r.input_hash,
          "params": _params(r), "calibration": _calibration(r),
          "created_at": r.created_at.isoformat() if r.created_at else "",
+         "approved_by": r.approved_by or "",
          "approved_at": r.approved_at.isoformat() if r.approved_at else ""}
         for r in rows
     ]
 
 @router.post("/models", status_code=201)
-def create_model(wid: int, data: dict, db: Session = Depends(get_db)):
+def create_model(wid: int, data: dict, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
-    row = _new_model(wid, data, db)
+    actor = request_subject(request) or "local"
+    row = _new_model(wid, data, db, created_by=actor)
     db.commit()
     db.refresh(row)
     return {"id": row.id, "version": row.version, "status": row.status,
@@ -100,7 +118,9 @@ def get_model(wid: int, model_id: int, db: Session = Depends(get_db)):
     row = _model(db, wid, model_id)
     return {"id": row.id, "version": row.version, "zone_id": row.zone_id, "status": row.status,
             "model_type": row.model_type, "input_hash": row.input_hash,
-            "params": _params(row), "calibration": _calibration(row)}
+            "params": _params(row), "calibration": _calibration(row),
+            "approved_by": row.approved_by or "",
+            "approved_at": row.approved_at.isoformat() if row.approved_at else ""}
 
 @router.put("/models/{model_id}")
 def update_model(wid: int, model_id: int, data: dict, db: Session = Depends(get_db)):
@@ -113,25 +133,35 @@ def update_model(wid: int, model_id: int, data: dict, db: Session = Depends(get_
     if "calibration" in data:
         row.calibration_json = json.dumps(data.get("calibration") or {}, sort_keys=True)
     if "zone_id" in data:
-        row.zone_id = data.get("zone_id")
+        row.zone_id = _validated_zone_id(db, wid, data.get("zone_id"))
     row.input_hash = geo._hash_payload({"params": _params(row), "calibration": _calibration(row)})
     db.commit()
     return {"id": row.id, "version": row.version, "status": row.status,
             "params": _params(row), "calibration": _calibration(row)}
 
 @router.post("/models/{model_id}/approve")
-def approve_model(wid: int, model_id: int, db: Session = Depends(get_db)):
+def approve_model(wid: int, model_id: int, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     row = _model(db, wid, model_id)
+    if row.status == "approved":
+        raise HTTPException(409, "Geomechanics model is already approved")
     row.status = "approved"
+    row.approved_by = request_subject(request) or "local"
+    row.approved_at = utcnow()
     db.commit()
-    return {"status": "ok", "id": row.id, "version": row.version}
+    return {
+        "status": "ok",
+        "id": row.id,
+        "version": row.version,
+        "approved_by": row.approved_by,
+        "approved_at": row.approved_at.isoformat() if row.approved_at else "",
+    }
 
-def _run(db: Session, wid: int, data: dict) -> tuple[GeomechanicsModel, LogRun, dict]:
+def _run(db: Session, wid: int, data: dict, created_by: str = "") -> tuple[GeomechanicsModel, LogRun, dict]:
     if data.get("model_id") is not None:
         model = _model(db, wid, int(data["model_id"]))
     else:
-        model = _new_model(wid, data, db)
+        model = _new_model(wid, data, db, created_by=created_by)
     q = db.query(LogRun).filter(LogRun.well_id == wid)
     if data.get("log_run_id") is not None:
         q = q.filter(LogRun.id == int(data["log_run_id"]))
@@ -152,9 +182,10 @@ def _run(db: Session, wid: int, data: dict) -> tuple[GeomechanicsModel, LogRun, 
     return model, lr, result
 
 @router.post("/compute")
-def compute(wid: int, data: dict, db: Session = Depends(get_db)):
+def compute(wid: int, data: dict, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
-    model, lr, result = _run(db, wid, data)
+    actor = request_subject(request) or "local"
+    model, lr, result = _run(db, wid, data, created_by=actor)
     run = GeomechanicsRun(
         model_id=model.id, log_run_id=lr.id,
         depth_top=result["summary"].get("depth_top"),
@@ -179,11 +210,12 @@ def breakout_calibration(wid: int, data: dict, db: Session = Depends(get_db)):
     """
     import math
 
-    _well(db, wid)
+    well = _well(db, wid)
     model = _model(db, wid, int(data.get("model_id"))) if data.get("model_id") is not None else None
     if model is None:
         raise HTTPException(400, "model_id is required")
     _, _, result = _run(db, wid, {"model_id": model.id})
+    is_si = (well.unit_system or "field").lower() == "si"
     params = _params(model)
     alpha = float(params.get("biot", 0.9) or 0.9)
     ucs = float(params.get("ucs", 1500.0) or 1500.0)
@@ -204,8 +236,9 @@ def breakout_calibration(wid: int, data: dict, db: Session = Depends(get_db)):
         pp = float(curves["PP"][idx])
         shmin = float(curves["SHMIN"][idx])
         tvd = float(curves["TVD"][idx])
+        tvd_ft = tvd * geo.FT_PER_M if is_si else tvd
         mw = float(item.get("mud_weight", params.get("mud_weight", 9.0)) or 9.0)
-        pw = mw * 0.052 * tvd
+        pw = mw * 0.052 * tvd_ft
         w = math.radians(width)
         denom = 1.0 + 2.0 * math.cos(w)
         if abs(denom) < 1e-6:

@@ -8,6 +8,7 @@ bodies, tokens and user subjects.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import threading
@@ -17,9 +18,11 @@ import urllib.request
 from typing import Any
 
 try:
+    from http_utils import safe_urlopen, validate_outbound_url
     from timeutils import utcnow
     from version import __version__
 except ImportError:
+    from backend.http_utils import safe_urlopen, validate_outbound_url
     from backend.timeutils import utcnow
     from backend.version import __version__
 
@@ -27,6 +30,8 @@ _LOCK = threading.Lock()
 _RECENT: dict[str, float] = {}
 _WINDOW_SECONDS = 60.0
 _MAX_PER_WINDOW = 30
+_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="err-report")
+_INFLIGHT = threading.BoundedSemaphore(8)
 
 
 def _webhook_url() -> str:
@@ -100,21 +105,37 @@ def _post(url: str, payload: dict[str, Any]) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=3.0):
+        with safe_urlopen(request, timeout=3.0):
             pass
     except Exception:
         # Reporting must never break the request or spawn noisy retries here.
         pass
 
 
+def _run_post(url: str, payload: dict[str, Any]) -> None:
+    try:
+        _post(url, payload)
+    finally:
+        _INFLIGHT.release()
+
+
 def _dispatch(url: str, payload: dict[str, Any]) -> None:
-    threading.Thread(target=_post, args=(url, payload), daemon=True).start()
+    if not _INFLIGHT.acquire(blocking=False):
+        return
+    try:
+        _EXECUTOR.submit(_run_post, url, payload)
+    except Exception:
+        _INFLIGHT.release()
 
 
 def report_exception(request: Any, exc: BaseException) -> bool:
     """Queue one error report. Returns False when disabled or rate-limited."""
     url = _webhook_url()
     if not url:
+        return False
+    try:
+        validate_outbound_url(url, resolve_dns=False)
+    except ValueError:
         return False
     path = str(getattr(getattr(request, "url", None), "path", ""))
     key = f"{path}:{type(exc).__name__}"

@@ -12,7 +12,7 @@ import io
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import FormationTop, Well
+from backend.models import FormationTop
 
 client = TestClient(app)
 HEADERS = {"X-User-Role": "interpreter"}

@@ -13,11 +13,19 @@
         return;
       }
       var sel = document.getElementById('multiWellSelector');
-      if (sel && !sel.options.length) {
+      if (sel) {
+        var prevSelected = new Set(Array.from(sel.selectedOptions || []).map(function (o) { return String(o.value); }));
         sel.innerHTML = app.wells.map(function (w) {
-          return '<option value="' + w.id + '">' + w.name + '</option>';
+          return '<option value="' + escapeHtml(w.id) + '">' + escapeHtml(w.name) + '</option>';
         }).join('');
-        if (sel.options.length > 1) {
+        var restored = 0;
+        for (var i = 0; i < sel.options.length; i++) {
+          if (prevSelected.has(String(sel.options[i].value))) {
+            sel.options[i].selected = true;
+            restored++;
+          }
+        }
+        if (restored < 2 && sel.options.length > 1) {
           sel.options[0].selected = true;
           sel.options[1].selected = true;
         }
@@ -95,10 +103,10 @@
       ctx.setLineDash([]);
 
       var legend = data.wells.map(function (w, i) {
-        return '<span style="margin-right:10px;color:' + styles[i % styles.length].color + '">● ' + w.well_name + '</span>';
+        return '<span style="margin-right:10px;color:' + styles[i % styles.length].color + '">● ' + escapeHtml(w.well_name) + '</span>';
       }).join('');
       var stats = document.getElementById('multiWellLegend');
-      if (stats) stats.innerHTML = '<strong>' + curve + '</strong> | ' + legend;
+      if (stats) stats.innerHTML = '<strong>' + escapeHtml(curve) + '</strong> | ' + legend;
     }
   };
 })();

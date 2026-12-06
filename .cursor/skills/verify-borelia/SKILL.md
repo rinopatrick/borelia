@@ -5,14 +5,14 @@ description: Drive the Borelia well-log interpretation app (FastAPI + bundled SP
 
 # Verify Borelia
 
-Borelia (this repo, mid-rename from GeoLog) is a FastAPI backend serving a bundled
+Borelia is a FastAPI backend serving a bundled
 single-page app from the same origin. Primary surface: web UI at `/` plus JSON API
 under `/api/`. Secondary surface: raw HTTP API via curl for headless checks.
 
 ## Launch
 
 Start an isolated instance on port 8137 with a throwaway DB (never touch the
-developer's `backend/geolog.db`):
+developer's `backend/borelia.db`):
 
 ```bash
 VFY_DIR=$(mktemp -d -t borelia-verify-XXXXXX)

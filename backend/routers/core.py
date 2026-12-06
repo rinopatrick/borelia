@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 try:
+    from acl import request_subject
     from database import get_db
+    from http_utils import ensure_within_dir
     from models import (
         CapillaryPressure,
         Contact,
@@ -31,14 +33,18 @@ try:
         SaturationHeightModel,
         ThinSection,
         Well,
+        Zone,
     )
     from rock_typing import class_color, classify_plug
     from semantics import apply_run_semantics
+    from timeutils import utcnow
     from uploads import read_upload
     from well_state import ARTIFACT_DIR
-    from saturation_height import apply_model, fit_model, normalize_model_type
+    from saturation_height import apply_model, default_sigma_cos, fit_model, normalize_model_type
 except ImportError:
+    from backend.acl import request_subject
     from backend.database import get_db
+    from backend.http_utils import ensure_within_dir
     from backend.models import (
         CapillaryPressure,
         Contact,
@@ -54,12 +60,14 @@ except ImportError:
         SaturationHeightModel,
         ThinSection,
         Well,
+        Zone,
     )
     from backend.rock_typing import class_color, classify_plug
     from backend.semantics import apply_run_semantics
+    from backend.timeutils import utcnow
     from backend.uploads import read_upload
     from backend.well_state import ARTIFACT_DIR
-    from backend.saturation_height import apply_model, fit_model, normalize_model_type
+    from backend.saturation_height import apply_model, default_sigma_cos, fit_model, normalize_model_type
 
 router = APIRouter(prefix="/api/wells/{wid}", tags=["core"])
 
@@ -155,7 +163,7 @@ def _plug_dict(plug: CorePlug) -> dict:
         "thin_sections": len(plug.thin_sections or []),
     }
 
-def _apply_plug_fields(plug: CorePlug, data: dict):
+def _apply_plug_fields(plug: CorePlug, data: dict, db: Session | None = None):
     for key in ("plug_name", "formation", "lithology", "plug_type", "source", "notes"):
         if key in data and data[key] is not None:
             setattr(plug, key, str(data[key]))
@@ -165,7 +173,19 @@ def _apply_plug_fields(plug: CorePlug, data: dict):
         if key in data:
             setattr(plug, key, _float(data.get(key), key))
     if "rock_type_id" in data:
-        plug.rock_type_id = int(data["rock_type_id"]) if data["rock_type_id"] not in (None, "") else None
+        raw_rt = data["rock_type_id"]
+        if raw_rt in (None, ""):
+            plug.rock_type_id = None
+        else:
+            try:
+                rt_id = int(raw_rt)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "rock_type_id must be an integer")
+            if db is not None:
+                found = db.query(RockType.id).filter(RockType.id == rt_id, RockType.well_id == plug.well_id).first()
+                if found is None:
+                    raise HTTPException(404, "Rock type not found")
+            plug.rock_type_id = rt_id
 
 @router.get("/core/datasets")
 def list_core_datasets(wid: int, db: Session = Depends(get_db)):
@@ -175,6 +195,7 @@ def list_core_datasets(wid: int, db: Session = Depends(get_db)):
         {
             "id": r.id, "version": r.version, "status": r.status, "source": r.source,
             "imported_at": r.imported_at.isoformat() if r.imported_at else "",
+            "approved_by": r.approved_by or "",
             "approved_at": r.approved_at.isoformat() if r.approved_at else "",
             "input_hash": r.input_hash, "plugs": len(r.plugs or []),
         }
@@ -182,12 +203,22 @@ def list_core_datasets(wid: int, db: Session = Depends(get_db)):
     ]
 
 @router.post("/core/datasets/{dataset_id}/approve")
-def approve_core_dataset(wid: int, dataset_id: int, db: Session = Depends(get_db)):
+def approve_core_dataset(wid: int, dataset_id: int, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     ds = _dataset(db, wid, dataset_id)
+    if ds.status == "approved":
+        raise HTTPException(409, "Core dataset is already approved")
     ds.status = "approved"
+    ds.approved_by = request_subject(request) or "local"
+    ds.approved_at = utcnow()
     db.commit()
-    return {"status": "ok", "dataset_id": ds.id, "version": ds.version}
+    return {
+        "status": "ok",
+        "dataset_id": ds.id,
+        "version": ds.version,
+        "approved_by": ds.approved_by,
+        "approved_at": ds.approved_at.isoformat() if ds.approved_at else "",
+    }
 
 @router.get("/core/plugs")
 def list_core_plugs(wid: int, dataset_id: int = None, db: Session = Depends(get_db)):
@@ -211,7 +242,7 @@ def create_core_plug(wid: int, data: dict, db: Session = Depends(get_db)):
     )
     if not plug.plug_name:
         raise HTTPException(400, "plug_name is required")
-    _apply_plug_fields(plug, data)
+    _apply_plug_fields(plug, data, db)
     if data.get("depth_md") is None:
         raise HTTPException(400, "depth_md is required")
     existing = db.query(CorePlug).filter(
@@ -245,7 +276,7 @@ def update_core_plug(wid: int, plug_id: int, data: dict, db: Session = Depends(g
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    _apply_plug_fields(plug, data)
+    _apply_plug_fields(plug, data, db)
     db.commit()
     db.refresh(plug)
     return _plug_dict(plug)
@@ -288,11 +319,15 @@ def add_capillary_pressure(wid: int, plug_id: int, data: dict, db: Session = Dep
     points = _points(data.get("points"), "points", 2)
     if len(points) < 2:
         raise HTTPException(400, "at least two Pc/Sw points are required")
+    test_type = str(data.get("test_type") or "drainage")
+    def_sigma, def_cos = default_sigma_cos(test_type)
+    sigma_raw = data.get("sigma")
+    cos_raw = data.get("cos_theta")
     row = CapillaryPressure(
         plug_id=plug.id,
-        test_type=str(data.get("test_type") or "drainage"),
-        sigma=float(data.get("sigma", 72.0) or 72.0),
-        cos_theta=float(data.get("cos_theta", 1.0) or 1.0),
+        test_type=test_type,
+        sigma=float(sigma_raw) if sigma_raw not in (None, "") else def_sigma,
+        cos_theta=float(cos_raw) if cos_raw not in (None, "") else def_cos,
         points_json=json.dumps(points),
         quality=str(data.get("quality") or ""),
     )
@@ -323,11 +358,15 @@ def add_core_photo(wid: int, plug_id: int, data: dict, db: Session = Depends(get
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    path = str(data.get("file_path") or "").strip()
-    if not path:
+    raw_path = str(data.get("file_path") or "").strip()
+    if not raw_path:
         raise HTTPException(400, "file_path is required")
+    try:
+        ensure_within_dir(raw_path, ARTIFACT_DIR)
+    except ValueError:
+        raise HTTPException(400, "Invalid file_path")
     row = CorePhoto(
-        plug_id=plug.id, file_path=path, caption=str(data.get("caption") or ""),
+        plug_id=plug.id, file_path=raw_path, caption=str(data.get("caption") or ""),
         scale=str(data.get("scale") or ""), orientation=str(data.get("orientation") or ""),
         checksum=str(data.get("checksum") or ""),
     )
@@ -341,11 +380,15 @@ def add_thin_section(wid: int, plug_id: int, data: dict, db: Session = Depends(g
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    path = str(data.get("file_path") or "").strip()
-    if not path:
+    raw_path = str(data.get("file_path") or "").strip()
+    if not raw_path:
         raise HTTPException(400, "file_path is required")
+    try:
+        ensure_within_dir(raw_path, ARTIFACT_DIR)
+    except ValueError:
+        raise HTTPException(400, "Invalid file_path")
     row = ThinSection(
-        plug_id=plug.id, file_path=path, caption=str(data.get("caption") or ""),
+        plug_id=plug.id, file_path=raw_path, caption=str(data.get("caption") or ""),
         description=str(data.get("description") or ""), checksum=str(data.get("checksum") or ""),
     )
     db.add(row)
@@ -409,7 +452,7 @@ async def upload_core_photo(
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    content = await read_upload(file)
+    content = await read_upload(file, max_bytes=CORE_IMAGE_MAX)
     if not content:
         raise HTTPException(400, "Empty image")
     path, checksum = _save_core_image(wid, plug.id, file, content)
@@ -434,7 +477,7 @@ async def upload_thin_section(
     _well(db, wid)
     plug = _plug(db, wid, plug_id)
     _draft_guard(plug.dataset)
-    content = await read_upload(file)
+    content = await read_upload(file, max_bytes=CORE_IMAGE_MAX)
     if not content:
         raise HTTPException(400, "Empty image")
     path, checksum = _save_core_image(wid, plug.id, file, content)
@@ -542,6 +585,8 @@ async def import_core_csv(
             imported += 1
             continue
         _draft_guard(ds)
+        if existing:
+            _draft_guard(existing.dataset)
         plug = existing or CorePlug(dataset_id=ds.id, well_id=wid, plug_name=name, depth_md=depth)
         if not existing:
             db.add(plug)
@@ -553,7 +598,7 @@ async def import_core_csv(
             "perm_klin": row.get("perm_klin"), "grain_density": row.get("grain_density"),
             "fluid_saturation": row.get("fluid_saturation"),
             "plug_type": row.get("plug_type"), "source": row.get("source"), "notes": row.get("notes"),
-        })
+        }, db)
         imported += 1
 
     if dry_run:
@@ -601,7 +646,16 @@ def create_contact(wid: int, data: dict, db: Session = Depends(get_db)):
     ctype = str(data.get("contact_type") or data.get("type") or "FWL").upper()
     if ctype not in {"FWL", "OWC", "GOC"}:
         raise HTTPException(400, "contact_type must be FWL, OWC or GOC")
-    row = Contact(well_id=wid, zone_id=data.get("zone_id"), contact_type=ctype,
+    raw_zone = data.get("zone_id")
+    zone_id = None
+    if raw_zone not in (None, ""):
+        try:
+            zone_id = int(raw_zone)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "zone_id must be an integer")
+        if db.query(Zone.id).filter(Zone.id == zone_id, Zone.well_id == wid).first() is None:
+            raise HTTPException(404, "Zone not found")
+    row = Contact(well_id=wid, zone_id=zone_id, contact_type=ctype,
                   depth=_float(data.get("depth"), "depth", True),
                   source=str(data.get("source") or ""), confidence=str(data.get("confidence") or ""))
     db.add(row)
@@ -681,7 +735,13 @@ def cluster_flow_units(wid: int, data: dict, db: Session = Depends(get_db)):
 def classify_rock_types(wid: int, data: dict = None, db: Session = Depends(get_db)):
     """Classify plugs with Winland R35, RQI and FZI; optionally assign rock types."""
     _well(db, wid)
-    plugs = db.query(CorePlug).filter(CorePlug.well_id == wid).all()
+    payload = data or {}
+    q = db.query(CorePlug).filter(CorePlug.well_id == wid)
+    dataset_id = payload.get("dataset_id")
+    if dataset_id is not None:
+        _dataset(db, wid, int(dataset_id))
+        q = q.filter(CorePlug.dataset_id == int(dataset_id))
+    plugs = q.all()
     groups: dict[str, list[tuple[CorePlug, dict]]] = {}
     results = []
     for plug in plugs:
@@ -701,7 +761,11 @@ def classify_rock_types(wid: int, data: dict = None, db: Session = Depends(get_d
         )
     if not results:
         raise HTTPException(400, "no plugs with positive porosity and air permeability")
-    assign = bool((data or {}).get("assign", True))
+    assign = bool(payload.get("assign", True))
+    if assign:
+        for _, members in groups.items():
+            for plug, _ in members:
+                _draft_guard(plug.dataset)
     classes = []
     for class_name, members in sorted(groups.items()):
         display = f"Winland {class_name.capitalize()}"
@@ -751,6 +815,15 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
     if model_type not in {"j_function", "brooks_corey", "lambda", "thomeer", "skelt_harrison"}:
         raise HTTPException(400, "unsupported saturation-height model")
     rock_type_id = data.get("rock_type_id")
+    contact_id_raw = data.get("contact_id")
+    contact_id = None
+    if contact_id_raw not in (None, ""):
+        try:
+            contact_id = int(contact_id_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "contact_id must be an integer")
+        if db.query(Contact.id).filter(Contact.id == contact_id, Contact.well_id == wid).first() is None:
+            raise HTTPException(404, "Contact not found")
     q = (
         db.query(CapillaryPressure)
         .join(CorePlug, CapillaryPressure.plug_id == CorePlug.id)
@@ -761,13 +834,15 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
     rows = q.all()
     if not rows:
         raise HTTPException(400, "no capillary-pressure data for this selection")
-    pc_vals, sw_vals, j_vals = [], [], []
+    pc_vals, sw_vals, j_vals, sigma_cos_vals = [], [], [], []
     for row in rows:
         plug = db.query(CorePlug).filter(CorePlug.id == row.plug_id).first()
         if not plug or not plug.porosity or not plug.perm_air or plug.porosity <= 0 or plug.perm_air <= 0:
             continue
-        sigma = float(row.sigma or 72.0)
-        cos_theta = float(row.cos_theta or 1.0)
+        def_sigma, def_cos = default_sigma_cos(row.test_type)
+        sigma = float(row.sigma) if row.sigma is not None else def_sigma
+        cos_theta = float(row.cos_theta) if row.cos_theta is not None else def_cos
+        lab_sigma_cos = max(abs(sigma * cos_theta), 1e-9)
         for point in json.loads(row.points_json or "[]"):
             try:
                 pc, sw = float(point[0]), float(point[1])
@@ -775,15 +850,18 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
                 continue
             if pc <= 0 or sw <= 0 or sw >= 1:
                 continue
-            j = (pc * np.sqrt(plug.perm_air / plug.porosity)) / max(sigma * cos_theta, 1e-9)
+            j = (pc * np.sqrt(plug.perm_air / plug.porosity)) / lab_sigma_cos
             pc_vals.append(pc)
             sw_vals.append(sw)
             j_vals.append(j)
+            sigma_cos_vals.append(lab_sigma_cos)
     try:
         fitted = fit_model(model_type, np.array(pc_vals), np.array(sw_vals), np.array(j_vals))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    params = fitted["parameters"]
+    params = dict(fitted["parameters"])
+    if sigma_cos_vals:
+        params["lab_sigma_cos"] = round(float(np.median(sigma_cos_vals)), 6)
     r2 = fitted["r2"]
     ss_res = fitted["residual"]
     latest = db.query(SaturationHeightModel).filter(SaturationHeightModel.well_id == wid).order_by(SaturationHeightModel.version.desc()).first()
@@ -794,7 +872,7 @@ def fit_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
         model_type=model_type, version=version, status="draft",
         parameters_json=json.dumps(params), r2=float(r2), residual=float(ss_res),
         input_hash=hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
-        contact_id=data.get("contact_id"), created_by="api",
+        contact_id=contact_id, created_by="api",
     )
     db.add(row)
     db.commit()
@@ -809,21 +887,32 @@ def list_saturation_height_models(wid: int, db: Session = Depends(get_db)):
     return [
         {"id": r.id, "model_type": r.model_type, "version": r.version, "status": r.status,
          "parameters": _model_params(r), "r2": r.r2, "residual": r.residual,
-         "contact_id": r.contact_id}
+         "contact_id": r.contact_id,
+         "approved_by": r.approved_by or "",
+         "approved_at": r.approved_at.isoformat() if r.approved_at else ""}
         for r in rows
     ]
 
 @router.post("/core/saturation-height/models/{model_id}/approve")
-def approve_saturation_height(wid: int, model_id: int, db: Session = Depends(get_db)):
+def approve_saturation_height(wid: int, model_id: int, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     row = db.query(SaturationHeightModel).filter(
         SaturationHeightModel.id == model_id, SaturationHeightModel.well_id == wid
     ).first()
     if not row:
         raise HTTPException(404, "Saturation-height model not found")
+    if row.status == "approved":
+        raise HTTPException(409, "Saturation-height model is already approved")
     row.status = "approved"
+    row.approved_by = request_subject(request) or "local"
+    row.approved_at = utcnow()
     db.commit()
-    return {"status": "ok", "id": row.id}
+    return {
+        "status": "ok",
+        "id": row.id,
+        "approved_by": row.approved_by,
+        "approved_at": row.approved_at.isoformat() if row.approved_at else "",
+    }
 
 @router.post("/core/saturation-height/apply")
 def apply_saturation_height(wid: int, data: dict, db: Session = Depends(get_db)):
@@ -833,7 +922,11 @@ def apply_saturation_height(wid: int, data: dict, db: Session = Depends(get_db))
     ).first()
     if not model:
         raise HTTPException(404, "Saturation-height model not found")
-    contact = db.query(Contact).filter(Contact.id == model.contact_id).first() if model.contact_id else None
+    contact = (
+        db.query(Contact).filter(Contact.id == model.contact_id, Contact.well_id == wid).first()
+        if model.contact_id
+        else None
+    )
     if contact is None:
         contact = db.query(Contact).filter(Contact.well_id == wid).order_by(Contact.depth.desc()).first()
     if contact is None:
@@ -842,7 +935,8 @@ def apply_saturation_height(wid: int, data: dict, db: Session = Depends(get_db))
     if not lr:
         raise HTTPException(404, "No log run")
     sem = apply_run_semantics(db, lr, as_arrays=True)
-    depth = np.asarray(sem["depth"], dtype=np.float64)
+    md = np.asarray(sem["depth"], dtype=np.float64)
+    tvd = np.asarray(sem.get("tvd", md), dtype=np.float64)
     by_name = {}
     for meta in sem["metadata"]["aliases"]:
         arr = sem["curves"].get(meta["name"])
@@ -857,18 +951,65 @@ def apply_saturation_height(wid: int, data: dict, db: Session = Depends(get_db))
         perm = by_name.get("K")
     if phie is None or perm is None:
         raise HTTPException(400, "PHIE/PHIT and PERM curves are required")
-    n = min(len(depth), len(phie), len(perm))
-    depth, phie, perm = depth[:n], np.asarray(phie[:n], dtype=float), np.asarray(perm[:n], dtype=float)
+    n = min(len(md), len(tvd), len(phie), len(perm))
+    md = md[:n]
+    tvd = tvd[:n]
+    phie, perm = np.asarray(phie[:n], dtype=float), np.asarray(perm[:n], dtype=float)
     params = _model_params(model)
-    height = np.maximum(float(contact.depth) - depth, 0.0)
-    pc = height * float(data.get("water_gradient", 0.433) or 0.433)
-    sigma_cos = 72.0
+
+    meta = sem.get("metadata", {}) or {}
+    depth_unit_to = str(meta.get("depth_unit_to") or "").lower()
+    unit_system = str(meta.get("unit_system") or "").lower()
+    ft_scale = 3.280839895 if (unit_system == "si" or depth_unit_to in {"m", "meter", "meters", "metre", "metres"}) else 1.0
+
+    height = np.maximum(float(contact.depth) - tvd, 0.0)
+    height_ft = height * ft_scale
+
+    fluid_raw = str(data.get("fluid_type") or "").strip().lower()
+    if not fluid_raw:
+        ctype = str(contact.contact_type or "").upper()
+        fluid_raw = "gas_water" if "GOC" in ctype or "GAS" in ctype else "oil_water"
+
+    if data.get("buoyancy_gradient") not in (None, ""):
+        buoyancy_grad = float(data["buoyancy_gradient"])
+    else:
+        water_grad = float(data.get("water_gradient", 0.433) or 0.433)
+        if data.get("hc_gradient") not in (None, ""):
+            hc_grad = float(data["hc_gradient"])
+        elif data.get("hc_density") not in (None, ""):
+            hc_grad = float(data["hc_density"]) * 0.4335
+        else:
+            hc_grad = 0.10 if "gas" in fluid_raw else 0.346
+        buoyancy_grad = water_grad - hc_grad
+    if not np.isfinite(buoyancy_grad) or buoyancy_grad <= 0:
+        raise HTTPException(400, "buoyancy_gradient (water_gradient - hc_gradient) must be positive")
+
+    pc_res = height_ft * buoyancy_grad
+
+    def_sigma, def_cos = default_sigma_cos(fluid_raw)
+    if data.get("sigma_cos") not in (None, ""):
+        res_sigma_cos = float(data["sigma_cos"])
+    else:
+        sigma_res = float(data["sigma"]) if data.get("sigma") not in (None, "") else def_sigma
+        cos_res = float(data["cos_theta"]) if data.get("cos_theta") not in (None, "") else def_cos
+        res_sigma_cos = sigma_res * cos_res
+    if not np.isfinite(res_sigma_cos) or res_sigma_cos <= 0:
+        raise HTTPException(400, "reservoir sigma_cos must be positive")
+
+    kind = normalize_model_type(model.model_type)
+    lab_sigma_cos = float(params["lab_sigma_cos"]) if params.get("lab_sigma_cos") else res_sigma_cos
+    pc_eval = pc_res if kind == "j_function" else (pc_res * (lab_sigma_cos / res_sigma_cos))
     with np.errstate(divide="ignore", invalid="ignore"):
-        j = (pc * np.sqrt(np.clip(perm, 1e-12, None) / np.clip(phie, 1e-6, 1.0))) / sigma_cos
-        sw = apply_model(normalize_model_type(model.model_type), params, pc, j)
+        j = (pc_res * np.sqrt(np.clip(perm, 1e-12, None) / np.clip(phie, 1e-6, 1.0))) / res_sigma_cos
+        sw = apply_model(kind, params, pc_eval, j)
+        sw = np.where(height_ft <= 0.0, 1.0, sw)
     return {
         "model_id": model.id, "contact_id": contact.id, "contact_depth": contact.depth,
-        "depth": [round(float(v), 4) for v in depth],
+        "depth": [round(float(v), 4) for v in md],
+        "tvd": [round(float(v), 4) for v in tvd],
+        "height": [round(float(v), 4) for v in height],
+        "buoyancy_gradient": round(float(buoyancy_grad), 6),
+        "sigma_cos": round(float(res_sigma_cos), 6),
         "sw": [None if not np.isfinite(v) else round(float(v), 6) for v in sw],
         "params": params,
     }

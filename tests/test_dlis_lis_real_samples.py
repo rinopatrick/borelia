@@ -1,63 +1,74 @@
-"""Opt-in checks against real DLIS/LIS files.
+"""Real DLIS / LIS parser verification against committed fixtures.
 
-The sample files are third-party test data, so they are not committed. Point the
-environment variables at local copies:
-
-    BORELIA_DLIS_SAMPLE=/path/file.dlis \
-    BORELIA_LIS_SAMPLE=/path/file.lis \
-    pytest tests/test_dlis_lis_real_samples.py -q
-
-dlisio's repository publishes samples under ``python/data``. LIS parsing with
-dlisio 1.0.4 needs NumPy < 2 (the project pins 1.26.4); the LIS test skips on
-NumPy 2 because of that upstream issue.
+Committed real binary samples live in ``test_data/dlisio/``. Optional
+``BORELIA_DLIS_SAMPLE`` and ``BORELIA_LIS_SAMPLE`` environment variables allow
+validating additional operator files alongside the committed fixtures.
 """
-
 from __future__ import annotations
 
 import os
 import pathlib
 
 import numpy as np
-import pytest
 
-from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content, dlis_mod, lis_mod
+from backend.dlis_lis_parser import dlis_mod, lis_mod, parse_dlis_content, parse_lis_content
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "test_data" / "dlisio"
-DLIS_SAMPLE = os.getenv("BORELIA_DLIS_SAMPLE", str(FIXTURE_DIR / "206_05a-_3_DWL_DWL_WIRE_258276498.DLIS"))
-LIS_SAMPLE = os.getenv("BORELIA_LIS_SAMPLE", str(FIXTURE_DIR / "MUD_LOG_1.LIS"))
+COMMITTED_DLIS = FIXTURE_DIR / "206_05a-_3_DWL_DWL_WIRE_258276498.DLIS"
+COMMITTED_LIS = FIXTURE_DIR / "MUD_LOG_1.LIS"
 
-@pytest.mark.skipif(dlis_mod is None, reason="dlisio is not installed")
-@pytest.mark.skipif(not DLIS_SAMPLE or not pathlib.Path(DLIS_SAMPLE).is_file(), reason="DLIS fixture is missing")
+
+def _assert_valid_parsed_runs(parsed, expected_format: str, *, require_monotonic: bool = False) -> None:
+    assert parsed.source_format == expected_format
+    assert parsed.warnings == [], f"Unexpected parser warnings: {parsed.warnings}"
+    assert parsed.runs, f"Expected at least one parsed {expected_format} run"
+    has_nonempty_finite_curve = False
+    for run in parsed.runs:
+        depth = np.asarray(run.depth, dtype=np.float64)
+        assert depth.size >= 2, f"Run {run.run_name} depth has fewer than 2 points"
+        assert np.all(np.isfinite(depth)), f"Run {run.run_name} contains non-finite depths"
+        assert float(np.ptp(depth)) > 0, f"Run {run.run_name} depth has zero span"
+        if require_monotonic:
+            diffs = np.diff(depth)
+            assert bool(np.all(diffs > 0)) or bool(np.all(diffs < 0)), (
+                f"Run {run.run_name} depths are not strictly monotonic"
+            )
+        assert len(run.curves) > 0, f"Run {run.run_name} has no curves"
+        assert len(run.curves) == len(run.data), f"Run {run.run_name} curve/data count mismatch"
+        for curve in run.curves:
+            arr = run.data.get(curve.mnemonic)
+            if arr is not None and np.any(np.isfinite(arr)):
+                has_nonempty_finite_curve = True
+                break
+    assert has_nonempty_finite_curve, f"No curve with finite values in {expected_format} runs"
+
+
 def test_real_dlis_file_uses_dlisio():
-    parsed = parse_dlis_content(pathlib.Path(DLIS_SAMPLE).read_bytes(), pathlib.Path(DLIS_SAMPLE).name)
-    assert parsed.warnings == []
-    assert parsed.runs
-    run = parsed.runs[0]
-    assert run.curves
-    assert run.depth.size > 1
-    assert len(run.curves) == len(run.data)
+    assert dlis_mod is not None, "dlisio.dlis must be installed"
+    assert COMMITTED_DLIS.is_file(), f"Committed DLIS fixture missing: {COMMITTED_DLIS}"
+    parsed = parse_dlis_content(COMMITTED_DLIS.read_bytes(), COMMITTED_DLIS.name)
+    _assert_valid_parsed_runs(parsed, "DLIS", require_monotonic=False)
 
-@pytest.mark.skipif(lis_mod is None, reason="dlisio is not installed")
-@pytest.mark.skipif(not LIS_SAMPLE or not pathlib.Path(LIS_SAMPLE).is_file(), reason="LIS fixture is missing")
-@pytest.mark.skipif(int(np.__version__.split(".")[0]) >= 2, reason="dlisio 1.0.4 LIS curves() needs NumPy < 2")
+    override = os.getenv("BORELIA_DLIS_SAMPLE")
+    if override:
+        override_path = pathlib.Path(override)
+        if override_path.resolve() != COMMITTED_DLIS.resolve():
+            assert override_path.is_file(), f"Override DLIS sample missing: {override_path}"
+            override_parsed = parse_dlis_content(override_path.read_bytes(), override_path.name)
+            _assert_valid_parsed_runs(override_parsed, "DLIS", require_monotonic=False)
+
+
 def test_real_lis_file_uses_dlisio():
-    parsed = parse_lis_content(pathlib.Path(LIS_SAMPLE).read_bytes(), pathlib.Path(LIS_SAMPLE).name)
-    assert parsed.warnings == []
-    assert parsed.runs
-    run = parsed.runs[0]
-    assert run.curves
-    assert run.depth.size > 1
-    assert len(run.curves) == len(run.data)
+    assert lis_mod is not None, "dlisio.lis must be installed"
+    assert COMMITTED_LIS.is_file(), f"Committed LIS fixture missing: {COMMITTED_LIS}"
+    parsed = parse_lis_content(COMMITTED_LIS.read_bytes(), COMMITTED_LIS.name)
+    _assert_valid_parsed_runs(parsed, "LIS", require_monotonic=True)
 
-
-def test_committed_lis_fixture_is_parseable():
-    """The LIS reader must not throw on a real file, even on the fallback path."""
-    path = pathlib.Path(LIS_SAMPLE)
-    assert path.is_file(), "committed LIS fixture is missing"
-    parsed = parse_lis_content(path.read_bytes(), path.name)
-    assert parsed.runs
-    run = parsed.runs[0]
-    assert run.curves
-    assert run.depth.size > 1
-    assert len(run.curves) == len(run.data)
+    override = os.getenv("BORELIA_LIS_SAMPLE")
+    if override:
+        override_path = pathlib.Path(override)
+        if override_path.resolve() != COMMITTED_LIS.resolve():
+            assert override_path.is_file(), f"Override LIS sample missing: {override_path}"
+            override_parsed = parse_lis_content(override_path.read_bytes(), override_path.name)
+            _assert_valid_parsed_runs(override_parsed, "LIS", require_monotonic=True)

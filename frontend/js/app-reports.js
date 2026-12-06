@@ -46,10 +46,22 @@ Object.assign(BoreliaApp.prototype, {
         }
 
         const blob = new Blob([las], { type: 'text/plain' });
-        const link = document.createElement('a');
-        link.download = `${this.currentWell?.name || 'export'}_${Date.now()}.las`;
-        link.href = URL.createObjectURL(blob);
-        link.click();
+        downloadBlob(blob, `${this.currentWell?.name || 'export'}_${Date.now()}.las`);
+    }
+,
+
+    async exportLasFromApi() {
+        if (!this.currentWell) return GeoToast.warn('Select a well first');
+        GeoLoading.show('Exporting LAS...');
+        try {
+            const blob = await this._apiBlob(`/wells/${this.currentWell.id}/export-las`);
+            downloadBlob(blob, `${this.currentWell.name || 'well'}.las`);
+            GeoToast.success('LAS exported');
+        } catch (e) {
+            GeoToast.error('LAS export failed: ' + (e.message || e));
+        } finally {
+            GeoLoading.hide();
+        }
     }
 ,
 
@@ -109,10 +121,7 @@ Object.assign(BoreliaApp.prototype, {
         qcRows.forEach(r => lines.push(`qc,${r.join(',')}`));
 
         const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `${this.currentWell.name || 'well'}_interpretation_summary.csv`;
-        a.click();
+        downloadBlob(blob, `${this.currentWell.name || 'well'}_interpretation_summary.csv`);
     }
 ,
 
@@ -129,10 +138,7 @@ Object.assign(BoreliaApp.prototype, {
             } : null;
             pkg.correlation_markers = this.corrMarkers || [];
             const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `${this.currentWell.name || 'well'}_export_package.json`;
-            a.click();
+            downloadBlob(blob, `${this.currentWell.name || 'well'}_export_package.json`);
             this._showOpenDownloadsCTA('Export package downloaded');
         } catch (e) {
             GeoToast.error('Export failed: ' + e.message);
@@ -145,8 +151,9 @@ Object.assign(BoreliaApp.prototype, {
         GeoLoading.show('Generating report...');
         try {
             const data = await this._api('/wells/' + this.currentWell.id + '/report');
+            const wellTitle = escapeHtml(data.well?.name || 'Unknown');
             let html = '<!DOCTYPE html><html><head><meta charset="UTF-8">';
-            html += '<title>Borelia Report - ' + (data.well?.name || 'Unknown') + '</title>';
+            html += '<title>Borelia Report - ' + wellTitle + '</title>';
             html += '<style>';
             html += 'body{font-family:Arial,sans-serif;margin:40px;color:#1a1a1a;font-size:11px}';
             html += 'h1{font-size:20px;border-bottom:3px solid #1a1a1a;padding-bottom:8px}';
@@ -165,13 +172,14 @@ Object.assign(BoreliaApp.prototype, {
             // Well info
             html += '<div class="header-grid">';
             const w = data.well || {};
+            const tdStr = w.total_depth != null ? `${escapeHtml(w.total_depth)} ${escapeHtml(w.depth_unit || 'FT')}` : 'N/A';
             const info = [
                 ['Well Name', w.name], ['UWI', w.uwi], ['Operator', w.operator],
-                ['Field', w.field_name], ['Total Depth', w.total_depth + ' ' + (w.depth_unit || 'FT')],
+                ['Field', w.field_name], ['Total Depth', tdStr],
                 ['Spud Date', w.spud_date || 'N/A'],
             ];
             for (const [label, val] of info) {
-                html += '<div class="header-item"><label>' + label + '</label><span>' + (val || 'N/A') + '</span></div>';
+                html += '<div class="header-item"><label>' + escapeHtml(label) + '</label><span>' + escapeHtml(val || 'N/A') + '</span></div>';
             }
             html += '</div>';
 
@@ -179,7 +187,8 @@ Object.assign(BoreliaApp.prototype, {
             if (data.formation_tops?.length) {
                 html += '<h2>Formation Tops</h2><table><thead><tr><th>Formation</th><th>Depth</th><th>Lithology</th><th>Color</th></tr></thead><tbody>';
                 for (const t of data.formation_tops) {
-                    html += '<tr><td>' + t.formation_name + '</td><td>' + (t.depth?.toFixed(1) || '-') + '</td><td>' + (t.lithology || '-') + '</td><td style="background:' + (t.color || '#fff') + '">' + (t.color || '-') + '</td></tr>';
+                    const bg = safeColor(t.color, '#ffffff');
+                    html += '<tr><td>' + escapeHtml(t.formation_name) + '</td><td>' + escapeHtml(t.depth != null && Number.isFinite(Number(t.depth)) ? Number(t.depth).toFixed(1) : '-') + '</td><td>' + escapeHtml(t.lithology || '-') + '</td><td style="background:' + bg + '">' + escapeHtml(t.color || '-') + '</td></tr>';
                 }
                 html += '</tbody></table>';
             }
@@ -188,7 +197,10 @@ Object.assign(BoreliaApp.prototype, {
             if (data.zones?.length) {
                 html += '<h2>Interpretation Zones</h2><table><thead><tr><th>Zone</th><th>Top</th><th>Base</th><th>Gross</th></tr></thead><tbody>';
                 for (const z of data.zones) {
-                    html += '<tr><td>' + z.name + '</td><td>' + z.top_depth + '</td><td>' + z.bottom_depth + '</td><td>' + (z.bottom_depth - z.top_depth).toFixed(1) + '</td></tr>';
+                    const topNum = Number(z.top_depth);
+                    const botNum = Number(z.bottom_depth);
+                    const gross = Number.isFinite(topNum) && Number.isFinite(botNum) ? (botNum - topNum).toFixed(1) : '-';
+                    html += '<tr><td>' + escapeHtml(z.name) + '</td><td>' + escapeHtml(z.top_depth) + '</td><td>' + escapeHtml(z.bottom_depth) + '</td><td>' + escapeHtml(gross) + '</td></tr>';
                 }
                 html += '</tbody></table>';
             }
@@ -202,7 +214,7 @@ Object.assign(BoreliaApp.prototype, {
                     ['Vsh cutoff', pp.vsh_cutoff], ['PHIE cutoff', pp.phie_cutoff], ['Sw cutoff', pp.sw_cutoff],
                 ];
                 for (const [label, val] of pItems) {
-                    html += '<div class="header-item"><label>' + label + '</label><span>' + val + '</span></div>';
+                    html += '<div class="header-item"><label>' + escapeHtml(label) + '</label><span>' + escapeHtml(val ?? '—') + '</span></div>';
                 }
                 html += '</div>';
             }
@@ -211,19 +223,16 @@ Object.assign(BoreliaApp.prototype, {
             if (data.curve_summary?.length) {
                 html += '<h2>Curve Data Summary</h2><table><thead><tr><th>Run</th><th>Curve</th><th>Unit</th><th>Count</th><th>Min</th><th>Max</th><th>Mean</th></tr></thead><tbody>';
                 for (const c of data.curve_summary) {
-                    html += '<tr><td>' + c.run + '</td><td>' + c.mnemonic + '</td><td>' + (c.unit || '') + '</td><td>' + c.count + '</td><td>' + (c.min?.toFixed(4) || '-') + '</td><td>' + (c.max?.toFixed(4) || '-') + '</td><td>' + (c.mean?.toFixed(4) || '-') + '</td></tr>';
+                    html += '<tr><td>' + escapeHtml(c.run) + '</td><td>' + escapeHtml(c.mnemonic) + '</td><td>' + escapeHtml(c.unit || '') + '</td><td>' + escapeHtml(c.count) + '</td><td>' + escapeHtml(c.min != null && Number.isFinite(Number(c.min)) ? Number(c.min).toFixed(4) : '-') + '</td><td>' + escapeHtml(c.max != null && Number.isFinite(Number(c.max)) ? Number(c.max).toFixed(4) : '-') + '</td><td>' + escapeHtml(c.mean != null && Number.isFinite(Number(c.mean)) ? Number(c.mean).toFixed(4) : '-') + '</td></tr>';
                 }
                 html += '</tbody></table>';
             }
 
-            html += '<p style="margin-top:30px;color:#999;font-size:9px">Generated by Borelia Professional — ' + (data.generated_at || new Date().toISOString()) + '</p>';
+            html += '<p style="margin-top:30px;color:#999;font-size:9px">Generated by Borelia Professional — ' + escapeHtml(data.generated_at || new Date().toISOString()) + '</p>';
             html += '</body></html>';
 
             const blob = new Blob([html], { type: 'text/html' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = (this.currentWell.name || 'well') + '_report.html';
-            a.click();
+            downloadBlob(blob, (this.currentWell.name || 'well') + '_report.html');
             GeoToast.success('Report downloaded — open in browser to print');
         } catch (e) {
             GeoToast.error('Report failed: ' + e.message);
@@ -233,133 +242,12 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
-    async renderWellMap() {
-        if (!this.projects?.[0]) return;
-        const canvas = document.getElementById('mapCanvas');
-        const results = document.getElementById('mapResults');
-        if (!canvas || !results) return;
-
-        const container = canvas.parentElement;
-        const ctx = canvas.getContext('2d');
-        const dpr = window.devicePixelRatio || 1;
-        const rect = container?.getBoundingClientRect();
-        const width = Math.max(320, Math.floor(rect?.width || 800));
-        const height = Math.max(280, Math.floor(rect?.height || 420));
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
-        canvas.style.width = width + 'px';
-        canvas.style.height = height + 'px';
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        const drawPlaceholder = (msg) => {
-            ctx.fillStyle = '#0d1117';
-            ctx.fillRect(0, 0, width, height);
-            ctx.strokeStyle = '#30363d';
-            ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
-            ctx.fillStyle = '#8b949e';
-            ctx.font = '14px DM Sans';
-            ctx.textAlign = 'center';
-            ctx.fillText(msg, width / 2, height / 2);
-        };
-
-        try {
-            const pid = this.projects[0].id;
-            const rows = await this._api(`/projects/${pid}/well-locations`);
-            const wells = (rows || []).filter(w => Number.isFinite(Number(w.latitude)) && Number.isFinite(Number(w.longitude)));
-
-            if (!wells.length) {
-                drawPlaceholder('No well coordinates available. Edit wells to add lat/lon.');
-                results.innerHTML = '<p style="color:#8b949e">No well coordinates available. Edit wells to add lat/lon.</p>';
-                canvas.onclick = null;
-                return;
-            }
-
-            const lats = wells.map(w => Number(w.latitude));
-            const lons = wells.map(w => Number(w.longitude));
-            const minLat = Math.min(...lats);
-            const maxLat = Math.max(...lats);
-            const minLon = Math.min(...lons);
-            const maxLon = Math.max(...lons);
-            const latRange = Math.max(1e-9, maxLat - minLat);
-            const lonRange = Math.max(1e-9, maxLon - minLon);
-            const pad = 32;
-            const plotW = width - pad * 2;
-            const plotH = height - pad * 2;
-
-            const points = wells.map(w => {
-                const lon = Number(w.longitude);
-                const lat = Number(w.latitude);
-                const x = pad + ((lon - minLon) / lonRange) * plotW;
-                const y = height - pad - ((lat - minLat) / latRange) * plotH;
-                return { ...w, x, y };
-            });
-
-            ctx.fillStyle = '#0d1117';
-            ctx.fillRect(0, 0, width, height);
-            ctx.strokeStyle = '#30363d';
-            ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
-
-            ctx.strokeStyle = '#21262d';
-            ctx.lineWidth = 1;
-            for (let i = 0; i < 4; i++) {
-                const gx = pad + (plotW * i / 3);
-                const gy = pad + (plotH * i / 3);
-                ctx.beginPath(); ctx.moveTo(gx, pad); ctx.lineTo(gx, height - pad); ctx.stroke();
-                ctx.beginPath(); ctx.moveTo(pad, gy); ctx.lineTo(width - pad, gy); ctx.stroke();
-            }
-
-            for (const p of points) {
-                const isCurrent = this.currentWell?.id === p.id;
-                ctx.beginPath();
-                ctx.arc(p.x, p.y, isCurrent ? 5 : 3.5, 0, Math.PI * 2);
-                ctx.fillStyle = isCurrent ? '#3fb950' : '#ffffff';
-                ctx.fill();
-
-                ctx.font = '11px DM Sans';
-                ctx.textAlign = 'left';
-                ctx.fillStyle = isCurrent ? '#3fb950' : '#c9d1d9';
-                ctx.fillText(p.name || `Well ${p.id}`, p.x + 7, p.y - 6);
-            }
-
-            results.innerHTML = `
-                <div style="display:flex;gap:12px;flex-wrap:wrap;color:#8b949e;font-size:12px">
-                    <span><strong style="color:#c9d1d9">Wells:</strong> ${points.length}</span>
-                    <span><strong style="color:#c9d1d9">Latitude:</strong> ${minLat.toFixed(5)} to ${maxLat.toFixed(5)}</span>
-                    <span><strong style="color:#c9d1d9">Longitude:</strong> ${minLon.toFixed(5)} to ${maxLon.toFixed(5)}</span>
-                </div>`;
-
-            canvas.onclick = async (e) => {
-                const r = canvas.getBoundingClientRect();
-                const mx = e.clientX - r.left;
-                const my = e.clientY - r.top;
-                let nearest = null;
-                let best = 12;
-                for (const p of points) {
-                    const d = Math.hypot(mx - p.x, my - p.y);
-                    if (d < best) {
-                        nearest = p;
-                        best = d;
-                    }
-                }
-                if (nearest?.id && nearest.id !== this.currentWell?.id) {
-                    await this.selectWell(nearest.id);
-                    this.renderWellMap();
-                }
-            };
-        } catch (e) {
-            GeoToast.error(e.message);
-            drawPlaceholder('Failed to load well locations.');
-            results.innerHTML = '<p style="color:#f0883e">Failed to load well locations.</p>';
-            canvas.onclick = null;
-        }
-    }
-,
-
     async loadDashboard() {
-        if (!this.projects?.[0]) return;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+        if (!pid) return;
         GeoLoading.show('Loading dashboard...');
         try {
-            const data = await this._api(`/projects/${this.projects[0].id}/summary`);
+            const data = await this._api(`/projects/${pid}/summary`);
             let html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin-bottom:20px">';
             const cards = [
                 ['Wells', data.total_wells, '#58a6ff'],
@@ -400,7 +288,7 @@ Object.assign(BoreliaApp.prototype, {
                 html += '<h3 style="color:#c9d1d9;margin:16px 0 8px">Formations</h3>';
                 html += '<div style="display:flex;flex-wrap:wrap;gap:6px">';
                 for (const f of data.unique_formations) {
-                    html += `<span style="background:#21262d;border:1px solid #30363d;border-radius:6px;padding:4px 10px;font-size:12px;color:#c9d1d9">${f}</span>`;
+                    html += `<span style="background:#21262d;border:1px solid #30363d;border-radius:6px;padding:4px 10px;font-size:12px;color:#c9d1d9">${escapeHtml(f)}</span>`;
                 }
                 html += '</div>';
             }
@@ -410,8 +298,8 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     async loadFormationMatrix() {
-        if (!this.projects?.[0]) return;
-        const pid = this.projects[0].id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+        if (!pid) return;
         try {
             const data = await this._api(`/projects/${pid}/formation-matrix`);
             let html = '<div style="overflow:auto"><table style="border-collapse:collapse;font-size:12px">';
@@ -423,7 +311,7 @@ Object.assign(BoreliaApp.prototype, {
             html += '</tr></thead><tbody>';
             for (const form of data.formations) {
                 html += '<tr>';
-                html += `<td style="padding:4px 12px;border:1px solid #21262d;color:#c9d1d9;font-weight:500">${form}</td>`;
+                html += `<td style="padding:4px 12px;border:1px solid #21262d;color:#c9d1d9;font-weight:500">${escapeHtml(form)}</td>`;
                 for (const w of data.wells) {
                     const depth = w.tops[form];
                     if (depth !== undefined && depth !== null) {
@@ -442,8 +330,8 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     async runBatchPetro() {
-        if (!this.projects?.[0]) return;
-        const pid = this.projects[0].id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+        if (!pid) return;
         const params = {
             saturation_model: document.getElementById('batchSatModel').value,
             a: parseFloat(document.getElementById('batchA').value),
@@ -472,8 +360,8 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     async runBatchPetroAsync() {
-        if (!this.projects?.[0]) return GeoToast.warn('No active project');
-        const pid = this.projects[0].id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+        if (!pid) return GeoToast.warn('No active project');
         const params = {
             saturation_model: document.getElementById('batchSatModel').value,
             a: parseFloat(document.getElementById('batchA').value),
@@ -521,8 +409,8 @@ Object.assign(BoreliaApp.prototype, {
                 const j = await this._api(`/jobs/${id}`);
                 const color = j.status === 'done' ? '#3fb950' : j.status === 'failed' ? '#f85149' : '#d29922';
                 html += `<div style="border:1px solid #30363d;border-radius:6px;padding:8px;margin-bottom:6px">`;
-                html += `<div><strong>${j.type}</strong> <span style="color:${color}">${j.status}</span></div>`;
-                html += `<div style="font-size:11px;color:#8b949e">${j.id}</div>`;
+                html += `<div><strong>${escapeHtml(j.type || '-')}</strong> <span style="color:${color}">${escapeHtml(j.status || '-')}</span></div>`;
+                html += `<div style="font-size:11px;color:#8b949e">${escapeHtml(j.id)}</div>`;
                 html += `</div>`;
             } catch (_) { }
         }
@@ -540,11 +428,10 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     async loadAuditLog() {
-        if (!this.projects.length) return [];
-        const pid = this.projects[0]?.id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+        if (!pid) return [];
         try {
-            const resp = await fetch(`/api/audit-log?project_id=${pid}&limit=50`, { headers: this._authHeaders() });
-            return await resp.json();
+            return await this._api(`/audit-log?project_id=${pid}&limit=50`);
         } catch { return []; }
     }
 ,
@@ -563,28 +450,31 @@ Object.assign(BoreliaApp.prototype, {
             return;
         }
         const iconMap = { upload: 'upload', compute: 'calculator', export: 'download', edit: 'pencil', delete: 'trash-2' };
-        panel.innerHTML = `<div class="audit-list">${entries.map(e => `
+        panel.innerHTML = `<div class="audit-list">${entries.map(e => {
+            const actionSlug = String(e.action || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+            const actionLabel = escapeHtml(String(e.action || '').toUpperCase());
+            return `
             <div class="audit-entry">
-                <div class="audit-icon ${e.action}"><i data-lucide="${iconMap[e.action] || 'circle'}"></i></div>
+                <div class="audit-icon ${actionSlug}"><i data-lucide="${iconMap[actionSlug] || 'circle'}"></i></div>
                 <div class="audit-meta">
-                    <div class="audit-action">${e.action.toUpperCase()} ${e.entity_type || ''} ${e.entity_id ? '#' + e.entity_id : ''}</div>
-                    <div class="audit-detail">${e.details || ''}</div>
+                    <div class="audit-action">${actionLabel} ${escapeHtml(e.entity_type || '')} ${e.entity_id ? '#' + escapeHtml(e.entity_id) : ''}</div>
+                    <div class="audit-detail">${escapeHtml(e.details || '')}</div>
                 </div>
-                <div class="audit-time">${new Date(e.created_at).toLocaleString()}</div>
+                <div class="audit-time">${escapeHtml(new Date(e.created_at).toLocaleString())}</div>
             </div>
-        `).join('')}</div>`;
+        `;
+        }).join('')}</div>`;
         if (typeof lucide !== 'undefined') lucide.createIcons({ attrs: { 'stroke-width': 1.5 } });
     }
 ,
 
     async loadCrossPlotMatrix() {
-        if (!this.projects.length) return;
-        const pid = this.projects[0]?.id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+        if (!pid) return;
         const curveX = document.getElementById('matrixCurveX')?.value || 'GR';
         const curveY = document.getElementById('matrixCurveY')?.value || 'RT';
         try {
-            const resp = await fetch(`/api/projects/${pid}/crossplot-matrix?curve_x=${curveX}&curve_y=${curveY}`, { headers: this._authHeaders() });
-            const data = await resp.json();
+            const data = await this._api(`/projects/${pid}/crossplot-matrix?curve_x=${encodeURIComponent(curveX)}&curve_y=${encodeURIComponent(curveY)}`);
             this._renderMatrixPlot(data);
         } catch (e) {
             GeoToast.error('Failed to load matrix data');
@@ -673,23 +563,25 @@ Object.assign(BoreliaApp.prototype, {
             }
             ctx.globalAlpha = 1;
             if (legendEl) {
-                legendEl.innerHTML += `<div class="matrix-legend-item"><span class="matrix-legend-dot" style="background:${color}"></span>${w.well_name} (${w.count})</div>`;
+                legendEl.innerHTML += `<div class="matrix-legend-item"><span class="matrix-legend-dot" style="background:${safeColor(color, '#d4a853')}"></span>${escapeHtml(w.well_name)} (${Number(w.count) || 0})</div>`;
             }
         });
     }
 ,
 
-    async exportReport() {
-        if (!this.currentWell) { GeoToast.warn('Select a well first'); return; }
+    async exportReport(wellId = null) {
+        const wid = (typeof wellId === 'number' || (typeof wellId === 'string' && /^\d+$/.test(wellId)))
+            ? Number(wellId)
+            : this.currentWell?.id;
+        if (!wid) { GeoToast.warn('Select a well first'); return; }
         GeoLoading.show('Generating report...');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/report`, { headers: this._authHeaders() });
-            const data = await resp.json();
-            GeoLoading.hide();
+            const data = await this._api(`/wells/${wid}/report`);
             this._renderReportPreview(data);
         } catch (e) {
+            GeoToast.error('Report generation failed: ' + (e.message || 'error'));
+        } finally {
             GeoLoading.hide();
-            GeoToast.error('Report generation failed');
         }
     }
 ,
@@ -700,7 +592,7 @@ Object.assign(BoreliaApp.prototype, {
             <h1>Well Log Report — ${escapeHtml(w.name || 'Unknown')}</h1>
             <p><strong>UWI:</strong> ${escapeHtml(w.uwi || '—')} | <strong>Operator:</strong> ${escapeHtml(w.operator || '—')} | <strong>Field:</strong> ${escapeHtml(w.field_name || '—')} | <strong>Generated:</strong> ${escapeHtml(data.generated_at || '—')}</p>`;
         if (data.formation_tops && data.formation_tops.length) {
-            html += `<h2>Formation Tops</h2><table><tr><th>Formation</th><th>Depth (${w.depth_unit || 'FT'})</th><th>Lithology</th></tr>`;
+            html += `<h2>Formation Tops</h2><table><tr><th>Formation</th><th>Depth (${escapeHtml(w.depth_unit || 'FT')})</th><th>Lithology</th></tr>`;
             data.formation_tops.forEach(t => {
                 html += `<tr><td>${escapeHtml(t.formation_name)}</td><td>${t.depth?.toFixed(1) || '—'}</td><td>${escapeHtml(t.lithology || '—')}</td></tr>`;
             });
@@ -716,14 +608,15 @@ Object.assign(BoreliaApp.prototype, {
         if (data.curve_summary && data.curve_summary.length) {
             html += `<h2>Curve Summary</h2><table><tr><th>Run</th><th>Curve</th><th>Unit</th><th>Count</th><th>Min</th><th>Max</th><th>Mean</th></tr>`;
             data.curve_summary.forEach(c => {
-                html += `<tr><td>${c.run}</td><td>${escapeHtml(c.mnemonic)}</td><td>${escapeHtml(c.unit || '')}</td><td>${c.count?.toLocaleString()}</td><td>${c.min?.toFixed(3) || '—'}</td><td>${c.max?.toFixed(3) || '—'}</td><td>${c.mean?.toFixed(3) || '—'}</td></tr>`;
+                html += `<tr><td>${Number(c.run) || escapeHtml(c.run)}</td><td>${escapeHtml(c.mnemonic)}</td><td>${escapeHtml(c.unit || '')}</td><td>${Number(c.count || 0).toLocaleString()}</td><td>${c.min?.toFixed(3) || '—'}</td><td>${c.max?.toFixed(3) || '—'}</td><td>${c.mean?.toFixed(3) || '—'}</td></tr>`;
             });
             html += '</table>';
         }
         if (data.petro_params) {
+            const pp = data.petro_params;
             html += `<h2>Petrophysics Parameters</h2>`;
-            html += `<p><strong>Model:</strong> ${data.petro_params.saturation_model} | <strong>a:</strong> ${data.petro_params.a} | <strong>m:</strong> ${data.petro_params.m} | <strong>n:</strong> ${data.petro_params.n} | <strong>Rw:</strong> ${data.petro_params.rw}</p>`;
-            html += `<p><strong>VSH cutoff:</strong> ${data.petro_params.vsh_cutoff} | <strong>PHIE cutoff:</strong> ${data.petro_params.phie_cutoff} | <strong>Sw cutoff:</strong> ${data.petro_params.sw_cutoff}</p>`;
+            html += `<p><strong>Model:</strong> ${escapeHtml(pp.saturation_model)} | <strong>a:</strong> ${escapeHtml(pp.a)} | <strong>m:</strong> ${escapeHtml(pp.m)} | <strong>n:</strong> ${escapeHtml(pp.n)} | <strong>Rw:</strong> ${escapeHtml(pp.rw)}</p>`;
+            html += `<p><strong>VSH cutoff:</strong> ${escapeHtml(pp.vsh_cutoff)} | <strong>PHIE cutoff:</strong> ${escapeHtml(pp.phie_cutoff)} | <strong>Sw cutoff:</strong> ${escapeHtml(pp.sw_cutoff)}</p>`;
         }
         html += `<div class="report-meta">Generated by Borelia — Professional Well Log Viewer</div></div>`;
         document.getElementById('reportContent').innerHTML = html;
@@ -734,6 +627,18 @@ Object.assign(BoreliaApp.prototype, {
     async loadUsers() {
         GeoLoading.show('Loading users...');
         try {
+            if (String(this.currentRole || 'viewer').toLowerCase() !== 'admin') {
+                const container = document.getElementById('usersResults');
+                if (container) {
+                    container.innerHTML = `<div class="empty-state">
+                        <div class="empty-state-icon"><i data-lucide="shield"></i></div>
+                        <h3>Admin Access Required</h3>
+                        <p>Switch to an admin role or sign in as an administrator to manage users.</p>
+                    </div>`;
+                    if (typeof lucide !== 'undefined') lucide.createIcons({ attrs: { 'stroke-width': 1.5 } });
+                }
+                return;
+            }
             const users = await this._api('/users');
             this._renderUsers(users || []);
         } catch { } finally { GeoLoading.hide(); }
@@ -757,17 +662,56 @@ Object.assign(BoreliaApp.prototype, {
         const roleColors = { admin: 'var(--danger)', interpreter: 'var(--accent)', viewer: 'var(--text-muted)' };
         let html = '<table class="petro-table"><tr><th>Username</th><th>Display Name</th><th>Role</th><th>Created</th><th>Actions</th></tr>';
         users.forEach(u => {
+            const safeRole = escapeHtml(u.role);
             html += `<tr>
-                <td style="font-weight:600">${u.username}</td>
-                <td>${u.display_name || '—'}</td>
-                <td style="color:${roleColors[u.role] || 'var(--text-muted)'};font-weight:600">${u.role}</td>
-                <td style="font-size:10px">${new Date(u.created_at).toLocaleDateString()}</td>
-                <td><button class="btn-sm" data-action="app.deleteUser" data-args='[${u.id}]'><i data-lucide="trash-2"></i></button></td>
+                <td style="font-weight:600">${escapeHtml(u.username)}</td>
+                <td>${escapeHtml(u.display_name || '—')}</td>
+                <td style="color:${roleColors[u.role] || 'var(--text-muted)'};font-weight:600">${safeRole}</td>
+                <td style="font-size:10px">${escapeHtml(new Date(u.created_at).toLocaleDateString())}</td>
+                <td style="display:flex;gap:4px">
+                    <button type="button" class="btn-sm" data-role-required="admin" data-action="app.rotateUserToken" data-args='[${Number(u.id)}, ${JSON.stringify(String(u.username || ''))}]' title="Rotate secret token"><i data-lucide="refresh-cw"></i></button>
+                    <button type="button" class="btn-sm" data-role-required="admin" data-action="app.deleteUser" data-args='[${Number(u.id)}]' title="Delete user"><i data-lucide="trash-2"></i></button>
+                </td>
             </tr>`;
         });
         html += '</table>';
         container.innerHTML = html;
         if (typeof lucide !== 'undefined') lucide.createIcons({ attrs: { 'stroke-width': 1.5 } });
+        this._applyRoleGates?.();
+    }
+,
+
+    _showOneTimeTokenModal(username, token, heading = 'User Secret Token') {
+        const html = `
+            <div style="display:flex;flex-direction:column;gap:10px">
+                <p style="margin:0;color:var(--warning);font-size:12px">Copy this secret token for <strong>${escapeHtml(username)}</strong> now — it will not be shown again.</p>
+                <div style="display:flex;gap:8px;align-items:center">
+                    <input type="text" id="oneTimeTokenValue" readonly style="flex:1;font-family:var(--font-mono)">
+                    <button type="button" class="btn-sm" id="copyOneTimeTokenBtn">Copy</button>
+                </div>
+            </div>`;
+        GeoModal.showHtml({
+            title: heading,
+            html,
+            footerHtml: '<button type="button" class="btn-primary" data-action="GeoModal.close">Done</button>',
+        });
+        const input = document.getElementById('oneTimeTokenValue');
+        if (input) input.value = String(token || '');
+        document.getElementById('copyOneTimeTokenBtn')?.addEventListener('click', async () => {
+            const val = input ? input.value : String(token || '');
+            try {
+                if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(val);
+                } else if (input) {
+                    input.select();
+                    document.execCommand('copy');
+                }
+                GeoToast.success('Token copied to clipboard');
+            } catch {
+                if (input) input.select();
+                GeoToast.warn('Select and copy the token manually');
+            }
+        });
     }
 ,
 
@@ -785,12 +729,35 @@ Object.assign(BoreliaApp.prototype, {
             ],
             onConfirm: async (vals) => {
                 try {
-                    await this._api('/users', { method: 'POST', body: JSON.stringify(vals) });
+                    const created = await this._api('/users', { method: 'POST', body: JSON.stringify(vals) });
                     GeoToast.success('User created');
-                    this.loadUsers();
+                    await this.loadUsers();
+                    if (created?.token) {
+                        this._showOneTimeTokenModal(created.username || vals.username, created.token, 'User Created — One-Time Secret');
+                    }
                 } catch (e) { GeoToast.error('Failed to create user: ' + e.message); }
             }
         });
+    }
+,
+
+    async rotateUserToken(uid, username = '') {
+        const resConfirm = await GeoModal.show({
+            title: `Rotate Token${username ? `: ${username}` : ''}?`,
+            fields: [
+                { id: 'confirm', label: 'Existing tokens for this user will be revoked. Type ROTATE to confirm:', type: 'text', placeholder: 'ROTATE' },
+            ],
+        });
+        if (!resConfirm || resConfirm.confirm !== 'ROTATE') return;
+        try {
+            const res = await this._api(`/users/${Number(uid)}/rotate-token`, { method: 'POST', body: JSON.stringify({}) });
+            GeoToast.success('User token rotated');
+            if (res?.token) {
+                this._showOneTimeTokenModal(res.username || username || String(uid), res.token, 'Rotated User Secret');
+            }
+        } catch (e) {
+            GeoToast.error('Failed to rotate token: ' + (e.message || e));
+        }
     }
 ,
 
@@ -805,7 +772,7 @@ Object.assign(BoreliaApp.prototype, {
             onConfirm: async (vals) => {
                 const rawJwt = (vals.rawJwt || '').trim();
                 if (rawJwt) {
-                    this.setAuthToken(rawJwt);
+                    this.setAuthSession({ accessToken: rawJwt, refreshToken: '' });
                     GeoToast.success('Stored custom Bearer JWT token');
                     return;
                 }
@@ -821,8 +788,12 @@ Object.assign(BoreliaApp.prototype, {
                         body: JSON.stringify({ username, token }),
                     });
                     if (res && res.access_token) {
-                        this.setAuthToken(res.access_token);
-                        if (res.role) this.setActiveRole(res.role);
+                        this.setAuthSession({
+                            accessToken: res.access_token,
+                            refreshToken: res.refresh_token || '',
+                            username: res.username || username,
+                            role: res.role,
+                        });
                         GeoToast.success(`Authenticated as ${res.username} (${res.role})`);
                     } else {
                         GeoToast.error('Login failed to return token');
@@ -832,6 +803,35 @@ Object.assign(BoreliaApp.prototype, {
                 }
             }
         });
+    }
+,
+
+    async logout() {
+        const access = this.authToken;
+        const refresh = this.refreshToken;
+        try {
+            if (refresh && access) {
+                await this._api('/users/revoke', {
+                    method: 'POST',
+                    _authRetried: true,
+                    headers: { Authorization: `Bearer ${access}` },
+                    body: JSON.stringify({ token: refresh, reason: 'logout' }),
+                }).catch(() => {});
+            }
+            if (access) {
+                await this._api('/users/revoke', {
+                    method: 'POST',
+                    _authRetried: true,
+                    headers: { Authorization: `Bearer ${access}` },
+                    body: JSON.stringify({ token: access, reason: 'logout' }),
+                }).catch(() => {});
+            }
+        } finally {
+            this.clearAuthSession();
+            this._stopJobMonitorPolling?.();
+            if (typeof CollabManager !== 'undefined') CollabManager.destroy();
+            GeoToast.info('Signed out');
+        }
     }
 ,
 
@@ -868,14 +868,8 @@ Object.assign(BoreliaApp.prototype, {
                 include_curve_summary: includeCurves ? 'true' : 'false',
                 include_qc: includeQc ? 'true' : 'false',
             });
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/report-pdf?${qs.toString()}`, { headers: this._authHeaders() });
-            if (!resp.ok) throw new Error('HTTP ' + resp.status);
-            const blob = await resp.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url; a.download = (this.currentWell.name || 'well') + '_report.pdf';
-            document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            const blob = await this._apiBlob(`/wells/${this.currentWell.id}/report-pdf?${qs.toString()}`);
+            downloadBlob(blob, (this.currentWell.name || 'well') + '_report.pdf');
             this._showOpenDownloadsCTA('PDF downloaded');
         } catch(e) { GeoToast.error('PDF failed: ' + e.message); }
     }
@@ -956,30 +950,19 @@ Object.assign(BoreliaApp.prototype, {
         if (wells.length === 0) { GeoToast.warn('No wells to export'); return; }
         GeoToast.info('Exporting ' + wells.length + ' wells...');
         try {
-            // Use the first project
-            const projects = await this._api('/projects/');
-            if (!projects.length) { GeoToast.warn('No project found'); return; }
-            const pid = projects[0].id;
-            const resp = await fetch(`/api/projects/${pid}/tops-export`, { headers: this._authHeaders() });
-            if (!resp.ok) throw new Error('HTTP ' + resp.status);
-            const blob = await resp.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url; a.download = 'all_wells_export.csv';
-            document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            let pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+            if (!pid) {
+                const projects = await this._api('/projects/');
+                if (!projects.length) { GeoToast.warn('No project found'); return; }
+                pid = projects[0].id;
+            }
+            const blob = await this._apiBlob(`/projects/${pid}/tops-export`);
+            downloadBlob(blob, 'all_wells_export.csv');
             // Also export each well LAS
             for (const w of wells) {
                 try {
-                    const lasResp = await fetch(`/api/wells/${w.id}/export-las`, { headers: this._authHeaders() });
-                    if (lasResp.ok) {
-                        const lasBlob = await lasResp.blob();
-                        const lasUrl = URL.createObjectURL(lasBlob);
-                        const la = document.createElement('a');
-                        la.href = lasUrl; la.download = `${w.name}.las`;
-                        document.body.appendChild(la); la.click(); document.body.removeChild(la);
-                        URL.revokeObjectURL(lasUrl);
-                    }
+                    const lasBlob = await this._apiBlob(`/wells/${w.id}/export-las`);
+                    downloadBlob(lasBlob, `${w.name}.las`);
                 } catch(e) {}
             }
             this._showOpenDownloadsCTA('Batch export complete: ' + wells.length + ' wells');
@@ -989,11 +972,13 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
-    toggleTheme() {
-        this._currentTheme = this._currentTheme === 'dark' ? 'light' : 'dark';
-        document.documentElement.setAttribute('data-theme', this._currentTheme);
-        localStorage.setItem('borelia_theme', this._currentTheme);
-        if (this._currentTheme === 'light') {
+    applyTheme(theme = 'dark', { notify = false } = {}) {
+        const normalized = theme === 'light' ? 'light' : 'dark';
+        this._currentTheme = normalized;
+        document.documentElement.setAttribute('data-theme', normalized);
+        localStorage.setItem('borelia_theme', normalized);
+        const isLight = normalized === 'light';
+        if (isLight) {
             document.documentElement.style.setProperty('--bg-primary', '#ffffff');
             document.documentElement.style.setProperty('--bg-secondary', '#f6f8fa');
             document.documentElement.style.setProperty('--bg-tertiary', '#eaeef2');
@@ -1012,9 +997,12 @@ Object.assign(BoreliaApp.prototype, {
             document.body.style.background = '';
             document.body.style.color = '';
         }
-        // Update renderer colors
+        const btn = document.getElementById('btnThemeToggle');
+        if (btn) {
+            btn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+            btn.title = isLight ? 'Switch to Dark Theme' : 'Switch to Light Theme';
+        }
         if (this.renderer) {
-            const isLight = this._currentTheme === 'light';
             this.renderer.colors.bg = isLight ? '#ffffff' : '#0d1117';
             this.renderer.colors.headerBg = isLight ? '#f6f8fa' : '#161b22';
             this.renderer.colors.trackBorder = isLight ? '#d0d7de' : '#30363d';
@@ -1022,9 +1010,14 @@ Object.assign(BoreliaApp.prototype, {
             this.renderer.colors.depthText = isLight ? '#656d76' : '#8b949e';
             this.renderer.colors.gridLine = isLight ? '#eaeef2' : '#1a1f25';
             this.renderer.colors.cursorLine = isLight ? '#0969da' : '#58a6ff';
-            this.renderer.requestRender();
+            this.renderer.render();
         }
-        GeoToast.info('Theme: ' + this._currentTheme);
+        if (notify) GeoToast.info('Theme: ' + normalized);
+    }
+,
+
+    toggleTheme() {
+        this.applyTheme(this._currentTheme === 'dark' ? 'light' : 'dark', { notify: true });
     }
 ,
 
@@ -1032,11 +1025,7 @@ Object.assign(BoreliaApp.prototype, {
         if (!this.renderer) { GeoToast.warn('Load a well first'); return; }
         const svg = this.renderer.exportSVG();
         const blob = new Blob([svg], {type: 'image/svg+xml'});
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url; a.download = (this.currentWell?.name || 'log') + '_export.svg';
-        document.body.appendChild(a); a.click(); document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadBlob(blob, (this.currentWell?.name || 'log') + '_export.svg');
         GeoToast.success('SVG exported');
     }
 ,
@@ -1047,12 +1036,7 @@ Object.assign(BoreliaApp.prototype, {
             GeoLoading.show('Preparing client bundle...');
             const wid = this.currentWell.id;
             const blob = await this._apiBlob(`/wells/${wid}/export-bundle`);
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `${this.currentWell.name || 'well'}_bundle.zip`;
-            a.click();
-            URL.revokeObjectURL(url);
+            downloadBlob(blob, `${this.currentWell.name || 'well'}_bundle.zip`);
             GeoToast.info('Bundle downloaded');
         } catch (e) {
             GeoToast.error('Bundle export failed: ' + (e.message || e));

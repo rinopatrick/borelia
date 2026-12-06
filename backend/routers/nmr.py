@@ -160,7 +160,8 @@ def invert_nmr_async(wid: int, data: dict):
         raise HTTPException(400, "te_ms must be numeric")
     if any(v <= 0 for v in te):
         raise HTTPException(400, "TE values must be positive")
-    bins = [float(v) for v in _bins(data, int(data.get("n_bins", 24) or 24))]
+    n_bins = max(8, min(int(data.get("n_bins", 24) or 24), 128))
+    bins = [float(v) for v in _bins(data, n_bins)]
     cutoff = float(data.get("cutoff_ms", DEFAULT_CUTOFF_MS) or DEFAULT_CUTOFF_MS)
     lam = float(data.get("lambda_value", data.get("lambda", 0.1)) or 0.1)
 

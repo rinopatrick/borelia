@@ -64,7 +64,7 @@ def test_calibration_rejects_bad_reference():
 
 def test_calibration_endpoint_fits_and_saves(make_well):
     from fastapi.testclient import TestClient
-    from backend.main import SessionLocal, app
+    from backend.main import app
     import csv
     import numpy as np
     tclient = TestClient(app)

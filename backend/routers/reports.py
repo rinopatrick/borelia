@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 try:
     from acl import require_well_access
     from database import get_db
-    from models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, RockType, SourceRockAnalysis, Zone
+    from http_utils import csv_safe_cell, sanitize_filename
+    from models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, SourceRockAnalysis, Zone
     from decline import compute_eur, fit_best
     from rock_typing import classify_plug
     # Private name on purpose: reports reuses the QC engine rather than
@@ -13,7 +14,8 @@ try:
 except ImportError:
     from backend.acl import require_well_access
     from backend.database import get_db
-    from backend.models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, RockType, SourceRockAnalysis, Zone
+    from backend.http_utils import csv_safe_cell, sanitize_filename
+    from backend.models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, SourceRockAnalysis, Zone
     from backend.decline import compute_eur, fit_best
     from backend.rock_typing import classify_plug
     from backend.routers.qc import _run_advanced_qc
@@ -22,6 +24,7 @@ import datetime
 import io
 import csv
 import json
+from xml.sax.saxutils import escape as _xml_escape
 import numpy as np
 
 from reportlab.lib import colors
@@ -196,16 +199,16 @@ def zonation_report(wid: int, request: Request, db: Session = Depends(get_db)):
 
     # Header section
     writer.writerow(["# ZONATION REPORT"])
-    writer.writerow(["# Well", well.name])
-    writer.writerow(["# UWI", well.uwi or ""])
-    writer.writerow(["# Operator", well.operator or ""])
-    writer.writerow(["# Field", well.field_name or ""])
+    writer.writerow(["# Well", csv_safe_cell(well.name)])
+    writer.writerow(["# UWI", csv_safe_cell(well.uwi or "")])
+    writer.writerow(["# Operator", csv_safe_cell(well.operator or "")])
+    writer.writerow(["# Field", csv_safe_cell(well.field_name or "")])
     writer.writerow(["# Generated", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")])
     writer.writerow([])
     writer.writerow(["# CUTOFFS"])
-    writer.writerow(["# Vsh_max", cutoffs.get("vsh", "")])
-    writer.writerow(["# PHIE_min", cutoffs.get("phie", "")])
-    writer.writerow(["# Sw_max", cutoffs.get("sw", "")])
+    writer.writerow(["# Vsh_max", csv_safe_cell(cutoffs.get("vsh", ""))])
+    writer.writerow(["# PHIE_min", csv_safe_cell(cutoffs.get("phie", ""))])
+    writer.writerow(["# Sw_max", csv_safe_cell(cutoffs.get("sw", ""))])
     writer.writerow([])
 
     # Summary
@@ -230,7 +233,7 @@ def zonation_report(wid: int, request: Request, db: Session = Depends(get_db)):
     writer.writerow(headers)
     for z in zones:
         writer.writerow([
-            z.get("name", ""),
+            csv_safe_cell(z.get("name", "")),
             f"{z.get('top_depth', 0):.1f}",
             f"{z.get('bottom_depth', 0):.1f}",
             f"{z.get('gross_ft', 0):.1f}",
@@ -250,7 +253,7 @@ def zonation_report(wid: int, request: Request, db: Session = Depends(get_db)):
 
     csv_text = out.getvalue()
     out.close()
-    fname = f"{well.name or 'well'}_zonation_report.csv"
+    fname = sanitize_filename(f"{well.name or 'well'}_zonation_report.csv", default="zonation_report.csv")
     headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(iter([csv_text]), media_type="text/csv", headers=headers)
 
@@ -295,6 +298,9 @@ def generate_petrophysical_report_pdf(
     def _safe_text(v, default="-"):
         return str(v) if v not in (None, "") else default
 
+    def _safe_xml(v, default="-"):
+        return _xml_escape(_safe_text(v, default))
+
     # Build PDF
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -335,10 +341,10 @@ def generate_petrophysical_report_pdf(
         [
             Paragraph("<b>COMPANY LOGO</b><br/><font size='8'>[Placeholder]</font>", body_style),
             Paragraph(
-                f"<b>{_safe_text(well.operator, 'Borelia')}</b><br/>"
+                f"<b>{_safe_xml(well.operator, 'Borelia')}</b><br/>"
                 f"<font size='14'><b>Petrophysical Report</b></font><br/>"
                 f"Date: {report_date}<br/>"
-                f"Well: <b>{_safe_text(well.name)}</b>",
+                f"Well: <b>{_safe_xml(well.name)}</b>",
                 body_style,
             ),
         ]
@@ -560,8 +566,7 @@ def generate_petrophysical_report_pdf(
     doc.build(elements, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
     buffer.seek(0)
 
-    safe_name = (well.name or "well").replace("/", "_").replace("\\", "_").replace(" ", "_")
-    fname = f"{safe_name}_petrophysical_report.pdf"
+    fname = sanitize_filename(f"{well.name or 'well'}_petrophysical_report.pdf", default="petrophysical_report.pdf")
     headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(buffer, media_type="application/pdf", headers=headers)
 
@@ -632,8 +637,13 @@ def rock_source_report(wid: int, request: Request, db: Session = Depends(get_db)
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=14 * mm)
     elements = [
-        Paragraph(f"Rock Type & Source Rock Report — {well.name}", styles["Title"]),
-        Paragraph(f"UWI: {well.uwi or '—'} | Field: {well.field_name or '—'} | Operator: {well.operator or '—'}", body_style),
+        Paragraph(f"Rock Type & Source Rock Report — {_xml_escape(str(well.name or 'well'))}", styles["Title"]),
+        Paragraph(
+            f"UWI: {_xml_escape(str(well.uwi or '—'))} | "
+            f"Field: {_xml_escape(str(well.field_name or '—'))} | "
+            f"Operator: {_xml_escape(str(well.operator or '—'))}",
+            body_style,
+        ),
         Paragraph(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}", body_style),
         Spacer(1, 8),
         Paragraph("1. Rock typing (Winland R35 / FZI)", section_style),
@@ -660,7 +670,7 @@ def rock_source_report(wid: int, request: Request, db: Session = Depends(get_db)
     )
     if analysis is not None:
         elements.append(Paragraph(
-            f"Method: {analysis.method} | porosity: {analysis.porosity_mode or '—'} | "
+            f"Method: {_xml_escape(str(analysis.method))} | porosity: {_xml_escape(str(analysis.porosity_mode or '—'))} | "
             f"LOM: {_fmt(analysis.lom, 2)} | TOC base: {_fmt(analysis.toc_base, 2)} | "
             f"Rt base: {_fmt(analysis.rt_base, 4)} | porosity base: {_fmt(analysis.porosity_base, 4)}",
             body_style,
@@ -708,7 +718,7 @@ def rock_source_report(wid: int, request: Request, db: Session = Depends(get_db)
     ])
     doc.build(elements)
     buf.seek(0)
-    fname = f"{well.name or 'well'}_rock_source_report.pdf"
+    fname = sanitize_filename(f"{well.name or 'well'}_rock_source_report.pdf", default="rock_source_report.pdf")
     return StreamingResponse(iter([buf.getvalue()]), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
@@ -738,10 +748,10 @@ def _pdf_table(rows, widths, header=False):
 
 
 def _custom_header(elements, well, title, styles, body_style):
-    elements.append(Paragraph(title or "Borelia Well Report", styles["Title"]))
+    elements.append(Paragraph(_xml_escape(str(title or "Borelia Well Report")), styles["Title"]))
     elements.append(Paragraph(
-        f"Well: {well.name or '—'} | UWI: {well.uwi or '—'} | "
-        f"Field: {well.field_name or '—'} | Operator: {well.operator or '—'}",
+        f"Well: {_xml_escape(str(well.name or '—'))} | UWI: {_xml_escape(str(well.uwi or '—'))} | "
+        f"Field: {_xml_escape(str(well.field_name or '—'))} | Operator: {_xml_escape(str(well.operator or '—'))}",
         body_style,
     ))
     elements.append(Paragraph(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}", body_style))
@@ -793,7 +803,7 @@ def _custom_rock_source(elements, db, wid, styles, body_style):
     )
     if analysis:
         elements.append(Paragraph(
-            f"TOC method: {analysis.method} | mode: {analysis.porosity_mode or '—'} | "
+            f"TOC method: {_xml_escape(str(analysis.method))} | mode: {_xml_escape(str(analysis.porosity_mode or '—'))} | "
             f"LOM: {analysis.lom if analysis.lom is not None else '—'} | "
             f"TOC base: {analysis.toc_base if analysis.toc_base is not None else '—'}",
             body_style,
@@ -847,7 +857,7 @@ def _custom_qc(elements, db, wid, styles, body_style):
     try:
         qc = _run_advanced_qc(wid, db)
     except Exception as exc:
-        elements.append(Paragraph(f"QC unavailable: {exc}", body_style))
+        elements.append(Paragraph(f"QC unavailable: {_xml_escape(type(exc).__name__)}", body_style))
         return
     summary = qc.get("summary", {})
     rows = [
@@ -916,5 +926,5 @@ def custom_report(wid: int, data: dict, request: Request, db: Session = Depends(
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=14 * mm)
     doc.build(elements)
     buf.seek(0)
-    fname = f"{well.name or 'well'}_custom_report.pdf"
+    fname = sanitize_filename(f"{well.name or 'well'}_custom_report.pdf", default="custom_report.pdf")
     return StreamingResponse(iter([buf.getvalue()]), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})

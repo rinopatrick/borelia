@@ -33,7 +33,7 @@ def fit_hyperbolic(t, q):
     qi0 = float(np.max(q))
     best = None
     b_grid = np.linspace(0.0, 1.0, 41)
-    di_grid = np.linspace(1e-4, 2.0, 200)
+    di_grid = np.geomspace(1e-5, 2.0, 260)
     for b in b_grid:
         if b <= 1e-9:
             # b -> 0 is the exponential limit; the exponential fitter covers

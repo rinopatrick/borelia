@@ -5,7 +5,6 @@ data median, not in another county.
 
 from __future__ import annotations
 
-import pytest
 
 
 def _load():

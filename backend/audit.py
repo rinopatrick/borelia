@@ -17,6 +17,7 @@ evidence bundles this service exports.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
 import json
@@ -26,15 +27,17 @@ from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 try:
-    from database import engine
+    from database import SessionLocal, engine
     from models import AuditLog
+    from timeutils import utcnow
     from validation import canonical_json
 except ImportError:
-    from backend.database import engine
+    from backend.database import SessionLocal, engine
     from backend.models import AuditLog
+    from backend.timeutils import utcnow
     from backend.validation import canonical_json
 
 try:
@@ -59,7 +62,20 @@ _CHAIN_LOCK = Lock()
 AUDIT_LOCK_FILE = os.path.join(ARTIFACT_DIR, "audit.lock")
 
 
-def _canonical_payload(
+def _trunc(val: Optional[str], limit: int) -> str:
+    s = "" if val is None else str(val)
+    return s[:limit] if len(s) > limit else s
+
+
+def _format_audit_ts(ts: Optional[datetime.datetime]) -> str:
+    if ts is None:
+        return ""
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return ts.isoformat(timespec="microseconds")
+
+
+def _canonical_payload_v1(
     *,
     request_id: str,
     subject: str,
@@ -72,7 +88,41 @@ def _canonical_payload(
     well_id: Optional[int],
     project_id: Optional[int],
 ) -> str:
-    """The exact bytes the chain hash is computed over.
+    """Legacy v1 canonical payload retained for verifying older audit rows."""
+    return json.dumps({
+        "request_id": request_id,
+        "subject": subject,
+        "role": role,
+        "method": (method or "").upper(),
+        "path": path,
+        "status": int(status_code),
+        "payload_hash": payload_hash,
+        "prev_hash": prev_hash,
+        "well_id": well_id,
+        "project_id": project_id,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _canonical_payload(
+    *,
+    request_id: str,
+    subject: str,
+    role: str,
+    method: str,
+    path: str,
+    status_code: int,
+    payload_hash: str,
+    prev_hash: str,
+    well_id: Optional[int],
+    project_id: Optional[int],
+    action: str = "",
+    entity_type: str = "",
+    entity_id: Optional[int] = None,
+    details: str = "",
+    user_label: str = "local",
+    created_at: str = "",
+) -> str:
+    """The exact bytes the v2 chain hash is computed over.
 
     `compute_audit_chain_report` rebuilds this same object when verifying, so the
     field set and the JSON options must match it exactly.
@@ -88,6 +138,12 @@ def _canonical_payload(
         "prev_hash": prev_hash,
         "well_id": well_id,
         "project_id": project_id,
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "details": details,
+        "user_label": user_label,
+        "created_at": created_at,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -112,57 +168,94 @@ def append_audit_entry(
     """Append one chained entry and return its entry_hash.
 
     The only writer of `audit_log`. Reads the previous entry's hash and inserts
-    under a lock, so the chain cannot fork.
+    inside an isolated session under a lock, so the chain cannot fork.
     """
-    def _append_locked() -> str:
-        previous = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
+    action_s = _trunc(action, 100)
+    entity_type_s = _trunc(entity_type, 50)
+    details_s = "" if details is None else str(details)
+    user_label_s = "local"
+    request_id_s = _trunc(request_id, 64)
+    subject_s = _trunc(subject, 120)
+    role_s = _trunc(role or "viewer", 50)
+    path_s = _trunc(path, 255)
+    method_s = _trunc((method or "").upper(), 10)
+    payload_hash_s = _trunc(payload_hash, 64)
+    ts = utcnow()
+    created_at_s = _format_audit_ts(ts)
+
+    bind = db.get_bind() if db is not None else engine
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", engine.dialect.name)
+
+    def _append_with_session(session: Session) -> str:
+        previous = session.query(AuditLog).order_by(AuditLog.id.desc()).first()
         prev_hash = (getattr(previous, "entry_hash", "") or "") if previous else ""
 
         canonical = _canonical_payload(
-            request_id=request_id or "",
-            subject=subject or "",
-            role=role or "viewer",
-            method=method or "",
-            path=path or "",
+            request_id=request_id_s,
+            subject=subject_s,
+            role=role_s,
+            method=method_s,
+            path=path_s,
             status_code=status_code if status_code is not None else 0,
-            payload_hash=payload_hash or "",
+            payload_hash=payload_hash_s,
             prev_hash=prev_hash,
             well_id=well_id,
             project_id=project_id,
+            action=action_s,
+            entity_type=entity_type_s,
+            entity_id=entity_id,
+            details=details_s,
+            user_label=user_label_s,
+            created_at=created_at_s,
         )
         entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-        db.add(AuditLog(
+        session.add(AuditLog(
             project_id=project_id,
             well_id=well_id,
-            action=action,
-            entity_type=entity_type,
+            action=action_s,
+            entity_type=entity_type_s,
             entity_id=entity_id,
-            details=details,
-            user_label="local",
-            request_id=request_id or "",
-            auth_subject=subject or "",
-            auth_role=role or "viewer",
-            route_path=path or "",
-            method=method or "",
+            details=details_s,
+            user_label=user_label_s,
+            request_id=request_id_s,
+            auth_subject=subject_s,
+            auth_role=role_s,
+            route_path=path_s,
+            method=method_s,
             status_code=status_code,
-            payload_hash=payload_hash or "",
+            payload_hash=payload_hash_s,
             prev_hash=prev_hash,
             entry_hash=entry_hash,
+            created_at=ts,
         ))
         if commit:
-            db.commit()
+            session.commit()
         return entry_hash
 
-    if engine.dialect.name == "postgresql":
+    def _run_locked() -> str:
+        if commit:
+            session = (
+                SessionLocal()
+                if (db is None or bind is engine)
+                else sessionmaker(autocommit=False, autoflush=False, bind=bind)()
+            )
+            try:
+                if dialect_name == "postgresql":
+                    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x424F52454C494102})
+                return _append_with_session(session)
+            finally:
+                session.close()
+        if dialect_name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x424F52454C494102})
+        return _append_with_session(db)
+
+    if dialect_name == "postgresql":
         with _CHAIN_LOCK:
-            # Postgres transaction-scoped advisory lock serialises the chain
-            # across every instance, not just this host.
-            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x47454F4C})
-            return _append_locked()
+            return _run_locked()
 
     with _CHAIN_LOCK, interprocess_lock(AUDIT_LOCK_FILE):
-        return _append_locked()
+        return _run_locked()
 
 def log_audit(db: Session, action: str, entity_type: str = "", entity_id: int = None,
               well_id: int = None, project_id: int = None, details: str = ""):
@@ -185,34 +278,77 @@ def log_audit(db: Session, action: str, entity_type: str = "", entity_id: int = 
     )
 
 
-def compute_audit_chain_report(limit: int, db: Session):
-    rows = db.query(AuditLog).order_by(AuditLog.id.asc()).limit(min(max(limit, 1), 10000)).all()
+def compute_audit_chain_report(limit: Optional[int], db: Session, chunk_size: int = 2000):
+    max_rows = None if (limit is None or int(limit) <= 0) else int(limit)
+    step = max(1, int(chunk_size or 2000))
     issues = []
     verified = 0
     prev_hash = ""
+    last_id = 0
 
-    for r in rows:
-        canonical = json.dumps({
-            "request_id": r.request_id or "",
-            "subject": r.auth_subject or "",
-            "role": r.auth_role or "viewer",
-            "method": (r.method or "").upper(),
-            "path": r.route_path or "",
-            "status": int(r.status_code) if r.status_code is not None else 0,
-            "payload_hash": r.payload_hash or "",
-            "prev_hash": r.prev_hash or "",
-            "well_id": r.well_id,
-            "project_id": r.project_id,
-        }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    while True:
+        remaining = None if max_rows is None else (max_rows - verified)
+        if remaining is not None and remaining <= 0:
+            break
+        batch_limit = step if remaining is None else min(step, remaining)
+        rows = (
+            db.query(AuditLog)
+            .filter(AuditLog.id > last_id)
+            .order_by(AuditLog.id.asc())
+            .limit(batch_limit)
+            .all()
+        )
+        if not rows:
+            break
 
-        if (r.prev_hash or "") != prev_hash:
-            issues.append({"id": r.id, "type": "prev_hash_mismatch", "expected": prev_hash, "actual": r.prev_hash or ""})
-        if (r.entry_hash or "") != recomputed:
-            issues.append({"id": r.id, "type": "entry_hash_mismatch", "expected": recomputed, "actual": r.entry_hash or ""})
+        for r in rows:
+            last_id = r.id
+            status_val = int(r.status_code) if r.status_code is not None else 0
+            canonical_v2 = _canonical_payload(
+                request_id=r.request_id or "",
+                subject=r.auth_subject or "",
+                role=r.auth_role or "viewer",
+                method=r.method or "",
+                path=r.route_path or "",
+                status_code=status_val,
+                payload_hash=r.payload_hash or "",
+                prev_hash=r.prev_hash or "",
+                well_id=r.well_id,
+                project_id=r.project_id,
+                action=r.action or "",
+                entity_type=r.entity_type or "",
+                entity_id=r.entity_id,
+                details=r.details or "",
+                user_label=r.user_label or "local",
+                created_at=_format_audit_ts(r.created_at),
+            )
+            recomputed_v2 = hashlib.sha256(canonical_v2.encode("utf-8")).hexdigest()
+            canonical_v1 = _canonical_payload_v1(
+                request_id=r.request_id or "",
+                subject=r.auth_subject or "",
+                role=r.auth_role or "viewer",
+                method=r.method or "",
+                path=r.route_path or "",
+                status_code=status_val,
+                payload_hash=r.payload_hash or "",
+                prev_hash=r.prev_hash or "",
+                well_id=r.well_id,
+                project_id=r.project_id,
+            )
+            recomputed_v1 = hashlib.sha256(canonical_v1.encode("utf-8")).hexdigest()
 
-        prev_hash = r.entry_hash or ""
-        verified += 1
+            actual_prev = (r.prev_hash or "").lower()
+            actual_entry = (r.entry_hash or "").lower()
+            if actual_prev != prev_hash.lower():
+                issues.append({"id": r.id, "type": "prev_hash_mismatch", "expected": prev_hash, "actual": r.prev_hash or ""})
+            if actual_entry not in {recomputed_v2, recomputed_v1}:
+                issues.append({"id": r.id, "type": "entry_hash_mismatch", "expected": recomputed_v2, "actual": r.entry_hash or ""})
+
+            prev_hash = r.entry_hash or ""
+            verified += 1
+
+        if len(rows) < batch_limit:
+            break
 
     return {
         "ok": len(issues) == 0,
@@ -296,7 +432,7 @@ def verify_audit_export_signature_payload(payload_obj: dict, signature: str, kid
         }
 
     expected = hmac.new(key_raw.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-    ok = hmac.compare_digest(expected, signature)
+    ok = hmac.compare_digest(expected, signature.lower())
 
     return {
         "ok": ok,

@@ -57,8 +57,7 @@ def _index(row: SeismicLine) -> dict:
                 return json.load(handle)
         except (OSError, json.JSONDecodeError):
             pass
-    with open(row.file_path, "rb") as handle:
-        return index_segy(handle.read())
+    return index_segy(row.file_path)
 
 
 @router.post("/{wid}/seismic-ties", status_code=201)
@@ -83,8 +82,6 @@ def create_seismic_tie(wid: int, data: dict, request: Request, db: Session = Dep
         raise HTTPException(400, str(exc))
     trace_delay_ms = 0.0
     try:
-        with open(line.file_path, "rb") as handle:
-            content = handle.read()
         index = _index(line)
         positions = [
             position
@@ -98,11 +95,13 @@ def create_seismic_tie(wid: int, data: dict, request: Request, db: Session = Dep
         delays = index.get("trace_delays") or []
         if delays:
             trace_delay_ms = float(delays[positions[0]])
-        traces = read_indexed_traces(content, index, positions)
+        traces = read_indexed_traces(line.file_path, index, positions)
         seismic = np.mean(traces, axis=0)
     except HTTPException:
         raise
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except OSError:
+        raise HTTPException(500, "could not read seismic trace file")
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(500, f"could not read seismic trace: {exc}")
 
     try:

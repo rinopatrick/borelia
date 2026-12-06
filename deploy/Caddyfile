@@ -1,8 +1,5 @@
 # Borelia production reverse proxy. Replace borelia.example.com with the
 # real hostname. Caddy obtains and renews the certificate automatically.
-{
-	auto_https off
-}
 
 borelia.example.com {
 	tls {
@@ -15,9 +12,8 @@ borelia.example.com {
 	}
 
 	reverse_proxy borelia:8000 {
-		# Preserve client address for rate limiting (needs BORELIA_TRUST_PROXY=true).
-		header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-		header_up X-Forwarded-Proto {scheme}
+		# Caddy sets X-Forwarded-For and X-Forwarded-Proto automatically; never
+		# blindly forward an untrusted incoming X-Forwarded-For header.
 		header_up Host {host}
 
 		health_uri /api/health

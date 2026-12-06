@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>GeoLog · Well analysis</title>
+  <title>Borelia · Well analysis</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geologica:wght@350;400;500;600;650&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -322,11 +322,11 @@
   </style>
 </head>
 <body>
-  <div class="app" data-od-id="geolog-app-shell">
+  <div class="app" data-od-id="borelia-app-shell">
     <header class="topbar" data-od-id="global-header">
-      <div class="brand" aria-label="GeoLog">
+      <div class="brand" aria-label="Borelia">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><path d="M2 12.8 5.1 4l2.8 6.2 2-4.1 4.1 6.7H2Z" stroke="#d4a853" stroke-width="1.1"/><path d="M3 13.8h10" stroke="#9aa8b8" stroke-width=".8"/></svg></span>
-        <span class="brand-name">GeoLog</span><span class="brand-tag">WELL ANALYSIS</span>
+        <span class="brand-name">Borelia</span><span class="brand-tag">WELL ANALYSIS</span>
       </div>
       <div class="well-context"><strong>Well 14/20b-A17</strong><span class="context-path">North Sea / Brent Group</span><span class="badge info">ACTIVE WELL</span></div>
       <div class="header-right">
@@ -568,7 +568,7 @@
         <input id="imageFile" type="file" accept=".dlis,.lis,image/*" hidden aria-label="Choose an image log file" data-od-id="image-file-input">
       </section>
     </main>
-    <footer class="statusbar" data-od-id="global-statusbar"><span class="status-live">Connected</span><span>Well 14/20b-A17</span><span>Depth reference: MD</span><div class="status-right"><span>Metric units</span><span>Autosaved 14:32</span><span>GeoLog 4.8.2</span></div></footer>
+    <footer class="statusbar" data-od-id="global-statusbar"><span class="status-live">Connected</span><span>Well 14/20b-A17</span><span>Depth reference: MD</span><div class="status-right"><span>Metric units</span><span>Autosaved 14:32</span><span>Borelia 4.8.2</span></div></footer>
   </div>
   <script>
     (() => {
@@ -582,7 +582,7 @@
           if (active && focusTab) tab.focus();
         });
         views.forEach(view => { const active = view.dataset.viewPanel === name; view.classList.toggle('active', active); view.hidden = !active; });
-        try { localStorage.setItem('geolog-active-view', name); } catch (_) {}
+        try { localStorage.setItem('borelia-active-view', name); } catch (_) {}
       };
       tabs.forEach((tab, index) => {
         tab.addEventListener('click', () => activateView(tab.dataset.view));
@@ -593,7 +593,7 @@
           activateView(tabs[next].dataset.view, true);
         });
       });
-      try { const remembered = localStorage.getItem('geolog-active-view'); if (views.some(v => v.dataset.viewPanel === remembered)) activateView(remembered); } catch (_) {}
+      try { const remembered = localStorage.getItem('borelia-active-view'); if (views.some(v => v.dataset.viewPanel === remembered)) activateView(remembered); } catch (_) {}
 
       const plugRows = [...document.querySelectorAll('.plug-row')];
       const updatePlug = row => {

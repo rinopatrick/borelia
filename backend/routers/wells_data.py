@@ -10,45 +10,15 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
-import datetime
-import io
 import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
-    from timeutils import utcnow
-except ImportError:
-    from backend.timeutils import utcnow
-
-try:
-    from curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
-    from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from las_parser import LASParser
-    from semantics import apply_run_semantics
-    from uploads import read_upload
+    from database import get_db
+    from deps import get_well_log_run
     from models import (
         Annotation,
         CompletionData,
@@ -58,56 +28,21 @@ try:
         DSTTest,
         FormationTop,
         LogRun,
-        PetroParams,
         ProductionData,
-        Project,
         RFTPoint,
         Well,
         Zone,
     )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
     from validation import (
         optional_float,
         optional_str,
-        pick_typed,
         require_float,
-        require_int,
         require_str,
     )
 except ImportError:
-    from backend.curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
-    from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from backend.las_parser import LASParser
-    from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
+    from backend.database import get_db
+    from backend.deps import get_well_log_run
     from backend.models import (
-        WellMember,
         Annotation,
         CompletionData,
         CurveAlias,
@@ -116,63 +51,37 @@ except ImportError:
         DSTTest,
         FormationTop,
         LogRun,
-        PetroParams,
         ProductionData,
-        Project,
         RFTPoint,
         Well,
         Zone,
     )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
     from backend.validation import (
         optional_float,
         optional_str,
-        pick_typed,
         require_float,
-        require_int,
         require_str,
     )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
 
 try:
     from anomaly import detect_anomalies
     from production_economics import evaluate as evaluate_production_economics
     from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin,
+        COMPLETION_COMPONENT_TYPES,
+        _compute_eur,
+        _fit_exponential_decline,
+        _fit_hyperbolic_decline,
+        _parse_iso_date,
     )
 except ImportError:
     from backend.anomaly import detect_anomalies
     from backend.production_economics import evaluate as evaluate_production_economics
     from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin,
+        COMPLETION_COMPONENT_TYPES,
+        _compute_eur,
+        _fit_exponential_decline,
+        _fit_hyperbolic_decline,
+        _parse_iso_date,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
@@ -664,7 +573,7 @@ def production_economics(wid: int, data: dict, db: Session = Depends(get_db)):
             [q for _, q in valid],
             data or {},
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
     return {"well_id": wid, **result}
 
@@ -702,7 +611,7 @@ def production_anomalies(wid: int, data: dict, db: Session = Depends(get_db)):
             threshold_pct=threshold,
             seed=seed,
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
     return {"well_id": wid, **result}
 
@@ -744,19 +653,22 @@ def splice_curves(wid: int, data: dict, db: Session = Depends(get_db)):
     if not source_runs or not intervals:
         raise HTTPException(400, "Need source_runs and intervals")
 
-    # Load all source data
+    # Load all source data strictly scoped to `wid`
     run_data = {}
     for lr_id in source_runs:
-        lr = db.query(LogRun).filter(LogRun.id == lr_id).first()
-        if not lr:
-            continue
-        cd = db.query(CurveData).filter(CurveData.log_run_id == lr_id, CurveData.mnemonic == mnemonic).first()
+        lr = get_well_log_run(db, wid, lr_id)
+        cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == mnemonic).first()
         if cd:
-            dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr_id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
+            dept_cd = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic.in_(["DEPT", "DEPTH"])).first()
             if dept_cd:
                 depth = np.frombuffer(dept_cd.data_binary, dtype=np.float64)
                 values = np.frombuffer(cd.data_binary, dtype=np.float64)
-                run_data[lr_id] = {"depth": depth, "values": values, "step": lr.step or 0.5}
+                run_data[lr.id] = {"depth": depth, "values": values, "step": lr.step or 0.5}
+
+    for interval in intervals:
+        src_id = interval.get("source_lr_id")
+        if src_id is not None:
+            get_well_log_run(db, wid, src_id)
 
     if not run_data:
         raise HTTPException(400, f"No data found for mnemonic {mnemonic}")
@@ -889,8 +801,28 @@ def save_trajectory(wid: int, data: dict, db: Session = Depends(get_db)):
             azi = float(p["azi"])  # degrees
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, f"points[{i}] requires numeric md, inc and azi")
+        if not (np.isfinite(md) and np.isfinite(inc) and np.isfinite(azi)):
+            raise HTTPException(400, f"points[{i}] md, inc and azi must be finite numbers")
 
-        if i > 0:
+        if i == 0 and p.get("tvd") is not None:
+            try:
+                tie_tvd = float(p["tvd"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"points[{i}] tvd must be numeric")
+            if not np.isfinite(tie_tvd):
+                raise HTTPException(400, f"points[{i}] tvd must be finite")
+            tvd_total = tie_tvd
+            if p.get("northing") is not None:
+                try:
+                    north_total = float(p["northing"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"points[{i}] northing must be numeric")
+            if p.get("easting") is not None:
+                try:
+                    east_total = float(p["easting"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"points[{i}] easting must be numeric")
+        elif i > 0 or md > 0.0:
             dmd = md - prev_md
             inc1_rad = np.radians(prev_inc)
             inc2_rad = np.radians(inc)
@@ -985,7 +917,7 @@ def get_data_table(
     idx = np.where(mask)[0]
     total_points = int(len(idx))
 
-    limit = max(1, int(limit or 500))
+    limit = max(1, min(int(limit or 500), 5000))
     if len(idx) > limit:
         step = int(np.ceil(len(idx) / float(limit)))
         idx = idx[::step][:limit]

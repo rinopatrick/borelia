@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 try:
-    from acl import require_project_access
+    from acl import can_access_well, request_role, request_subject, require_project_access
     from database import get_db
     from models import (
         Project,
@@ -20,7 +20,7 @@ try:
         WellSeismicTie,
     )
 except ImportError:
-    from backend.acl import require_project_access
+    from backend.acl import can_access_well, request_role, request_subject, require_project_access
     from backend.database import get_db
     from backend.models import (
         Project,
@@ -51,7 +51,11 @@ def project_map(pid: int, request: Request, line_id: int | None = None, db: Sess
     if not db.query(Project.id).filter(Project.id == pid).first():
         raise HTTPException(404, "Project not found")
     require_project_access(db, request, pid)
-    wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.id.asc()).all()
+    subject = request_subject(request)
+    role = request_role(request)
+    all_wells = db.query(Well).filter(Well.project_id == pid).order_by(Well.id.asc()).all()
+    wells = [w for w in all_wells if can_access_well(db, w.id, subject, role)]
+    accessible_ids = {w.id for w in wells}
     line_query = db.query(SeismicLine).filter(SeismicLine.project_id == pid)
     if line_id is not None:
         line_query = line_query.filter(SeismicLine.id == line_id)
@@ -66,6 +70,7 @@ def project_map(pid: int, request: Request, line_id: int | None = None, db: Sess
         if line_ids
         else []
     )
+    ties = [(tie, well) for tie, well in ties if well.id in accessible_ids]
     faults = (
         db.query(SeismicFaultLink)
         .filter(SeismicFaultLink.line_id.in_(line_ids))

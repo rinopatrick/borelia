@@ -26,7 +26,9 @@ def test_simandoux_analytic_value():
 
 
 def test_indonesian_analytic_value():
-    denominator = np.sqrt(0.2 ** 2 / 0.1) + np.sqrt(0.2 / 4.0)
+    # Poupon-Leveaux (1971): 1/sqrt(Rt) = [sqrt(phi^m/(a*Rw)) + Vsh^(1 - Vsh/2)/sqrt(Rsh)] * Sw^(n/2)
+    shale_term = (0.2 ** (1.0 - 0.2 / 2.0)) / np.sqrt(4.0)
+    denominator = np.sqrt(0.2 ** 2 / 0.1) + shale_term
     expected = (1.0 / (np.sqrt(10.0) * denominator)) ** (2.0 / 2.0)
     value = saturation("indonesian", 10.0, 0.2, 0.2, a=1.0, m=2.0, n=2.0, rw=0.1, rsh=4.0)
     assert value == pytest.approx(expected)

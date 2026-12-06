@@ -67,10 +67,17 @@ def build_fault_surface(
         time_grid = np.asarray(grid, dtype=float) * float(sample_interval_ms)
     elif interpolation == "idw":
         grid = []
+        crossline_axis = np.asarray(crosslines, dtype=float)
+        point_inlines = values[:, 0]
+        point_crosslines = values[:, 1]
+        point_samples = values[:, 2]
         for inline in inlines:
-            distance = ((inline - values[:, 0]) ** 2)[:, None] + (np.asarray(crosslines)[None, :] - values[:, 1][:, None]) ** 2
+            distance = (
+                (inline - point_inlines)[None, :] ** 2
+                + (crossline_axis[:, None] - point_crosslines[None, :]) ** 2
+            )
             weights = 1.0 / (distance + 1e-9)
-            samples = (weights * values[:, 2][None, :]).sum(axis=1) / weights.sum(axis=1)
+            samples = (weights * point_samples[None, :]).sum(axis=1) / weights.sum(axis=1)
             grid.append(samples)
         time_grid = np.asarray(grid, dtype=float) * float(sample_interval_ms)
     else:

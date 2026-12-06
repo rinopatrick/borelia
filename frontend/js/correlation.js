@@ -69,7 +69,8 @@ class CrossSectionRenderer {
 
     const allDepths = (this.data?.wells || []).flatMap(w => w.depth || []).filter(Number.isFinite);
     if (!allDepths.length) return { min: 0, max: 1000 };
-    return { min: Math.min(...allDepths), max: Math.max(...allDepths) };
+    const [minD, maxD] = arrayMinMax(allDepths);
+    return { min: minD, max: maxD };
   }
 
   depthToY(depth) {
@@ -114,8 +115,7 @@ class CrossSectionRenderer {
     const finiteVals = values.filter(Number.isFinite);
     if (!finiteVals.length) return;
 
-    const vMin = Math.min(...finiteVals);
-    const vMax = Math.max(...finiteVals);
+    const [vMin, vMax] = arrayMinMax(finiteVals);
     const span = Math.max(vMax - vMin, 1e-9);
 
     ctx.save();
@@ -386,22 +386,22 @@ function _corrAuthHeaders() {
 async function fetchCrossSection(baseUrl, wellIds = [], curve = 'GR') {
   const ids = (wellIds || []).map(Number).filter(Number.isFinite);
   const qs = new URLSearchParams({ well_ids: ids.join(','), curve });
-  const r = await fetch(`${baseUrl}/api/correlation/cross-section?${qs.toString()}`, { headers: _corrAuthHeaders() });
+  const r = await window.boreliaFetch(`${baseUrl}/api/correlation/cross-section?${qs.toString()}`);
   if (!r.ok) throw new Error(`Cross-section fetch failed: ${r.status}`);
   return r.json();
 }
 
 async function fetchTieLines(baseUrl, wellAId, wellBId) {
   const qs = new URLSearchParams({ well_a_id: String(wellAId), well_b_id: String(wellBId) });
-  const r = await fetch(`${baseUrl}/api/correlation/tie-lines?${qs.toString()}`, { headers: _corrAuthHeaders() });
+  const r = await window.boreliaFetch(`${baseUrl}/api/correlation/tie-lines?${qs.toString()}`);
   if (!r.ok) throw new Error(`Tie-lines fetch failed: ${r.status}`);
   return r.json();
 }
 
 async function autoCorrelate(baseUrl, payload) {
-  const r = await fetch(`${baseUrl}/api/correlation/auto-correlate`, {
+  const r = await window.boreliaFetch(`${baseUrl}/api/correlation/auto-correlate`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ..._corrAuthHeaders() },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload || {}),
   });
   if (!r.ok) throw new Error(`Auto-correlate failed: ${r.status}`);

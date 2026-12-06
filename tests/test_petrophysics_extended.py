@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -53,7 +52,8 @@ def test_permeability_multi_models_golden_values(make_well):
 
     assert "k_coates" in res
     assert "k_timur" in res
-    assert "k_sdr" in res
+    assert res["k_sdr"] is None  # SDR requires an NMR T2 curve; never fabricate from Swirr!
+    assert res["sdr_available"] is False
     assert "k_fzi" in res
 
     k_coates = res["k_coates"][0]
