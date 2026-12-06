@@ -149,16 +149,52 @@ def test_append_audit_entry_links_to_the_previous_row():
     assert _verify()["ok"] is True
 
 
+def _drop_update_trigger(db) -> None:
+    from sqlalchemy import text as sa_text
+
+    if db.bind.dialect.name == "postgresql":
+        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update ON audit_log"))
+    else:
+        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+
+
+def _restore_update_trigger(db) -> None:
+    from sqlalchemy import text as sa_text
+
+    if db.bind.dialect.name == "postgresql":
+        db.execute(
+            sa_text(
+                """
+                CREATE TRIGGER trg_audit_log_no_update
+                BEFORE UPDATE ON audit_log
+                FOR EACH ROW EXECUTE FUNCTION borelia_audit_log_immutable()
+                """
+            )
+        )
+    else:
+        db.execute(
+            sa_text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
+                BEFORE UPDATE ON audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_log is immutable');
+                END;
+                """
+            )
+        )
+
+
 def test_tampering_is_blocked_by_the_immutability_trigger():
     """The primary defence: an UPDATE on audit_log is refused outright."""
     import pytest as _pytest
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import DBAPIError
 
     db = SessionLocal()
     try:
         row = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
         assert row is not None
-        with _pytest.raises(IntegrityError):
+        with _pytest.raises(DBAPIError):
             db.query(AuditLog).filter(AuditLog.id == row.id).update(
                 {"payload_hash": "tampered"}
             )
@@ -184,7 +220,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
         row_id = row.id
         original_payload_hash = row.payload_hash or ""
 
-        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+        _drop_update_trigger(db)
         db.commit()
         try:
             db.execute(
@@ -194,13 +230,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
             db.commit()
         finally:
             # Restore the trigger so later tests still see it.
-            db.execute(sa_text("""
-                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
-                BEFORE UPDATE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log is immutable');
-                END;
-            """))
+            _restore_update_trigger(db)
             db.commit()
     finally:
         db.close()
@@ -214,7 +244,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
     # Restore the row so later tests see an intact chain again.
     db = SessionLocal()
     try:
-        db.execute(sa_text("DROP TRIGGER IF EXISTS trg_audit_log_no_update"))
+        _drop_update_trigger(db)
         db.commit()
         try:
             db.execute(
@@ -223,13 +253,7 @@ def test_chain_detects_a_row_that_does_not_match_its_hash():
             )
             db.commit()
         finally:
-            db.execute(sa_text("""
-                CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
-                BEFORE UPDATE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log is immutable');
-                END;
-            """))
+            _restore_update_trigger(db)
             db.commit()
     finally:
         db.close()

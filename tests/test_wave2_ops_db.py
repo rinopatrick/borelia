@@ -152,8 +152,9 @@ def test_sqlite_enables_foreign_keys_pragma():
     from sqlalchemy.exc import IntegrityError
     from backend.database import SessionLocal, engine
 
-    with engine.connect() as conn:
-        assert int(conn.exec_driver_sql("PRAGMA foreign_keys").scalar()) == 1
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA foreign_keys").scalar()) == 1
 
     db = SessionLocal()
     try:

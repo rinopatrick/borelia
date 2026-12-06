@@ -74,10 +74,23 @@ def upgrade() -> None:
 
     if op.get_context().dialect.name == "postgresql":
         _rename_pg_audit_function("borelia_audit_log_immutable", "geolog_audit_log_immutable")
+        op.execute("ALTER TABLE revoked_tokens DROP CONSTRAINT IF EXISTS revoked_tokens_jti_key")
 
 
 def downgrade() -> None:
     if op.get_context().dialect.name == "postgresql":
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'revoked_tokens_jti_key'
+                ) THEN
+                    ALTER TABLE revoked_tokens ADD CONSTRAINT revoked_tokens_jti_key UNIQUE (jti);
+                END IF;
+            END $$;
+            """
+        )
         _rename_pg_audit_function("geolog_audit_log_immutable", "borelia_audit_log_immutable")
 
     for name, table, _cols in reversed(_INDEXES):

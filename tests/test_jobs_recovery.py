@@ -11,6 +11,7 @@ from backend import jobs
 
 @pytest.fixture(autouse=True)
 def isolated_jobs(tmp_path, monkeypatch):
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     monkeypatch.setattr(jobs, "JOBS_FILE", str(tmp_path / "jobs.json"))
     jobs.register_handler("unit-double", lambda payload, job_id: int(payload["x"]) * 2)
     yield

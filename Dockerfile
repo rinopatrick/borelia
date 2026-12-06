@@ -6,14 +6,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create non-root user and writable SQLite data directory before app copy
-RUN useradd -m -u 10001 borelia \
+# Patch OS security updates and create non-root user + writable SQLite data directory
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 borelia \
     && mkdir -p /app/backend/data \
     && chown -R borelia:borelia /app
 
-# Install pinned Python dependencies
+# Upgrade build tooling (fixes setuptools/_vendor CVEs) and install pinned dependencies
 COPY --chown=borelia:borelia backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip "setuptools>=80.10.2" "wheel>=0.46.2" \
+    && pip install --no-cache-dir -r /app/backend/requirements.txt
 
 # Copy application files (alembic.ini required at startup for migration verification)
 COPY --chown=borelia:borelia backend/ ./backend/

@@ -731,6 +731,7 @@ def test_ratelimit_prune_isolates_bad_entries_and_keeps_active_buckets(monkeypat
     import json
     from backend import ratelimit
 
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     rl_file = tmp_path / "rate_limits.json"
     monkeypatch.setattr(ratelimit, "RATE_LIMIT_FILE", str(rl_file))
     monkeypatch.setattr(ratelimit, "_MAX_KEYS", 5)

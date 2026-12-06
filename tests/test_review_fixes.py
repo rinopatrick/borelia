@@ -283,6 +283,7 @@ def test_bulk_upload_accepts_multipart(make_well):
 def test_metrics_refresh_reads_another_workers_file(tmp_path, monkeypatch):
     from backend import observability
 
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     path = tmp_path / "metrics.json"
     monkeypatch.setattr(observability, "METRICS_FILE", str(path))
     path.write_text(json.dumps({"requests_total": 7, "latency_ms_count": 0, "recent_events": []}), encoding="utf-8")

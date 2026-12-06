@@ -170,14 +170,17 @@ def csv_safe_cell(value) -> str:
 def ensure_within_dir(path_str: str, base_dir: str | Path) -> Path:
     """Resolve `path_str` inside `base_dir` and reject directory escapes."""
     raw = str(path_str or "").strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         raise ValueError("empty path")
-    base = Path(base_dir).resolve()
-    p = Path(raw)
-    candidate = p.resolve() if p.is_absolute() else (base / p).resolve()
-    if candidate != base and base not in candidate.parents:
+    base_str = os.path.realpath(os.fspath(base_dir))
+    base_prefix = base_str if base_str.endswith(os.sep) else base_str + os.sep
+    fullpath = os.path.normpath(os.path.join(base_str, raw))
+    if not fullpath.startswith(base_prefix):
         raise ValueError("path escapes allowed directory")
-    return candidate
+    resolved = os.path.realpath(fullpath)
+    if not resolved.startswith(base_prefix):
+        raise ValueError("path escapes allowed directory")
+    return Path(resolved)
 
 
 def unlink_artifact_files(paths, base_dir: str | Path) -> None:

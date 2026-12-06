@@ -151,7 +151,14 @@ def reset_well_locks():
     Tests that exercise locking do so within themselves, so starting from no
     locks is the correct baseline rather than a convenience.
     """
-    lock_file = pathlib.Path(_TMP_DIR) / "artifacts" / "locks.json"
-    lock_file.unlink(missing_ok=True)
+    from backend import state_backend
+
+    def _clear() -> None:
+        lock_file = pathlib.Path(_TMP_DIR) / "artifacts" / "locks.json"
+        lock_file.unlink(missing_ok=True)
+        if state_backend.enabled():
+            state_backend.delete_well_state("locks")
+
+    _clear()
     yield
-    lock_file.unlink(missing_ok=True)
+    _clear()

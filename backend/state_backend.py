@@ -38,7 +38,7 @@ def enabled() -> bool:
 
 
 def _json(value: Any, default: Any) -> str:
-    return json.dumps(sanitize_json(value), separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(sanitize_json(value), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _loads(raw: str | None, default: Any) -> Any:

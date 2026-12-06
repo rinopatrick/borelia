@@ -8,6 +8,7 @@ from backend.observability import record_request, _load_metrics
 
 
 def test_job_file_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     test_jobs_file = str(tmp_path / "jobs.json")
     monkeypatch.setattr("backend.jobs.JOBS_FILE", test_jobs_file)
 
@@ -30,6 +31,7 @@ def test_job_file_persistence(tmp_path, monkeypatch):
 
 
 def test_metrics_file_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("BORELIA_STATE_BACKEND", "file")
     test_metrics_file = str(tmp_path / "metrics.json")
     monkeypatch.setattr("backend.observability.METRICS_FILE", test_metrics_file)
 

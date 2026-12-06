@@ -27,6 +27,20 @@ from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match, Route
 
+
+def _enforce_rename_policy() -> None:
+    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
+    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
+    if stale:
+        raise RuntimeError(
+            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
+            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
+        )
+
+
+# Validate environment before Borelia submodule imports/schema bootstrap so stale vars abort before touching the DB.
+_enforce_rename_policy()
+
 try:
     from timeutils import utcnow
 except ImportError:
@@ -219,16 +233,6 @@ logging.basicConfig(
 logger = logging.getLogger("borelia")
 
 
-def _enforce_rename_policy() -> None:
-    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
-    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
-    if stale:
-        raise RuntimeError(
-            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
-            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
-        )
-
-
 def _enforce_secrets_source_policy() -> None:
     """Fail fast in non-dev environments when secrets source is not configured."""
     env = (os.getenv("BORELIA_ENV") or os.getenv("ENV") or "dev").strip().lower()
@@ -241,9 +245,6 @@ def _enforce_secrets_source_policy() -> None:
     if not secrets_source:
         raise RuntimeError("BORELIA_SECRETS_SOURCE is required for non-dev environments")
 
-
-# Validate environment before schema bootstrap so stale vars abort before touching the DB.
-_enforce_rename_policy()
 
 # Schema is owned by Alembic. Dev/test migrate here; production must run
 # `alembic upgrade head` as a deploy step and only verifies at startup.

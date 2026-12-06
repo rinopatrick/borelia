@@ -590,6 +590,7 @@ def test_no_stray_geolog_identifiers_outside_allowlist():
         "docs/UPGRADE_1_0.md",
         "CHANGELOG.md",
         "backend/migrations/versions/20261014_1233_4b064cf3e9be_baseline_schema.py",
+        "backend/migrations/versions/20261206_1800_b2c3d4e5f6a7_fk_indexes_and_audit_trigger_rename.py",
         "tests/test_hardening_1_0.py",
         "tests/test_wave2_ops_db.py",
         "tests/test_wave5_router_coverage.py",
