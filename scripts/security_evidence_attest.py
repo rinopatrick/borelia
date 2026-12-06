@@ -15,6 +15,7 @@ import os
 import pathlib
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -81,16 +82,21 @@ def main() -> int:
     else:
         headers["X-User-Role"] = args.role
 
+    target_url = args.base_url.rstrip("/") + "/api/ops/security-evidence/attest"
+    if urllib.parse.urlparse(target_url).scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"unsupported URL scheme for attest endpoint: {target_url}")
+
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        args.base_url.rstrip("/") + "/api/ops/security-evidence/attest",
+        target_url,
         data=body,
         method="POST",
         headers=headers,
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        # URL scheme is validated as http/https above.
+        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
     except urllib.error.HTTPError as e:

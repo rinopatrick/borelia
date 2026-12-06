@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -361,7 +360,7 @@ def test_direct_route_acls_and_secondary_fks_enforced(jwt_mode, monkeypatch):
 
 
 def test_project_routes_filter_well_members_and_allow_viewer_reads_and_delegated_delete(jwt_mode):
-    from backend.models import PetroParams, Project, ProjectMember, Well, WellMember
+    from backend.models import PetroParams, ProjectMember, Well, WellMember
 
     p_open, _, w_open, _, lr_open, _ = _seed_two_projects_for_acl()
     # Add a second well in p_open restricted via WellMember to only "well_vip"
@@ -585,7 +584,7 @@ def test_interop_xxe_rejected_and_wellbore_id_encoded(monkeypatch, make_well):
         '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
         "<wells><well><name>&xxe;</name></well></wells>"
     )
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - defusedxml raises specific DTDForbidden / EntitiesForbidden
         interop.parse_witsml_wells(xxe)
 
     wid = make_well("W1-OSDU-ESC", {"DEPT": [1000.0, 1001.0], "GR": [40.0, 45.0]})

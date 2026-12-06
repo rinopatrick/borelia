@@ -23,10 +23,10 @@
       var dMin = depth[0], dMax = depth[depth.length - 1];
       function drawTrack(arr, x0, w, col) {
         var min = Infinity, max = -Infinity;
-        for (var i = 0; i < arr.length; i++) { if (arr[i] == null) continue; min = Math.min(min, arr[i]); max = Math.max(max, arr[i]); }
+        for (let i = 0; i < arr.length; i++) { if (arr[i] == null) continue; min = Math.min(min, arr[i]); max = Math.max(max, arr[i]); }
         ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.beginPath();
         var s = false;
-        for (var i = 0; i < depth.length && i < arr.length; i++) {
+        for (let i = 0; i < depth.length && i < arr.length; i++) {
           if (arr[i] == null) continue;
           var x = x0 + ((arr[i] - min) / ((max - min) || 1)) * w;
           var y = pad.t + ((depth[i] - dMin) / ((dMax - dMin) || 1)) * ph;

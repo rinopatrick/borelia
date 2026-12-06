@@ -71,7 +71,6 @@ def test_interpreter_not_blocked_by_role_guard_on_same_endpoints():
 
 
 def test_jwt_mode_rejects_missing_bearer_token(monkeypatch):
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -91,7 +90,6 @@ def test_jwt_mode_rejects_missing_bearer_token(monkeypatch):
 def test_jwt_mode_accepts_valid_signed_token_for_viewer_read():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -113,7 +111,6 @@ def test_jwt_mode_accepts_valid_signed_token_for_viewer_read():
 def test_jwt_mode_enforces_role_from_signed_token():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -144,7 +141,6 @@ def test_jwt_mode_enforces_role_from_signed_token():
 
 
 def test_secrets_source_policy_allows_dev_without_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "dev")
     monkeypatch.delenv("BORELIA_SECRETS_SOURCE", raising=False)
@@ -153,7 +149,6 @@ def test_secrets_source_policy_allows_dev_without_source(monkeypatch):
 
 
 def test_secrets_source_policy_blocks_prod_without_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "prod")
     monkeypatch.delenv("BORELIA_SECRETS_SOURCE", raising=False)
@@ -161,13 +156,12 @@ def test_secrets_source_policy_blocks_prod_without_source(monkeypatch):
 
     try:
         main_mod._enforce_secrets_source_policy()
-        assert False, "expected RuntimeError"
+        raise AssertionError("expected RuntimeError")
     except RuntimeError as e:
         assert "BORELIA_SECRETS_SOURCE" in str(e)
 
 
 def test_secrets_source_policy_allows_prod_with_source(monkeypatch):
-    from backend import main as main_mod
 
     monkeypatch.setenv("BORELIA_ENV", "prod")
     monkeypatch.setenv("BORELIA_SECRETS_SOURCE", "vault")
@@ -258,7 +252,6 @@ def test_auto_zone_from_tops_interpreter_not_forbidden():
 def test_jwt_mode_enforces_issuer_and_audience_valid():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -291,7 +284,6 @@ def test_jwt_mode_enforces_issuer_and_audience_valid():
 def test_jwt_mode_rejects_wrong_issuer():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -318,7 +310,6 @@ def test_jwt_mode_rejects_wrong_issuer():
 def test_jwt_mode_rejects_wrong_audience():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -345,7 +336,6 @@ def test_jwt_mode_rejects_wrong_audience():
 def test_jwt_mode_uses_roles_array_fallback():
     import time
     import jwt
-    from backend import main as main_mod
 
     old_mode = main_mod.AUTH_CONFIG.mode
     old_secret = main_mod.AUTH_CONFIG.jwt_secret
@@ -2274,7 +2264,7 @@ def test_ops_runbook_unknown_role_allowed_as_viewer_floor():
 def test_refresh_and_revocation_helpers(monkeypatch):
     from backend.models import RevokedToken
     from backend.security import (
-        AuthConfig, create_access_token, create_refresh_token, decode_token,
+        AuthConfig, create_refresh_token, decode_token,
         is_token_revoked, revoke_token,
     )
 

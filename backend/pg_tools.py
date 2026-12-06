@@ -184,13 +184,13 @@ def _advance_sequences(engine: Engine) -> None:
                 continue
             seq = conn.execute(text("SELECT pg_get_serial_sequence(:t, 'id')"), {"t": table.name}).scalar()
             if seq:
-                conn.execute(
-                    text(
-                        f'SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM "{table.name}"), 1), '
-                        f'(SELECT MAX(id) FROM "{table.name}") IS NOT NULL)'
-                    ),
-                    {"seq": seq},
+                safe = table.name.replace('"', '""')
+                # Table name comes solely from SQLAlchemy Base.metadata.sorted_tables.
+                stmt = (
+                    f'SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM "{safe}"), 1), '  # nosec B608
+                    f'(SELECT MAX(id) FROM "{safe}") IS NOT NULL)'
                 )
+                conn.execute(text(stmt), {"seq": seq})
 
 
 def _run_alembic_upgrade(target_url: str) -> None:

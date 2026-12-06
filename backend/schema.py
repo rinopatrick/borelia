@@ -189,9 +189,13 @@ def check_for_pending_migrations() -> list[str]:
         with engine.connect() as conn:
             context = MigrationContext.configure(
                 conn,
-                opts={"compare_type": True, "include_object": lambda o, n, t, r, c: not (
-                    t == "table" and (n == "alembic_version" or n.startswith("sqlite_"))
-                )},
+                opts={
+                    "compare_type": True,
+                    "compare_server_default": True,
+                    "include_object": lambda o, n, t, r, c: not (
+                        t == "table" and (n == "alembic_version" or n.startswith("sqlite_"))
+                    ),
+                },
             )
             diff = compare_metadata(context, Base.metadata)
     except Exception as exc:  # pragma: no cover - defensive

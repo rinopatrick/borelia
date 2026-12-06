@@ -7,7 +7,6 @@ Lithology classifies clean sand vs shale. curve-calc evaluates expressions.
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,10 +43,11 @@ def test_upgrade_guide_covers_three_lines():
 
 
 def test_postgres_doc_states_offline_copy_and_stamp():
-    """Postgres doc must state offline copy and alembic stamp head."""
+    """Postgres doc must state offline copy and automatic Alembic migration."""
     text = (ROOT / "docs" / "POSTGRES.md").read_text(encoding="utf-8")
     assert "offline" in text.lower()
-    assert "alembic stamp head" in text
+    assert "alembic upgrade head" in text
+    assert "alembic_version" in text
 
 def test_panel_inventory_artifact_exists():
     """Panel inventory must record nav/dispatch parity for the 1.0 UI bound."""

@@ -162,7 +162,7 @@ const GeoAPI = {
                     ? `Request timed out after ${Math.round(timeoutMs / 1000)}s`
                     : 'Request was cancelled';
                 GeoToast.error(msg);
-                throw new Error(msg);
+                throw new Error(msg, { cause: e });
             }
             if (!navigator.onLine) {
                 GeoToast.error('You appear to be offline. Check your network connection.');

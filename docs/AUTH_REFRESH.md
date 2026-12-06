@@ -20,4 +20,4 @@ key (>=32 bytes).
 
 - No OIDC provider-side logout or JWKS key-rotation webhook.
 - No refresh-token family tracking beyond per-token rotation.
-- Revocation rows are not automatically pruned; expired jtis can be archived.
+- Revocation rows are periodically purged past expiry by the hourly `borelia-retention-gc` background loop (`purge_expired_revoked_tokens()`); expired rows can also be archived beforehand.

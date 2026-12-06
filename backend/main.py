@@ -48,7 +48,7 @@ try:
         shutdown_jobs,
         startup_jobs,
     )
-    from observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request
+    from observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
     from schema import bootstrap_schema, db_advisory_lock
     from version import __api_version__, __version__
     from well_state import get_well_lock as _get_well_lock
@@ -102,7 +102,7 @@ except ImportError:
         shutdown_jobs,
         startup_jobs,
     )
-    from backend.observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request
+    from backend.observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
     from backend.schema import bootstrap_schema, db_advisory_lock
     from backend.version import __api_version__, __version__
     from backend.well_state import get_well_lock as _get_well_lock
@@ -176,7 +176,7 @@ try:
     from error_reporting import report_exception
     from tracing import setup_tracing, shutdown_tracing
     from uploads import BodySizeLimitMiddleware
-    from acl import ProjectAccessMiddleware, can_access_project, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
+    from acl import ProjectAccessMiddleware, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
 except ImportError:
     from backend.database import SessionLocal, get_db
     from backend.las_parser import CURVE_TRACKS, LASParser
@@ -209,7 +209,7 @@ except ImportError:
     from backend.error_reporting import report_exception
     from backend.tracing import setup_tracing, shutdown_tracing
     from backend.uploads import BodySizeLimitMiddleware
-    from backend.acl import ProjectAccessMiddleware, can_access_project, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
+    from backend.acl import ProjectAccessMiddleware, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
 
 # Configure logging
 logging.basicConfig(
@@ -314,6 +314,7 @@ async def lifespan(_app: FastAPI):
             flush_metrics()
         except Exception:
             pass
+        shutdown_metrics(wait=True)
         _shutdown_security_guards()
 
 
@@ -1838,7 +1839,7 @@ class CollabRoom:
         if key not in self.connections:
             return
         dead = []
-        for ws, uid, name, role in self.connections[key]:
+        for ws, _uid, _name, _role in self.connections[key]:
             if ws is exclude_ws:
                 continue
             try:
@@ -1876,7 +1877,6 @@ async def websocket_collab(websocket: WebSocket, well_id: int):
     ticket = (websocket.query_params.get("ticket") or "").strip()
     auth_header = websocket.headers.get("authorization") or ""
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-    auth_source = "header"
     if ticket:
         consumed = consume_ws_ticket(ticket)
         if not consumed:
@@ -1884,7 +1884,6 @@ async def websocket_collab(websocket: WebSocket, well_id: int):
             return
         acl_subject, role = consumed
         user_id = acl_subject or websocket.query_params.get("user", f"anon_{id(websocket)}")
-        auth_source = "ticket"
     elif AUTH_CONFIG.mode == "jwt":
         if not bearer:
             await websocket.close(code=1008)
@@ -1908,7 +1907,6 @@ async def websocket_collab(websocket: WebSocket, well_id: int):
         role = auth_ctx.role
         acl_subject = auth_ctx.subject or ""
         user_id = acl_subject or f"anon_{id(websocket)}"
-        auth_source = "jwt"
     else:
         role = (websocket.headers.get(AUTH_CONFIG.header_role_name)
                 or websocket.query_params.get("role") or "viewer").lower()

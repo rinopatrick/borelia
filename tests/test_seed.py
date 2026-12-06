@@ -13,7 +13,6 @@ import pathlib
 import subprocess
 import sys
 
-import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -92,6 +91,7 @@ def test_script_runs_as_a_module(tmp_path):
     """`python -m backend.seed` must work from a clean database."""
     db = tmp_path / "seedcli.db"
     env = dict(__import__("os").environ)
+    env.pop("BORELIA_DATABASE_URL", None)
     env["BORELIA_DB_PATH"] = str(db)
     env["BORELIA_ENV"] = "test"
     env["PYTHONPATH"] = str(REPO_ROOT)

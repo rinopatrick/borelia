@@ -11,7 +11,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
-from backend import main as main_mod
 from backend import security
 from backend.audit import resolve_audit_export_signing_key
 from backend.main import SessionLocal, app
@@ -84,7 +83,7 @@ def test_rs256_rejects_a_different_key():
         jwt_public_key=PUBLIC_PEM,
         jwt_algorithms=("RS256",),
     )
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - PyJWT raises various JWTError subclasses
         resolve_auth_context(Req(_rs256(key=other)), cfg)
 
 def test_jwks_client_path(monkeypatch):

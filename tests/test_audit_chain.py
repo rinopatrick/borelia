@@ -16,7 +16,6 @@ chain issues. Both writers now go through `append_audit_entry`.
 from __future__ import annotations
 
 import hashlib
-import json
 
 from fastapi.testclient import TestClient
 

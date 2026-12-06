@@ -20,7 +20,8 @@ if str(ROOT) not in sys.path:
 
 # Must be set before backend.database / backend.main are imported.
 _TMP_DIR = tempfile.mkdtemp(prefix="borelia-test-")
-os.environ["BORELIA_DB_PATH"] = str(pathlib.Path(_TMP_DIR) / "test.db")
+if not os.environ.get("BORELIA_DATABASE_URL"):
+    os.environ["BORELIA_DB_PATH"] = str(pathlib.Path(_TMP_DIR) / "test.db")
 # Snapshots/locks are files on disk, not rows: without this the suite leaves a
 # well locked for the next run.
 os.environ["BORELIA_ARTIFACT_DIR"] = str(pathlib.Path(_TMP_DIR) / "artifacts")
@@ -108,8 +109,23 @@ def seeded_database():
     yield
 
     from backend.database import engine
+    from backend.jobs import shutdown_jobs
+    from backend.observability import shutdown_metrics
 
+    shutdown_metrics(wait=True)
+    shutdown_jobs(wait=True)
     engine.dispose()
+    shutil.rmtree(_TMP_DIR, ignore_errors=True)
+
+
+def pytest_unconfigure(config):
+    """Ensure temporary test directories are cleaned even on early exits (--collect-only)."""
+    if "backend.observability" in sys.modules:
+        sys.modules["backend.observability"].shutdown_metrics(wait=True)
+    if "backend.jobs" in sys.modules:
+        sys.modules["backend.jobs"].shutdown_jobs(wait=True)
+    if "backend.database" in sys.modules:
+        sys.modules["backend.database"].engine.dispose()
     shutil.rmtree(_TMP_DIR, ignore_errors=True)
 
 

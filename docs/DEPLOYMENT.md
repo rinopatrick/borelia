@@ -7,17 +7,15 @@ volume. For multi-host, see `docs/POSTGRES.md`.
 
 - Host with Docker + Compose plugin, public DNS pointing at it.
 - `AUTH_JWT_ISSUER`, `AUTH_JWT_AUDIENCE`, `AUTH_JWT_JWKS_URL` from the IdP.
-- A file `./secrets/auth_jwt_secret` (HS256 fallback only) with 0600 perms.
+- Optional `./secrets/auth_jwt_secret` (0600 perms) if opting into HS256 with a bind-mounted secret file (`AUTH_JWT_SECRET_FILE`; add a `secrets:` block to an override Compose file).
 - Replace `borelia.example.com` in `deploy/Caddyfile` with the real hostname.
 
 ## 2. First deploy
 
 ```bash
-cp docker-compose.prod.yml docker-compose.yml   # or: docker compose -f docker-compose.prod.yml up
 export AUTH_JWT_ISSUER=https://idp.example.com/
 export AUTH_JWT_AUDIENCE=borelia-api
 export AUTH_JWT_JWKS_URL=https://idp.example.com/.well-known/jwks.json
-mkdir -p secrets && openssl rand -hex 32 > secrets/auth_jwt_secret && chmod 600 secrets/auth_jwt_secret
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 curl -sf https://HOSTNAME/api/health
@@ -38,29 +36,29 @@ curl -sf https://HOSTNAME/api/version
 ```
 
 Checklist (mirrors `docs/PRODUCTION_HARDENING.md` release checklist): auth
-mode jwt, TLS live, secrets mounted as files, docs endpoint off or proxied,
+mode jwt, TLS live, secrets supplied via secret store / override file, docs endpoint off or proxied,
 persistent volumes attached, backup cron active.
 
 ## 4. Backup (nightly cron)
 
-On the host (not in a container — it needs the volume path):
+On the host (not in a container — point paths at the mounted `borelia-data` volume path via `docker volume inspect`):
 
 ```cron
-15 2 * * * /srv/borelia/scripts/nightly_backup.sh >> /var/log/borelia-backup.log 2>&1
+15 2 * * * /bin/bash -c 'set -a; source /etc/borelia/backup.env; set +a; exec /srv/borelia/scripts/nightly_backup.sh' >> /var/log/borelia-backup.log 2>&1
 ```
 
-Required env in the cron environment (or `/etc/borelia/backup.env` sourced
-by the wrapper): `BORELIA_DB_PATH`, `BORELIA_ARTIFACT_DIR`, `BACKUP_DIR`,
+Required env in `/etc/borelia/backup.env`: `BORELIA_DB_PATH`, `BORELIA_ARTIFACT_DIR`, `BACKUP_DIR`,
 `BACKUP_DRILL_SIGNING_KEY`. Each run executes the full restore drill into
 a scratch directory, verifies `PRAGMA integrity_check` plus every manifest
 hash, signs the report, and prunes drills older than 30 days.
 
-Verify a restore manually after any storage change:
+Verify a restore manually after any storage change (pass an interpreter+ JWT via `--token` or `BORELIA_AUTH_TOKEN_FILE`):
 
 ```bash
 bash scripts/backup_restore_drill.sh "$BORELIA_DB_PATH" "$BORELIA_ARTIFACT_DIR"
 python scripts/security_evidence_attest.py \
-  --base-url https://HOSTNAME --artifact-dir artifacts/backup-drill
+  --base-url https://HOSTNAME --artifact-dir artifacts/backup-drill \
+  --token "$BORELIA_AUTH_TOKEN"
 ```
 
 ## 5. Restore

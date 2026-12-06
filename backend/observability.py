@@ -25,6 +25,7 @@ except ImportError:
     from backend.well_state import ARTIFACT_DIR
 
 OBS_METRICS_LOCK = threading.Lock()
+_FLUSH_IO_LOCK = threading.Lock()
 METRICS_FILE = os.path.join(ARTIFACT_DIR, "metrics.json")
 
 _START_TOKEN = f"{os.getpid()}-{int(time.time() * 1000)}"
@@ -89,9 +90,25 @@ def _read_file(path: str) -> dict[str, Any] | None:
 def _save_json(path: str, data: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, separators=(",", ":"))
-    os.replace(tmp, path)
+    with _FLUSH_IO_LOCK:
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"))
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def flush_metrics() -> None:
@@ -145,21 +162,22 @@ def _aggregate() -> dict[str, Any]:
         return aggregate
 
     directory = os.path.dirname(os.path.abspath(METRICS_FILE))
-    files = sorted(glob.glob(os.path.join(directory, "metrics-*.json")), key=os.path.getmtime)
-    if len(files) > _MAX_EVENT_FILES:
-        for stale in files[: len(files) - _MAX_EVENT_FILES]:
-            try:
-                os.remove(stale)
-            except OSError:
-                pass
-        files = files[-_MAX_EVENT_FILES:]
-    legacy = METRICS_FILE if os.path.exists(METRICS_FILE) else None
-    if legacy:
-        files.append(legacy)
-    for path in files:
-        data = _read_file(path)
-        if data:
-            _merge_into(aggregate, data)
+    with _FLUSH_IO_LOCK:
+        files = sorted(glob.glob(os.path.join(directory, "metrics-*.json")), key=os.path.getmtime)
+        if len(files) > _MAX_EVENT_FILES:
+            for stale in files[: len(files) - _MAX_EVENT_FILES]:
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            files = files[-_MAX_EVENT_FILES:]
+        legacy = METRICS_FILE if os.path.exists(METRICS_FILE) else None
+        if legacy:
+            files.append(legacy)
+        for path in files:
+            data = _read_file(path)
+            if data:
+                _merge_into(aggregate, data)
     events = aggregate.get("recent_events", [])
     if isinstance(events, list):
         events.sort(key=lambda e: str(e.get("ts", "")))
@@ -256,7 +274,13 @@ def purge_stale_metric_files(max_age_seconds: int = 86400) -> int:
     return removed
 
 
+_STOP_EVENT = threading.Event()
+_FLUSH_DISABLED = False
+
+
 def _flush_on_exit() -> None:
+    if _FLUSH_DISABLED or _STOP_EVENT.is_set():
+        return
     # Avoid recreating removed test directories during interpreter teardown.
     if not _db_enabled():
         directory = os.path.dirname(os.path.abspath(METRICS_FILE))
@@ -274,13 +298,28 @@ def _flush_loop() -> None:
     except ValueError:
         interval = 5.0
     interval = max(1.0, interval)
-    while True:
-        time.sleep(interval)
+    while not _STOP_EVENT.wait(interval):
+        if _FLUSH_DISABLED or _STOP_EVENT.is_set():
+            break
+        if not _db_enabled():
+            directory = os.path.dirname(os.path.abspath(METRICS_FILE))
+            if not os.path.isdir(directory):
+                continue
         try:
             flush_metrics()
         except Exception:
             pass
 
 
+def shutdown_metrics(wait: bool = True, timeout: float = 2.0) -> None:
+    """Stop the background metrics flush loop and disable exit flushes."""
+    global _FLUSH_DISABLED
+    _FLUSH_DISABLED = True
+    _STOP_EVENT.set()
+    if wait and _FLUSH_THREAD.is_alive():
+        _FLUSH_THREAD.join(timeout=timeout)
+
+
 atexit.register(_flush_on_exit)
-threading.Thread(target=_flush_loop, name="borelia-metrics-flush", daemon=True).start()
+_FLUSH_THREAD = threading.Thread(target=_flush_loop, name="borelia-metrics-flush", daemon=True)
+_FLUSH_THREAD.start()

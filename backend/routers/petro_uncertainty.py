@@ -11,14 +11,14 @@ try:
     from acl import require_well_access
     from database import get_db
     from deps import get_well_log_run
-    from models import CurveData, LogRun, Well
+    from models import CurveData, Well
     from petro_deterministic import porosity_blend as _porosity_blend, vclay as _vclay
     from saturation import saturation
 except ImportError:
     from backend.acl import require_well_access
     from backend.database import get_db
     from backend.deps import get_well_log_run
-    from backend.models import CurveData, LogRun, Well
+    from backend.models import CurveData, Well
     from backend.petro_deterministic import porosity_blend as _porosity_blend, vclay as _vclay
     from backend.saturation import saturation
 

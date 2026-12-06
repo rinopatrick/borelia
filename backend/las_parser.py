@@ -75,8 +75,6 @@ CURVE_ALIASES = {
     'PE': 'PE',
     'PEF': 'PE',
     'DRHO': 'DRHO',
-    'DPOR': 'DPOR',
-    'DGA': 'DGA',
     'MI': 'MI',
     'MN': 'MN',
 }

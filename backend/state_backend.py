@@ -328,10 +328,9 @@ def update_job(job_id: str, *, expected_worker_id: str | None = None, **fields) 
         where += " AND worker_id = :expected_worker_id"
         params["expected_worker_id"] = expected_worker_id
     with engine.begin() as conn:
-        updated = conn.execute(
-            text(f"UPDATE shared_jobs SET {', '.join(assignments)} {where}"),
-            params,
-        )
+        # Column names in `assignments` are strictly allowlisted via `_JOB_FIELDS`.
+        stmt = f"UPDATE shared_jobs SET {', '.join(assignments)} {where}"  # nosec B608
+        updated = conn.execute(text(stmt), params)
         return updated.rowcount == 1
 
 
@@ -437,28 +436,29 @@ def requeue_job(
     with engine.begin() as conn:
         if _mark_dead_letter_if_exhausted(conn, job_id, cutoff, now, max_attempts):
             return False
-        queued_clause = (
-            "status = 'queued'"
-            if include_fresh_queued
-            else "(status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))"
-        )
         params: dict[str, Any] = {"id": job_id, "cutoff": cutoff, "max_attempts": max_attempts}
-        if not include_fresh_queued:
-            params["queued_cutoff"] = queued_cutoff
-        updated = conn.execute(
-            text(
-                f"""
+        if include_fresh_queued:
+            sql = """
                 UPDATE shared_jobs
                 SET status = 'queued', worker_id = NULL, started_at = NULL,
                     started_epoch = NULL, finished_at = NULL, finished_epoch = NULL
                 WHERE id = :id
                   AND attempts < :max_attempts
-                  AND ({queued_clause}
+                  AND (status = 'queued'
                        OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff)))
                 """
-            ),
-            params,
-        )
+        else:
+            params["queued_cutoff"] = queued_cutoff
+            sql = """
+                UPDATE shared_jobs
+                SET status = 'queued', worker_id = NULL, started_at = NULL,
+                    started_epoch = NULL, finished_at = NULL, finished_epoch = NULL
+                WHERE id = :id
+                  AND attempts < :max_attempts
+                  AND ((status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))
+                       OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff)))
+                """
+        updated = conn.execute(text(sql), params)
     return updated.rowcount == 1
 
 
@@ -471,26 +471,24 @@ def recoverable_job_ids(
     now = time.time()
     cutoff = now - stale_seconds
     queued_cutoff = now - queued_stale_seconds
-    queued_clause = (
-        "status = 'queued'"
-        if include_fresh_queued
-        else "(status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))"
-    )
     params: dict[str, Any] = {"cutoff": cutoff}
-    if not include_fresh_queued:
+    if include_fresh_queued:
+        sql = """
+            SELECT id FROM shared_jobs
+            WHERE status = 'queued'
+               OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff))
+            ORDER BY created_epoch
+            """
+    else:
         params["queued_cutoff"] = queued_cutoff
+        sql = """
+            SELECT id FROM shared_jobs
+            WHERE (status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))
+               OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff))
+            ORDER BY created_epoch
+            """
     with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                f"""
-                SELECT id FROM shared_jobs
-                WHERE {queued_clause}
-                   OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff))
-                ORDER BY created_epoch
-                """
-            ),
-            params,
-        ).all()
+        rows = conn.execute(text(sql), params).all()
     return [str(row[0]) for row in rows]
 
 

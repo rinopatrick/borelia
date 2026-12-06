@@ -5,7 +5,7 @@ try:
     from acl import require_well_access
     from database import get_db
     from http_utils import csv_safe_cell, sanitize_filename
-    from models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, RockType, SourceRockAnalysis, Zone
+    from models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, SourceRockAnalysis, Zone
     from decline import compute_eur, fit_best
     from rock_typing import classify_plug
     # Private name on purpose: reports reuses the QC engine rather than
@@ -15,7 +15,7 @@ except ImportError:
     from backend.acl import require_well_access
     from backend.database import get_db
     from backend.http_utils import csv_safe_cell, sanitize_filename
-    from backend.models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, RockType, SourceRockAnalysis, Zone
+    from backend.models import CorePlug, Well, FormationTop, LogRun, CurveData, PetroParams, ProductionData, ReportTemplate, SourceRockAnalysis, Zone
     from backend.decline import compute_eur, fit_best
     from backend.rock_typing import classify_plug
     from backend.routers.qc import _run_advanced_qc

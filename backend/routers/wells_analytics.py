@@ -10,17 +10,10 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
-import datetime
-import io
-import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
     from petro_deterministic import (
@@ -33,7 +26,6 @@ try:
         water_saturation as _water_saturation,
     )
     from saturation import saturation
-    from timeutils import utcnow
 except ImportError:
     from backend.petro_deterministic import (
         compute_moi,
@@ -45,170 +37,38 @@ except ImportError:
         water_saturation as _water_saturation,
     )
     from backend.saturation import saturation
-    from backend.timeutils import utcnow
 
 try:
-    from curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
+    from curve_corrections import density_porosity
     from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from deps import SafeJSONResponse, get_well_log_run, require_interpreter
     from jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
         update_job as _update_job,
     )
-    from las_parser import LASParser
-    from semantics import apply_run_semantics
-    from uploads import read_upload
     from models import (
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
         DeviationSurvey,
-        DSTTest,
-        FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
 except ImportError:
-    from backend.curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
+    from backend.curve_corrections import density_porosity
     from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from backend.deps import SafeJSONResponse, get_well_log_run, require_interpreter
     from backend.jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
         update_job as _update_job,
     )
-    from backend.las_parser import LASParser
-    from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
     from backend.models import (
-        WellMember,
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
         DeviationSurvey,
-        DSTTest,
-        FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from backend.validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
-    )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
-
-try:
-    from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-except ImportError:
-    from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-
-
-
-
-try:
-    from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
-    )
-except ImportError:
-    from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
@@ -308,7 +168,7 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
             rw_candidates.append(float(rw_77))
             weights.append(0.75)
             results["inputs"].update({"rmf": rmf, "ssp": ssp, "temperature": t_val, "temperature_unit": t_unit})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["sp"] = r
 
@@ -328,7 +188,7 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
             rw_candidates.append(float(rw))
             weights.append(0.80)
             results["inputs"].update({"rt_clean": rt_clean, "phi_clean": phi_clean, "m": m_val})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["ro"] = r
 
@@ -379,7 +239,7 @@ def estimate_rw(wid: int, data: dict, db: Session = Depends(get_db)):
                 rw_candidates.append(float(rw_est))
                 weights.append(max(0.25, float(conf)))
             results["inputs"].update({"rt_curve": rt_curve, "phi_curve": phi_curve})
-        except Exception as e:
+        except Exception:
             r["notes"].append("calculation failed")
         results["methods"]["hingle"] = r
 

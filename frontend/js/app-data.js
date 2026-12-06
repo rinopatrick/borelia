@@ -357,7 +357,7 @@ Object.assign(BoreliaApp.prototype, {
         if (!normalized) throw new Error('Missing well name');
         const projectId = this.projects?.[0]?.id;
         if (!projectId) throw new Error('No project selected');
-        let wells = [];
+        let wells;
         try { wells = await this._api(`/wells/?project_id=${projectId}`); } catch { wells = this.wells || []; }
         const existing = (wells || []).find(w => (w.name || '').trim().toLowerCase() === normalized.toLowerCase());
         if (existing) return { well: existing, created: false };

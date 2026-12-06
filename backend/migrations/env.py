@@ -59,6 +59,7 @@ def run_migrations_offline() -> None:
         render_as_batch=_IS_SQLITE,
         include_object=_include_object,
         compare_type=True,
+        compare_server_default=True,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -90,6 +91,7 @@ def run_migrations_online() -> None:
                 render_as_batch=is_sqlite,
                 include_object=_include_object,
                 compare_type=True,
+                compare_server_default=True,
             )
             with context.begin_transaction():
                 context.run_migrations()
@@ -119,6 +121,7 @@ def run_migrations_online() -> None:
                 render_as_batch=connection.dialect.name == "sqlite",
                 include_object=_include_object,
                 compare_type=True,
+                compare_server_default=True,
             )
             with context.begin_transaction():
                 context.run_migrations()

@@ -12,27 +12,36 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: npm
 
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Python syntax gates
-        run: python -m compileall -q backend tests scripts
+      - name: Install Node deps and lint
+        run: |
+          npm ci
+          npm run lint
+
+      - name: Python syntax and lint gates
+        run: |
+          python -m compileall -q backend tests scripts
+          python -m ruff check backend scripts tests run.py
 
       - name: Test and coverage gates
         run: bash scripts/coverage_gate.sh
@@ -55,18 +64,63 @@ jobs:
             node --check "$f"
           done
 
-  docker-build:
+  postgres-pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: borelia
+          POSTGRES_PASSWORD: borelia
+          POSTGRES_DB: borelia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U borelia"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      BORELIA_ENV: ci
+      BORELIA_ENFORCE_SECRETS_SOURCE: "false"
+      BORELIA_ENABLE_DEMO_SEED: "false"
+      BORELIA_DATABASE_URL: postgresql+psycopg://borelia:borelia@127.0.0.1:5432/borelia
+      BORELIA_STATE_BACKEND: database
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Migrate PostgreSQL and verify schema
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+
+      - name: Run pytest against PostgreSQL
+        run: python -m pytest tests/ -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: false
@@ -105,19 +159,21 @@ jobs:
       BORELIA_ENV: ci
       BORELIA_ENFORCE_SECRETS_SOURCE: "false"
       BORELIA_ENABLE_DEMO_SEED: "true"
+      AUTH_JWT_SECRET: ci-e2e-jwt-secret-0123456789-abcdef
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: npm
 
       - name: Install app dependencies
         run: |

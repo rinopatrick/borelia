@@ -6,11 +6,10 @@ depths correlate with the shared name. Distant names do not match.
 
 from __future__ import annotations
 
-import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import FormationTop, LogRun, Well
+from backend.models import FormationTop, LogRun
 
 client = TestClient(app)
 INTERPRETER = {"X-User-Role": "interpreter"}

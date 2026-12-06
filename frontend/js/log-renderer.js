@@ -796,7 +796,6 @@ class LogRenderer {
         const lithTrackWidth = startX - (this.margin.left + this.depthTrackWidth);
         const plotTop = this.margin.top;
         const plotBottom = h - this.margin.bottom;
-        const plotHeight = plotBottom - plotTop;
 
         // Draw formation tops (background)
         this._drawFormationTops(ctx, startX, totalPlotWidth, plotTop, plotBottom);
@@ -1165,7 +1164,6 @@ class LogRenderer {
         ctx.stroke();
 
         // Calculate tick interval
-        const ftPerPixel = range / plotHeight;
         const totalFeet = range;
         let majorInterval, minorInterval;
         if (totalFeet <= 50) { majorInterval = 5; minorInterval = 1; }
@@ -1368,7 +1366,7 @@ class LogRenderer {
             }
             ctx.beginPath();
             started = false;
-            let lastX = trackX, lastY = plotTop;
+            let lastY = plotTop;
             for (let i = 0; i < this.depthData.length; i += stride) {
                 const depth = this.depthData[i];
                 if (depth < this.viewStart || depth > this.viewStop) continue;
@@ -1377,8 +1375,8 @@ class LogRenderer {
                 const y = plotTop + ((depth - this.viewStart) / viewSpan) * plotHeight;
                 if (y < plotTop || y > plotBottom) continue;
                 const x = this._valueToXInTrack(val, scale, effectiveLog, trackX, width);
-                if (!started) { ctx.moveTo(trackX, y); ctx.lineTo(x, y); started = true; lastX = x; lastY = y; }
-                else { ctx.lineTo(x, y); lastX = x; lastY = y; }
+                if (!started) { ctx.moveTo(trackX, y); ctx.lineTo(x, y); started = true; lastY = y; }
+                else { ctx.lineTo(x, y); lastY = y; }
             }
             if (started) {
                 ctx.lineTo(trackX, lastY);

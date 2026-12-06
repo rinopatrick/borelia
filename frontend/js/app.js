@@ -3458,7 +3458,7 @@ class BoreliaApp {
     _drawSeismicDepthMarker(depth) {
         const s = this._seismicSyncCtx;
         if (!s || !s.ctx) return;
-        const { ctx, W, H, pad, ph, dMin, dMax, baseImage } = s;
+        const { ctx, W, pad, ph, dMin, dMax, baseImage } = s;
         if (baseImage) ctx.putImageData(baseImage, 0, 0);
         const y = pad.top + ((depth - dMin) / ((dMax - dMin) || 1)) * ph;
         if (y < pad.top || y > pad.top + ph) return;

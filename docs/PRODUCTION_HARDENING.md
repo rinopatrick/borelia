@@ -21,10 +21,10 @@ AUTH_JWT_TTL_SECONDS=3600
 AUTH_JWT_LEEWAY_SECONDS=30
 ```
 
-- `role` (or `roles[0]`) in the token must be `viewer`, `interpreter` or `admin`.
+- The token must carry `role` or `roles`; when multiple entries are present, Borelia selects the highest-ranked role (`admin` > `interpreter` > `viewer`).
 - A PEM public key is also supported: `AUTH_JWT_PUBLIC_KEY` or
   `AUTH_JWT_PUBLIC_KEY_FILE`. RS256/JWKS needs `cryptography`, installed from
-  `backend/requirements.txt` on Python 3.10+.
+  `backend/requirements.txt` on Python 3.11+.
 - HS256 is supported with `AUTH_JWT_SECRET`/`AUTH_JWT_SECRET_FILE`, but a shared
   secret is not an identity provider. Use it only for internal service tokens.
 - Local token issuance (`POST /api/users/token`) returns `expires_in` and is
@@ -33,7 +33,7 @@ AUTH_JWT_LEEWAY_SECONDS=30
 - Rotate secrets/keys through the secret manager, not a commit.
 - Locally managed user secrets are stored as PBKDF2-HMAC-SHA256 hashes. A
   plaintext row is upgraded and cleared on its first successful login. Tune the
-  cost with `BORELIA_PBKDF2_ITERATIONS` (default 240000).
+  cost with `BORELIA_PBKDF2_ITERATIONS` (default 600000).
 - Login throttling defaults to 30 attempts per IP per 300s, then 5 failures per
   account lock the account for 900s. Tune with `BORELIA_AUTH_*`; if a trusted
   reverse proxy is in front, set `BORELIA_TRUST_PROXY=true` so limits use the
@@ -126,7 +126,8 @@ the frontend uses delegated `data-action` handlers instead of inline events.
 bash scripts/backup_restore_drill.sh "$BORELIA_DB_PATH" "$BORELIA_ARTIFACT_DIR"
 python scripts/security_evidence_attest.py \
   --base-url https://borelia.example.com \
-  --artifact-dir artifacts/backup-drill
+  --artifact-dir artifacts/backup-drill \
+  --token "$BORELIA_AUTH_TOKEN"   # or set BORELIA_AUTH_TOKEN_FILE (interpreter+ JWT)
 ```
 
 The drill uses SQLite's backup API, copies the artifact tree, writes a SHA-256
@@ -148,9 +149,12 @@ Prometheus can scrape:
 ```yaml
 scrape_configs:
   - job_name: borelia
+    scheme: https
     metrics_path: /api/ops/metrics/prometheus
+    authorization:
+      credentials_file: /etc/prometheus/borelia_viewer.jwt
     static_configs:
-      - targets: ["borelia.internal:8000"]
+      - targets: ["borelia.internal:8443"]
 ```
 
 Useful endpoints:

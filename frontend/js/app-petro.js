@@ -842,7 +842,7 @@ Object.assign(BoreliaApp.prototype, {
         const safeRw = Math.max(rw, 1e-9);
         const nExp = Math.max(n, 1e-6);
         const name = String(model || 'archie').toLowerCase().trim().replace('-', '_');
-        let swVal = 1.0;
+        let swVal;
         if (name === 'simandoux') {
             const inner = (a * safeRw / Math.pow(safePhi, m)) * (1 / safeRt - safeVsh / safeRsh);
             swVal = Math.pow(Math.max(0, inner), 1 / nExp);

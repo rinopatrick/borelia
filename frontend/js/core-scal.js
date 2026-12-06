@@ -159,8 +159,6 @@
         if (!plug.pc_rows) plug = await app._api(`/wells/${this.state.wid}/core/plugs/${id}`);
         this.state.plugs = this.state.plugs.map((p) => p.id === id ? { ...p, ...plug } : p);
       } catch (_) {}
-      const phi = Number(plug.porosity) * 100;
-      const k = Number(plug.perm_air);
       $('csSummaryPlug').textContent = plug.plug_name;
       $('csSummaryFormation').textContent = `${plug.formation || '—'} · ${num(plug.depth_md, 1)} m MD`;
       const latest = this.state.models[0];

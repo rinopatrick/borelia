@@ -6,7 +6,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import FormationTop, Zone
+from backend.models import FormationTop
 from backend.routers.zonation import (
     _compute_zone_stats,
     _find_gr_valleys,

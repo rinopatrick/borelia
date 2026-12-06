@@ -85,7 +85,9 @@ def table_counts(path: Path) -> dict[str, int]:
         tables = [row[0] for row in cur.fetchall()]
         counts: dict[str, int] = {}
         for table in tables:
-            cur.execute(f'SELECT COUNT(*) FROM "{table}"')
+            safe = table.replace('"', '""')
+            # Table names are read from sqlite_master.
+            cur.execute(f'SELECT COUNT(*) FROM "{safe}"')  # nosec B608
             counts[table] = int(cur.fetchone()[0])
         return counts
     finally:
@@ -107,7 +109,8 @@ def pg_table_counts(database_url: str) -> dict[str, int]:
             counts: dict[str, int] = {}
             for table in tables:
                 safe = table.replace('"', '""')
-                counts[table] = int(conn.execute(text(f'SELECT COUNT(*) FROM "{safe}"')).scalar() or 0)
+                # Table names are read from pg_tables (public schema).
+                counts[table] = int(conn.execute(text(f'SELECT COUNT(*) FROM "{safe}"')).scalar() or 0)  # nosec B608
             return counts
     finally:
         eng.dispose()

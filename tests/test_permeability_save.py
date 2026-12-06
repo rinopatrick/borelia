@@ -6,7 +6,6 @@ mnemonic PERM_<MODEL> on the same log run, idempotent by overwrite.
 
 from __future__ import annotations
 
-import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app

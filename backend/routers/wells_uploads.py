@@ -11,164 +11,57 @@ RBAC middleware reads the well lock on every write.
 from __future__ import annotations
 
 import csv
-import datetime
 import io
 import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
-    from timeutils import utcnow
-except ImportError:
-    from backend.timeutils import utcnow
-
-try:
-    from curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
-    from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, require_admin, require_interpreter
+    from database import get_db
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
     from las_parser import LASParser
-    from semantics import apply_run_semantics
     from uploads import max_bulk_upload_bytes, read_upload
     from models import (
-        Annotation,
         CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
-        PetroParams,
         ProductionData,
-        Project,
         RFTPoint,
         Well,
-        Zone,
-    )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
 except ImportError:
-    from backend.curve_corrections import (
-        DEFAULT_DRHO_LIMIT,
-        DEFAULT_WASHOUT_INCHES,
-        apply_mask,
-        bad_hole_mask,
-        density_porosity,
-        qc_summary,
-    )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
-    from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, require_admin, require_interpreter
+    from backend.database import get_db
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
     from backend.las_parser import LASParser
-    from backend.semantics import apply_run_semantics
     from backend.uploads import max_bulk_upload_bytes, read_upload
     from backend.models import (
-        WellMember,
-        Annotation,
         CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
-        PetroParams,
         ProductionData,
-        Project,
         RFTPoint,
         Well,
-        Zone,
     )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
-    )
-    from backend.validation import (
-        optional_float,
-        optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
-    )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
 
 try:
     from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin,
+        COMPLETION_COMPONENT_TYPES,
+        _extract_las_coordinates,
+        _parse_iso_date,
+        _persist_non_las_runs,
+        _safe_float,
     )
 except ImportError:
     from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin,
+        COMPLETION_COMPONENT_TYPES,
+        _extract_las_coordinates,
+        _parse_iso_date,
+        _persist_non_las_runs,
+        _safe_float,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
@@ -480,6 +373,17 @@ async def upload_rft_csv(wid: int, file: UploadFile = File(...), db: Session = D
     return {"status": "ok", "inserted": inserted}
 
 
+def _csv_row_float(rec: dict, *keys: str) -> float | None:
+    for k in keys:
+        v = rec.get(k)
+        if v not in (None, ""):
+            try:
+                return float(str(v).strip())
+            except Exception:
+                return None
+    return None
+
+
 @router.post("/{wid}/production/upload-csv")
 async def upload_production_csv(wid: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
     content = await read_upload(file)
@@ -494,30 +398,20 @@ async def upload_production_csv(wid: int, file: UploadFile = File(...), db: Sess
         if not d:
             continue
 
-        def f(*keys):
-            for k in keys:
-                v = rec.get(k)
-                if v not in (None, ""):
-                    try:
-                        return float(str(v).strip())
-                    except Exception:
-                        return None
-            return None
-
         row = ProductionData(
             well_id=wid,
             date=d,
-            oil_rate=f("oil_rate", "OilRate", "oil"),
-            gas_rate=f("gas_rate", "GasRate", "gas"),
-            water_rate=f("water_rate", "WaterRate", "water"),
-            water_cut=f("water_cut", "WaterCut"),
-            gor=f("gor", "GOR"),
-            bhp=f("bhp", "BHP"),
-            whp=f("whp", "WHP"),
-            choke_size=f("choke_size", "ChokeSize"),
-            cumulative_oil=f("cumulative_oil", "CumOil"),
-            cumulative_gas=f("cumulative_gas", "CumGas"),
-            cumulative_water=f("cumulative_water", "CumWater"),
+            oil_rate=_csv_row_float(rec, "oil_rate", "OilRate", "oil"),
+            gas_rate=_csv_row_float(rec, "gas_rate", "GasRate", "gas"),
+            water_rate=_csv_row_float(rec, "water_rate", "WaterRate", "water"),
+            water_cut=_csv_row_float(rec, "water_cut", "WaterCut"),
+            gor=_csv_row_float(rec, "gor", "GOR"),
+            bhp=_csv_row_float(rec, "bhp", "BHP"),
+            whp=_csv_row_float(rec, "whp", "WHP"),
+            choke_size=_csv_row_float(rec, "choke_size", "ChokeSize"),
+            cumulative_oil=_csv_row_float(rec, "cumulative_oil", "CumOil"),
+            cumulative_gas=_csv_row_float(rec, "cumulative_gas", "CumGas"),
+            cumulative_water=_csv_row_float(rec, "cumulative_water", "CumWater"),
             notes=str(rec.get("notes") or rec.get("Notes") or ""),
         )
         db.add(row)

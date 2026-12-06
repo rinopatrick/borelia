@@ -1,5 +1,5 @@
 """Tests for Borelia LAS parser and API endpoints."""
-import sys, os, io, json, math
+import sys, os, math
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if ROOT not in sys.path:
@@ -238,7 +238,7 @@ def test_column_count_mismatch_is_reported():
 def test_empty_las():
     """Empty string should not crash."""
     try:
-        p = _parse("")
+        _parse("")
         # Should either return empty or raise — should NOT crash
         print("✅ test_empty_las (returned empty)")
     except Exception:
@@ -247,7 +247,7 @@ def test_empty_las():
 def test_malformed_las():
     """Malformed input should not crash."""
     try:
-        p = _parse("NOT A LAS FILE\nJUST RANDOM TEXT\n12345")
+        _parse("NOT A LAS FILE\nJUST RANDOM TEXT\n12345")
         print("✅ test_malformed_las (returned)")
     except Exception:
         print("✅ test_malformed_las (raised gracefully)")

@@ -126,7 +126,6 @@ def test_lateral_mode_neighbors_move_together():
     kw = dict(contact_depth_m=2100, inline_spacing_m=25, crossline_spacing_m=25,
               porosity=0.2, water_saturation=0.3, net_to_gross={"low": 0.4, "mode": 0.8, "high": 1.0},
               iterations=300, seed=7)
-    ind = cell_posterior_maps(grid, correlation="none", **kw)
     lat = cell_posterior_maps(grid, correlation="lateral", correlation_range_cells=6.0, **kw)
     assert lat["inputs"]["correlation"] == "lateral"
     # Lateral NTG moves together: the mean column map carries spatial

@@ -6,7 +6,6 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend.models import Well
 
 client = TestClient(app)
 INTERPRETER = {"X-User-Role": "interpreter"}

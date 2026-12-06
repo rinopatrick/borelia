@@ -103,6 +103,7 @@ def test_ops_security_posture_reads_https_real_uid_and_works_without_repo_docs(t
 def test_enforce_rename_policy_runs_before_bootstrap_schema(tmp_path):
     db_file = tmp_path / "should_not_exist.db"
     env = dict(os.environ)
+    env.pop("BORELIA_DATABASE_URL", None)
     env["GEOLOG_DB_PATH"] = str(db_file)
     env["BORELIA_DB_PATH"] = str(db_file)
     env["PYTHONPATH"] = str(ROOT)
@@ -126,8 +127,8 @@ def test_secrets_source_policy_treats_ci_like_dev(monkeypatch):
     main_mod._enforce_secrets_source_policy()
 
 
-def test_wells_data_non_package_imports_include_well_member():
-    src = (ROOT / "backend" / "routers" / "wells_data.py").read_text(encoding="utf-8")
+def test_wells_non_package_imports_include_well_member():
+    src = (ROOT / "backend" / "routers" / "wells.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     imported_per_block: list[set[str]] = []
     for node in tree.body:
@@ -138,7 +139,7 @@ def test_wells_data_non_package_imports_include_well_member():
                     block_names.update(alias.name for alias in stmt.names)
             if block_names:
                 imported_per_block.append(block_names)
-    assert imported_per_block, "Expected `try: from models import ...` block in wells_data.py"
+    assert imported_per_block, "Expected `try: from models import ...` block in wells.py"
     assert "WellMember" in imported_per_block[0]
 
 
@@ -299,7 +300,7 @@ def test_delete_well_cascades_all_children_preserves_audit_and_keeps_state_on_ro
     orig_delete = wells_router._delete_well_data
 
     def _boom_after_delete(session, well_id):
-        res = orig_delete(session, well_id)
+        orig_delete(session, well_id)
         session.flush()
         raise RuntimeError("simulated db commit failure")
 
@@ -484,6 +485,7 @@ def test_unversioned_incomplete_db_refuses_blind_head_stamp(tmp_path):
         conn.close()
 
     env = dict(os.environ)
+    env.pop("BORELIA_DATABASE_URL", None)
     env["BORELIA_DB_PATH"] = str(db_path)
     env["BORELIA_ENV"] = "test"
     env["PYTHONPATH"] = str(ROOT)
@@ -513,6 +515,7 @@ def test_pg_tools_copy_runs_alembic_preserves_triggers_and_rollback(tmp_path):
     dst_db = tmp_path / "pg_dst.db"
 
     env = dict(os.environ)
+    env.pop("BORELIA_DATABASE_URL", None)
     env["BORELIA_DB_PATH"] = str(src_db)
     env["BORELIA_ENV"] = "test"
     env["PYTHONPATH"] = str(ROOT)
@@ -1024,7 +1027,6 @@ def test_backup_drill_compares_restored_counts_against_backup_snapshot(tmp_path,
 
 
 def test_security_evidence_attest_cli_supports_bearer_token_and_file(tmp_path, monkeypatch):
-    import json
     import urllib.request
 
     (tmp_path / "report.json").write_text('{"ok":true}', encoding="utf-8")
@@ -1236,7 +1238,6 @@ def test_state_backend_mutate_well_state_does_not_mutate_default_and_handles_con
         def _inject_conflict_once(raw, default):
             return orig_loads(raw, default)
 
-        orig_execute_calls = {"count": 0}
         from sqlalchemy.engine import Connection
         orig_execute = Connection.execute
 

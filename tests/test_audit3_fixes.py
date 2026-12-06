@@ -65,7 +65,6 @@ def test_breakout_endpoint_recovers_known_shmax(make_well):
     )
     # Physically consistent normal-faulting regime: Shmin < Sv(~5093 psi).
     shmax_true, shmin_true, ucs, alpha = 5500.0, 4000.0, 2500.0, 0.9
-    pid = client.get("/api/projects/", headers=head).json()[0]["id"]
     create = client.post(
         f"/api/wells/{wid}/geomechanics/models",
         headers=head,

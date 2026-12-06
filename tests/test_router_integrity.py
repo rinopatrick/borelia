@@ -24,7 +24,6 @@ from __future__ import annotations
 import builtins
 import pathlib
 import symtable
-import sys
 
 import pytest
 
@@ -187,7 +186,7 @@ def test_project_routes_respond():
         ("GET", f"/api/projects/{pid}/crossplot-matrix", None),
     ]
 
-    for method, path, body in calls:
+    for method, path, _body in calls:
         response = client.get(path, headers=headers)
         assert response.status_code < 500, f"{method} {path} -> {response.status_code} {response.text[:200]}"
 
@@ -337,7 +336,7 @@ def test_well_export_bundle_is_a_valid_zip(make_well):
     from fastapi.testclient import TestClient
 
     from backend.main import SessionLocal, app
-    from backend.models import FormationTop, Well, Zone
+    from backend.models import FormationTop, Zone
 
     client = TestClient(app)
     headers = {"X-User-Role": "interpreter"}

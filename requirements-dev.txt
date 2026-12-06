@@ -5,3 +5,6 @@ pytest==9.1.1
 httpx==0.28.1
 requests==2.34.2
 coverage==7.17.0
+ruff==0.17.6
+bandit==1.9.4
+pip-audit==2.10.1

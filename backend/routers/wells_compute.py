@@ -10,17 +10,10 @@ RBAC middleware reads the well lock on every write.
 
 from __future__ import annotations
 
-import csv
-import datetime
-import io
-import json
-import uuid
-import zipfile
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from starlette.responses import StreamingResponse
 
 try:
     from timeutils import utcnow
@@ -36,18 +29,8 @@ try:
         density_porosity,
         qc_summary,
     )
-    from acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from audit import log_audit as _log_audit
-    from database import SessionLocal, get_db
-    from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
-    from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from las_parser import LASParser
-    from saturation import saturation
+    from database import get_db
+    from deps import get_well_log_run, require_interpreter
     from petro_deterministic import (
         coates_permeability,
         fzi_permeability,
@@ -57,43 +40,17 @@ try:
         vclay as _vclay,
         water_saturation as _water_saturation,
     )
-    from rock_typing import fzi as _calc_fzi
     from semantics import apply_run_semantics
-    from uploads import read_upload
     from models import (
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
     )
     from validation import (
         optional_float,
         optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
 except ImportError:
     from backend.curve_corrections import (
@@ -104,18 +61,8 @@ except ImportError:
         density_porosity,
         qc_summary,
     )
-    from backend.acl import MEMBER_ROLES, can_access_well, membership_role, request_role, request_subject, well_membership_role
-    from backend.audit import log_audit as _log_audit
-    from backend.database import SessionLocal, get_db
-    from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
-    from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.jobs import (
-        register_handler as _register_handler,
-        submit_job as _submit_job,
-        update_job as _update_job,
-    )
-    from backend.las_parser import LASParser
-    from backend.saturation import saturation
+    from backend.database import get_db
+    from backend.deps import get_well_log_run, require_interpreter
     from backend.petro_deterministic import (
         coates_permeability,
         fzi_permeability,
@@ -125,72 +72,30 @@ except ImportError:
         vclay as _vclay,
         water_saturation as _water_saturation,
     )
-    from backend.rock_typing import fzi as _calc_fzi
     from backend.semantics import apply_run_semantics
-    from backend.uploads import read_upload
     from backend.models import (
-        WellMember,
-        Annotation,
-        CompletionData,
-        CurveAlias,
         CurveData,
-        DeviationSurvey,
-        DSTTest,
         FormationTop,
         LogRun,
         PetroParams,
-        ProductionData,
-        Project,
-        RFTPoint,
         Well,
-        Zone,
-    )
-    from backend.well_state import (
-        default_template_lock as _default_template_lock,
-        delete_well_data as _delete_well_data,
-        get_template_lock as _get_template_lock,
-        get_well_lock as _get_well_lock,
-        load_snapshots as _load_snapshots,
-        mutate_snapshots as _mutate_snapshots,
-        set_template_lock as _set_template_lock,
-        set_well_lock as _set_well_lock,
-        snapshot_template_signature as _snapshot_template_signature,
     )
     from backend.validation import (
         optional_float,
         optional_str,
-        pick_typed,
-        require_float,
-        require_int,
-        require_str,
     )
-
-COMPLETION_COMPONENT_TYPES = [
-    "casing", "liner", "tubing", "packer", "perforation", "screen",
-    "cement", "plug", "christmas_tree", "other",
-]
-
-
-# NumPy 2 removed np.trapz; 1.x has only trapz. Use whichever exists.
-_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-
-
 
 try:
     from routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
+        _aligned,
+        _first_curve,
+        _semantic_curves,
     )
 except ImportError:
     from backend.routers.wells import (
-        _to_float_or_none, _extract_las_coordinates, _build_petro_summary,
-        _semantic_curves, _first_curve, _aligned, _safe_float,
-        _persist_non_las_runs, _parse_iso_date, _fit_exponential_decline,
-        _fit_hyperbolic_decline, _compute_eur, _hilbert_transform,
-        _require_well_admin, _trapezoid,
+        _aligned,
+        _first_curve,
+        _semantic_curves,
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])

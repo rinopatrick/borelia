@@ -47,13 +47,6 @@ async function api(base, path, opts = {}) {
         await api(base, `/api/wells/${wid}/production`, { method: 'POST', body: JSON.stringify({ date: d, oil_rate: q }) });
       }
     }
-    // Open the nav groups, then click through like a user. The app renders
-    // nav asynchronously, so retry opening until the target is visible.
-    const openNav = () => page.evaluate(() => {
-      document.querySelectorAll('details').forEach(d => { d.open = true; });
-    });
-    // Dropdown nav: click the group summary (native <details> toggle,
-    // a real user click), then click the revealed button.
     // Navigate via app.switchView (nav mechanics covered by panel smoke);
     // every USER ACTION below is a real button click.
     const goView = async (view) => {

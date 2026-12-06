@@ -242,12 +242,12 @@ def append_audit_entry(
             )
             try:
                 if dialect_name == "postgresql":
-                    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x47454F4C})
+                    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x424F52454C494102})
                 return _append_with_session(session)
             finally:
                 session.close()
         if dialect_name == "postgresql":
-            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x47454F4C})
+            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x424F52454C494102})
         return _append_with_session(db)
 
     if dialect_name == "postgresql":

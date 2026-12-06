@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import LogRun, Project, Well
+from backend.models import Project, Well
 
 client = TestClient(app)
 VIEWER = {"X-User-Role": "viewer"}

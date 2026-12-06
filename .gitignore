@@ -8,22 +8,33 @@ build/
 *.egg
 
 # Virtual environments
-venv/
-.venv/
 .venv*/
+venv/
 env/
 
-# Test/coverage artifacts
+# Test, lint, and coverage artifacts
 .coverage
+.coverage.*
 coverage.xml
 htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+playwright-report/
+test-results/
+borelia-test-*/
+artifactsverify*/
 
 # Database
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
+*.sqlite
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+backend/data/
 
 # IDE
 .vscode/
@@ -39,11 +50,21 @@ Thumbs.db
 # Logs
 *.log
 
-# Environment
+# Environment & secrets
 .env
-.env.local
+.env.*
+!.env.example
+secrets/
+.secrets/
+deploy/secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
 
-# Hermes / Agent tooling
+# Local agent / Playwright / runtime output
 .agent-browser/
 .agents/
 .antigravity-server/
@@ -52,11 +73,7 @@ Thumbs.db
 test-data/
 data/public/
 node_modules/
-backend/artifacts/
 artifacts/
-*.db
-__pycache__/
-
 .tmp-ui/
 
 # Local AI agent config (private, never pushed)

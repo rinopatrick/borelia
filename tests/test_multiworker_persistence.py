@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import pathlib
-import pytest
 
-from backend.jobs import create_job, get_job, list_jobs, update_job, JOBS_FILE
-from backend.observability import record_request, _load_metrics, METRICS_FILE
+from backend.jobs import create_job, get_job, list_jobs, update_job
+from backend.observability import record_request, _load_metrics
 
 
 def test_job_file_persistence(tmp_path, monkeypatch):

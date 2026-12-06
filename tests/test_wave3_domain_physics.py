@@ -542,7 +542,7 @@ def test_geomech_unhalved_kirsch_frac_gradient_and_forward_collapse_parity():
     }
     out = geomech_compute(_geomech_sem(10000.0, 75.0), params, None)
     c = out["curves"]
-    sv, pp, shmin, shmax = c["SV"][0], c["PP"][0], c["SHMIN"][0], c["SHMAX"][0]
+    _sv, pp, shmin, shmax = c["SV"][0], c["PP"][0], c["SHMIN"][0], c["SHMAX"][0]
     tvd = c["TVD"][0]
     expected_mw_max = (3.0 * shmin - shmax - 0.9 * pp + 100.0) / (0.052 * tvd)
     expected_mw_min = max(0.0, (3.0 * shmax - shmin - 0.9 * pp - 5000.0) / (0.052 * tvd))
@@ -624,7 +624,6 @@ def test_geomech_elastic_moduli_guards_vp_equal_vs_without_warning():
 
 def test_geomech_breakout_calibration_normalizes_si_depth_to_feet(make_well):
     """Breakout calibration on an SI (metre-depth) well must match an identical field-unit well."""
-    import math
 
     # 1525 m ≈ 5003.28 ft; compare identical physical well in FIELD vs SI units.
     n = 11
@@ -1218,7 +1217,6 @@ def test_crossplot_matrix_samples_full_depth_range(make_well):
 
 def test_approval_governance_snapshot_core_geomech_and_image_logs(make_well):
     """Verify snapshot diff bottom_depth, double-approval 409, timestamps, and approved immutability."""
-    import io as _io
     import struct as _struct
     import zlib as _zlib
 

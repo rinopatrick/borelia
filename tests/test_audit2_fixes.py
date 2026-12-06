@@ -7,7 +7,7 @@ import pytest
 
 from backend.decline import compute_eur, fit_best, fit_exponential
 from backend.geomechanics import compute as geomech_compute
-from backend.saturation_height import apply_model, fit_model
+from backend.saturation_height import fit_model
 from backend.velocity import time_to_depth_ms
 
 

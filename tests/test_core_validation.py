@@ -63,7 +63,7 @@ def test_core_validation_rejects_bad_input():
 
 def test_core_validation_endpoint(make_well):
     from fastapi.testclient import TestClient
-    from backend.main import SessionLocal, app
+    from backend.main import app
     import csv
     tclient = TestClient(app)
     admin = {"X-User-Role": "admin"}

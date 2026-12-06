@@ -12,8 +12,8 @@ fi
 PYTHON_VERSION="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
 python3 - <<'PY'
 import sys
-if sys.version_info < (3, 9):
-    raise SystemExit("❌ Python 3.9+ is required.")
+if sys.version_info < (3, 11):
+    raise SystemExit("❌ Python 3.11+ is required.")
 PY
 
 echo "✅ Using Python ${PYTHON_VERSION}"
