@@ -11,6 +11,7 @@ state lives.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -204,23 +205,24 @@ def mutate_well_state(key: str, fn, default: Any = None, retries: int = 5) -> An
                 {"key": key},
             ).first()
             if row is None:
-                payload = default
+                payload = copy.deepcopy(default)
                 result = fn(payload)
                 try:
-                    conn.execute(
-                        text(
-                            """
-                            INSERT INTO shared_well_state (key, payload, version, updated_at)
-                            VALUES (:key, :payload, 0, :updated_at)
-                            """
-                        ),
-                        {"key": key, "payload": _json(payload, None), "updated_at": time.time()},
-                    )
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                """
+                                INSERT INTO shared_well_state (key, payload, version, updated_at)
+                                VALUES (:key, :payload, 0, :updated_at)
+                                """
+                            ),
+                            {"key": key, "payload": _json(payload, None), "updated_at": time.time()},
+                        )
                     return result
                 except IntegrityError:
                     pass
             else:
-                payload = _loads(row[0], default)
+                payload = _loads(row[0], copy.deepcopy(default))
                 result = fn(payload)
                 updated = conn.execute(
                     text(
@@ -295,7 +297,7 @@ def create_job(job_id: str, job_type: str, payload: dict[str, Any], created_at: 
         )
 
 
-def update_job(job_id: str, **fields) -> None:
+def update_job(job_id: str, *, expected_worker_id: str | None = None, **fields) -> bool:
     assignments = []
     params: dict[str, Any] = {"id": job_id}
     for key, value in fields.items():
@@ -307,6 +309,9 @@ def update_job(job_id: str, **fields) -> None:
             value = int(value or 0)
         assignments.append(f"{key} = :{key}")
         params[key] = value
+    if "result" in fields:
+        assignments.append("result = :result")
+        params["result"] = _json(fields["result"], None)
     if "status" in fields:
         assignments.append("status = :status")
         params["status"] = str(fields.get("status") or "queued")
@@ -317,20 +322,21 @@ def update_job(job_id: str, **fields) -> None:
         assignments.append("started_epoch = :started_epoch")
         params["started_epoch"] = time.time()
     if not assignments:
-        return
+        return False
+    where = "WHERE id = :id"
+    if expected_worker_id is not None:
+        where += " AND worker_id = :expected_worker_id"
+        params["expected_worker_id"] = expected_worker_id
     with engine.begin() as conn:
-        conn.execute(
-            text(f"UPDATE shared_jobs SET {', '.join(assignments)} WHERE id = :id"),
+        updated = conn.execute(
+            text(f"UPDATE shared_jobs SET {', '.join(assignments)} {where}"),
             params,
         )
+        return updated.rowcount == 1
 
 
 def update_job_result(job_id: str, result: Any) -> None:
-    with engine.begin() as conn:
-        conn.execute(
-            text("UPDATE shared_jobs SET result = :result WHERE id = :id"),
-            {"id": job_id, "result": _json(result, None)},
-        )
+    update_job(job_id, result=result)
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
@@ -347,10 +353,38 @@ def list_jobs() -> list[dict[str, Any]]:
     return [_job_row(row) for row in rows]
 
 
-def claim_job(job_id: str, worker_id: str, stale_seconds: int) -> dict[str, Any] | None:
+def _mark_dead_letter_if_exhausted(conn, job_id: str, cutoff: float, now: float, max_attempts: int) -> bool:
+    updated = conn.execute(
+        text(
+            """
+            UPDATE shared_jobs
+            SET status = 'dead_letter',
+                error = :err,
+                finished_at = :finished_at,
+                finished_epoch = :now
+            WHERE id = :id
+              AND attempts >= :max_attempts
+              AND status = 'running'
+              AND (started_epoch IS NULL OR started_epoch < :cutoff)
+            """
+        ),
+        {
+            "id": job_id,
+            "err": f"exceeded max attempts ({max_attempts})",
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "now": now,
+            "cutoff": cutoff,
+            "max_attempts": max_attempts,
+        },
+    )
+    return updated.rowcount == 1
+
+
+def claim_job(job_id: str, worker_id: str, stale_seconds: int, max_attempts: int = 3) -> dict[str, Any] | None:
     now = time.time()
     cutoff = now - stale_seconds
     with engine.begin() as conn:
+        _mark_dead_letter_if_exhausted(conn, job_id, cutoff, now, max_attempts)
         updated = conn.execute(
             text(
                 """
@@ -365,6 +399,7 @@ def claim_job(job_id: str, worker_id: str, stale_seconds: int) -> dict[str, Any]
                     finished_at = NULL,
                     finished_epoch = NULL
                 WHERE id = :id
+                  AND attempts < :max_attempts
                   AND (
                     status IN ('queued', 'retrying')
                     OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff))
@@ -377,6 +412,7 @@ def claim_job(job_id: str, worker_id: str, stale_seconds: int) -> dict[str, Any]
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                 "now": now,
                 "cutoff": cutoff,
+                "max_attempts": max_attempts,
             },
         )
         if updated.rowcount != 1:
@@ -387,40 +423,117 @@ def claim_job(job_id: str, worker_id: str, stale_seconds: int) -> dict[str, Any]
     return _job_row(row) if row else None
 
 
-def requeue_job(job_id: str, stale_seconds: int) -> bool:
-    cutoff = time.time() - stale_seconds
+def requeue_job(
+    job_id: str,
+    stale_seconds: int,
+    *,
+    include_fresh_queued: bool = True,
+    queued_stale_seconds: int = 120,
+    max_attempts: int = 3,
+) -> bool:
+    now = time.time()
+    cutoff = now - stale_seconds
+    queued_cutoff = now - queued_stale_seconds
     with engine.begin() as conn:
+        if _mark_dead_letter_if_exhausted(conn, job_id, cutoff, now, max_attempts):
+            return False
+        queued_clause = (
+            "status = 'queued'"
+            if include_fresh_queued
+            else "(status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))"
+        )
+        params: dict[str, Any] = {"id": job_id, "cutoff": cutoff, "max_attempts": max_attempts}
+        if not include_fresh_queued:
+            params["queued_cutoff"] = queued_cutoff
         updated = conn.execute(
             text(
-                """
+                f"""
                 UPDATE shared_jobs
                 SET status = 'queued', worker_id = NULL, started_at = NULL,
                     started_epoch = NULL, finished_at = NULL, finished_epoch = NULL
                 WHERE id = :id
-                  AND (status = 'queued'
+                  AND attempts < :max_attempts
+                  AND ({queued_clause}
                        OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff)))
                 """
             ),
-            {"id": job_id, "cutoff": cutoff},
+            params,
         )
     return updated.rowcount == 1
 
 
-def recoverable_job_ids(stale_seconds: int) -> list[str]:
-    cutoff = time.time() - stale_seconds
+def recoverable_job_ids(
+    stale_seconds: int,
+    *,
+    include_fresh_queued: bool = True,
+    queued_stale_seconds: int = 120,
+) -> list[str]:
+    now = time.time()
+    cutoff = now - stale_seconds
+    queued_cutoff = now - queued_stale_seconds
+    queued_clause = (
+        "status = 'queued'"
+        if include_fresh_queued
+        else "(status = 'queued' AND (created_epoch IS NULL OR created_epoch < :queued_cutoff))"
+    )
+    params: dict[str, Any] = {"cutoff": cutoff}
+    if not include_fresh_queued:
+        params["queued_cutoff"] = queued_cutoff
     with engine.connect() as conn:
         rows = conn.execute(
             text(
-                """
+                f"""
                 SELECT id FROM shared_jobs
-                WHERE status = 'queued'
+                WHERE {queued_clause}
                    OR (status = 'running' AND (started_epoch IS NULL OR started_epoch < :cutoff))
                 ORDER BY created_epoch
                 """
             ),
-            {"cutoff": cutoff},
+            params,
         ).all()
     return [str(row[0]) for row in rows]
+
+
+def purge_expired_rate_limits() -> int:
+    now = time.time()
+    with engine.begin() as conn:
+        r1 = conn.execute(text("DELETE FROM shared_rate_buckets WHERE reset_at <= :now"), {"now": now})
+        r2 = conn.execute(text("DELETE FROM shared_rate_locks WHERE until <= :now"), {"now": now})
+        return int((r1.rowcount or 0) + (r2.rowcount or 0))
+
+
+def purge_old_jobs(max_age_seconds: int = 604800) -> int:
+    cutoff = time.time() - max(1, int(max_age_seconds))
+    with engine.begin() as conn:
+        res = conn.execute(
+            text(
+                """
+                DELETE FROM shared_jobs
+                WHERE status IN ('done', 'failed', 'dead_letter')
+                  AND COALESCE(finished_epoch, created_epoch) < :cutoff
+                """
+            ),
+            {"cutoff": cutoff},
+        )
+        return int(res.rowcount or 0)
+
+
+def purge_stale_metric_workers(max_age_seconds: int = 86400, keep_worker_id: str | None = None) -> int:
+    cutoff = time.time() - max(1, int(max_age_seconds))
+    with engine.begin() as conn:
+        if keep_worker_id:
+            res = conn.execute(
+                text(
+                    "DELETE FROM shared_metric_workers WHERE updated_at < :cutoff AND worker_id != :keep"
+                ),
+                {"cutoff": cutoff, "keep": keep_worker_id},
+            )
+        else:
+            res = conn.execute(
+                text("DELETE FROM shared_metric_workers WHERE updated_at < :cutoff"),
+                {"cutoff": cutoff},
+            )
+        return int(res.rowcount or 0)
 
 
 def reset_jobs() -> None:

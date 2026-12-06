@@ -31,7 +31,7 @@ class Well(Base):
     __tablename__ = "wells"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
     name = Column(String(200), nullable=False)
     uwi = Column(String(100), default="")       # Unique Well Identifier
     api_number = Column(String(100), default="") # API number
@@ -69,7 +69,7 @@ class LogRun(Base):
     __tablename__ = "log_runs"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     run_number = Column(Integer, default=1)
     filename = Column(String(500), nullable=False)
     las_version = Column(String(10), default="2.0")
@@ -81,6 +81,7 @@ class LogRun(Base):
     curves_json = Column(Text, default="[]")  # JSON array of curve definitions
     parameters_json = Column(Text, default="[]")
     uploaded_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, nullable=True)
 
     well = relationship("Well", back_populates="log_runs")
     curve_data = relationship("CurveData", back_populates="log_run", cascade="all, delete-orphan")
@@ -94,7 +95,7 @@ class DepthControlPoint(Base):
     __tablename__ = "depth_control_points"
 
     id = Column(Integer, primary_key=True, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, index=True)
     md = Column(Float, nullable=False)
     corrected_depth = Column(Float, nullable=False)
     sort_order = Column(Integer, default=0)
@@ -111,8 +112,8 @@ class NmrInversion(Base):
     __tablename__ = "nmr_inversions"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, index=True)
     method = Column(String(50), default="nnls")
     t2_bins_json = Column(Text, default="[]")
     cutoff_ms = Column(Float, default=33.0)
@@ -130,7 +131,7 @@ class NmrDistribution(Base):
     __tablename__ = "nmr_distributions"
 
     id = Column(Integer, primary_key=True, index=True)
-    inversion_id = Column(Integer, ForeignKey("nmr_inversions.id"), nullable=False, unique=True, index=True)
+    inversion_id = Column(Integer, ForeignKey("nmr_inversions.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     n_depth = Column(Integer, default=0)
     n_bins = Column(Integer, default=0)
     depth_binary = Column(LargeBinary, nullable=True)
@@ -142,7 +143,7 @@ class CurveData(Base):
     __tablename__ = "curve_data"
 
     id = Column(Integer, primary_key=True, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False)
     mnemonic = Column(String(50), nullable=False)
     unit = Column(String(50), default="")
     description = Column(Text, default="")
@@ -159,7 +160,7 @@ class FormationTop(Base):
     __tablename__ = "formation_tops"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     formation_name = Column(String(200), nullable=False)
     depth = Column(Float, nullable=False)
     top_depth = Column(Float, nullable=True)
@@ -177,7 +178,7 @@ class Annotation(Base):
     __tablename__ = "annotations"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     depth = Column(Float, nullable=False)
     text = Column(Text, nullable=False)
     annotation_type = Column(String(50), default="note")  # note, flag, zone
@@ -189,7 +190,7 @@ class DSTTest(Base):
     __tablename__ = "dst_tests"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     test_number = Column(String(100), default="")
     top_depth = Column(Float, nullable=False)
     bottom_depth = Column(Float, nullable=False)
@@ -212,7 +213,7 @@ class RFTPoint(Base):
     __tablename__ = "rft_points"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     depth = Column(Float, nullable=False)
     pressure = Column(Float, nullable=False)
     mobility = Column(Float, nullable=True)
@@ -228,7 +229,7 @@ class CompletionData(Base):
     __tablename__ = "completion_data"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     depth_top = Column(Float, nullable=False)
     depth_base = Column(Float, nullable=False)
     component_type = Column(String(50), nullable=False)
@@ -244,7 +245,7 @@ class ProductionData(Base):
     __tablename__ = "production_data"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     date = Column(Date, nullable=False, index=True)
     oil_rate = Column(Float, nullable=True)          # bbl/d
     gas_rate = Column(Float, nullable=True)          # mcf/d
@@ -267,7 +268,7 @@ class Zone(Base):
     __tablename__ = "zones"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     name = Column(String(200), nullable=False)
     top_depth = Column(Float, nullable=False)
     bottom_depth = Column(Float, nullable=False)
@@ -283,8 +284,8 @@ class CorrelationMarker(Base):
     __tablename__ = "correlation_markers"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_a_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
-    well_b_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_a_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
+    well_b_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     a_depth = Column(Float, nullable=False)
     b_depth = Column(Float, nullable=False)
     label = Column(String(100), default="")
@@ -295,8 +296,8 @@ class CorrelationProfile(Base):
     __tablename__ = "correlation_profiles"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_a_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
-    well_b_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_a_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
+    well_b_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     curve = Column(String(50), default="GR")
     depth_shift = Column(Float, default=0.0)
     stretch = Column(Float, default=1.0)
@@ -310,7 +311,7 @@ class PetroParams(Base):
     __tablename__ = "petro_params"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, unique=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, unique=True)
     saturation_model = Column(String(50), default="archie")  # archie / simandoux / indonesian / dual_water
     a = Column(Float, default=1.0)
     m = Column(Float, default=2.0)
@@ -333,7 +334,7 @@ class LogRunDepthShift(Base):
     __tablename__ = "log_run_depth_shifts"
 
     id = Column(Integer, primary_key=True, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, unique=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, unique=True)
     shift = Column(Float, default=0.0)
     stretch = Column(Float, default=1.0)
     notes = Column(Text, default="")
@@ -347,7 +348,7 @@ class CurveAlias(Base):
     __tablename__ = "curve_aliases"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     original_mnemonic = Column(String(50), nullable=False)
     alias_mnemonic = Column(String(50), nullable=False)
     created_at = Column(DateTime, default=utcnow)
@@ -359,7 +360,7 @@ class DeviationSurvey(Base):
     __tablename__ = "deviation_surveys"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False)
     md = Column(Float, nullable=False)
     inc = Column(Float, nullable=False)
     azi = Column(Float, nullable=False)
@@ -378,7 +379,7 @@ class CoreDataset(Base):
     __tablename__ = "core_datasets"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     version = Column(Integer, default=1)
     status = Column(String(20), default="draft", index=True)
     source = Column(String(200), default="")
@@ -396,9 +397,9 @@ class CorePlug(Base):
     __tablename__ = "core_plugs"
 
     id = Column(Integer, primary_key=True, index=True)
-    dataset_id = Column(Integer, ForeignKey("core_datasets.id"), nullable=False, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    rock_type_id = Column(Integer, ForeignKey("rock_types.id"), nullable=True, index=True)
+    dataset_id = Column(Integer, ForeignKey("core_datasets.id", ondelete="CASCADE"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    rock_type_id = Column(Integer, ForeignKey("rock_types.id", ondelete="SET NULL"), nullable=True, index=True)
     plug_name = Column(String(120), nullable=False)
     depth_md = Column(Float, nullable=False)
     depth_tvd = Column(Float, nullable=True)
@@ -431,7 +432,7 @@ class CoreMeasurement(Base):
     __tablename__ = "core_measurements"
 
     id = Column(Integer, primary_key=True, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
     measurement_type = Column(String(50), nullable=False, index=True)
     method = Column(String(80), default="")
     value = Column(Float, nullable=False)
@@ -447,7 +448,7 @@ class CapillaryPressure(Base):
     __tablename__ = "capillary_pressure"
 
     id = Column(Integer, primary_key=True, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
     test_type = Column(String(30), default="drainage")
     sigma = Column(Float, default=72.0)
     cos_theta = Column(Float, default=1.0)
@@ -461,7 +462,7 @@ class RelativePerm(Base):
     __tablename__ = "relative_perm"
 
     id = Column(Integer, primary_key=True, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
     points_json = Column(Text, default="[]")
     method = Column(String(80), default="")
     quality = Column(String(20), default="")
@@ -473,7 +474,7 @@ class CorePhoto(Base):
     __tablename__ = "core_photos"
 
     id = Column(Integer, primary_key=True, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
     file_path = Column(String(500), nullable=False)
     caption = Column(Text, default="")
     scale = Column(String(100), default="")
@@ -487,7 +488,7 @@ class ThinSection(Base):
     __tablename__ = "thin_sections"
 
     id = Column(Integer, primary_key=True, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
     file_path = Column(String(500), nullable=False)
     caption = Column(Text, default="")
     description = Column(Text, default="")
@@ -500,7 +501,7 @@ class RockType(Base):
     __tablename__ = "rock_types"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     color = Column(String(20), default="#58a6ff")
     description = Column(Text, default="")
@@ -512,12 +513,12 @@ class FlowUnit(Base):
     __tablename__ = "flow_units"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     version = Column(Integer, default=1)
     cluster_index = Column(Integer, nullable=False)
     fzi_min = Column(Float, nullable=True)
     fzi_max = Column(Float, nullable=True)
-    rock_type_id = Column(Integer, ForeignKey("rock_types.id"), nullable=True)
+    rock_type_id = Column(Integer, ForeignKey("rock_types.id", ondelete="SET NULL"), nullable=True)
     stats_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=utcnow)
 
@@ -527,8 +528,8 @@ class Contact(Base):
     __tablename__ = "contacts"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    zone_id = Column(Integer, ForeignKey("zones.id"), nullable=True, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    zone_id = Column(Integer, ForeignKey("zones.id", ondelete="SET NULL"), nullable=True, index=True)
     contact_type = Column(String(20), default="FWL")
     depth = Column(Float, nullable=False)
     source = Column(String(200), default="")
@@ -541,8 +542,8 @@ class SaturationHeightModel(Base):
     __tablename__ = "saturation_height_models"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    rock_type_id = Column(Integer, ForeignKey("rock_types.id"), nullable=True, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    rock_type_id = Column(Integer, ForeignKey("rock_types.id", ondelete="SET NULL"), nullable=True, index=True)
     model_type = Column(String(50), nullable=False)
     version = Column(Integer, default=1)
     status = Column(String(20), default="draft", index=True)
@@ -550,7 +551,7 @@ class SaturationHeightModel(Base):
     r2 = Column(Float, nullable=True)
     residual = Column(Float, nullable=True)
     input_hash = Column(String(64), default="")
-    contact_id = Column(Integer, ForeignKey("contacts.id"), nullable=True)
+    contact_id = Column(Integer, ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
     created_by = Column(String(120), default="")
     created_at = Column(DateTime, default=utcnow)
     approved_by = Column(String(120), default="")
@@ -565,8 +566,8 @@ class GeomechanicsModel(Base):
     __tablename__ = "geomechanics_models"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    zone_id = Column(Integer, ForeignKey("zones.id"), nullable=True, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    zone_id = Column(Integer, ForeignKey("zones.id", ondelete="SET NULL"), nullable=True, index=True)
     version = Column(Integer, default=1)
     status = Column(String(20), default="draft", index=True)
     model_type = Column(String(50), default="screening")
@@ -585,8 +586,8 @@ class GeomechanicsRun(Base):
     __tablename__ = "geomechanics_runs"
 
     id = Column(Integer, primary_key=True, index=True)
-    model_id = Column(Integer, ForeignKey("geomechanics_models.id"), nullable=False, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("geomechanics_models.id", ondelete="CASCADE"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, index=True)
     depth_top = Column(Float, nullable=True)
     depth_bottom = Column(Float, nullable=True)
     summary_json = Column(Text, default="{}")
@@ -603,8 +604,8 @@ class ImageAsset(Base):
     __tablename__ = "image_assets"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=True, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="SET NULL"), nullable=True, index=True)
     image_type = Column(String(50), default="manual")
     source = Column(String(120), default="")
     file_path = Column(Text, nullable=False)
@@ -626,7 +627,7 @@ class DipPick(Base):
     __tablename__ = "dip_picks"
 
     id = Column(Integer, primary_key=True, index=True)
-    asset_id = Column(Integer, ForeignKey("image_assets.id"), nullable=False, index=True)
+    asset_id = Column(Integer, ForeignKey("image_assets.id", ondelete="CASCADE"), nullable=False, index=True)
     depth = Column(Float, nullable=False)
     dip_angle = Column(Float, nullable=False)
     dip_azimuth = Column(Float, nullable=False)
@@ -649,9 +650,9 @@ class CoreDepthMatch(Base):
     __tablename__ = "core_depth_matches"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    plug_id = Column(Integer, ForeignKey("core_plugs.id"), nullable=False, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    plug_id = Column(Integer, ForeignKey("core_plugs.id", ondelete="CASCADE"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, index=True)
     core_md = Column(Float, nullable=False)
     log_md = Column(Float, nullable=False)
     shift = Column(Float, default=0.0)
@@ -713,7 +714,7 @@ class SeismicLine(Base):
     __tablename__ = "seismic_lines"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(200), nullable=False)
     filename = Column(String(255), default="")
     file_path = Column(String(500), nullable=False)
@@ -741,7 +742,7 @@ class SeismicHorizon(Base):
     __tablename__ = "seismic_horizons"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     color = Column(String(20), default="#f0883e")
     mode = Column(String(20), default="line")
@@ -759,7 +760,7 @@ class SeismicFault(Base):
     __tablename__ = "seismic_faults"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     color = Column(String(20), default="#f85149")
     picks_json = Column(Text, default="[]")
@@ -776,10 +777,10 @@ class Prospect(Base):
     __tablename__ = "prospects"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=True)
-    surface_id = Column(Integer, ForeignKey("seismic_surfaces.id"), nullable=True)
-    base_surface_id = Column(Integer, ForeignKey("seismic_surfaces.id"), nullable=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="SET NULL"), nullable=True)
+    surface_id = Column(Integer, ForeignKey("seismic_surfaces.id", ondelete="SET NULL"), nullable=True)
+    base_surface_id = Column(Integer, ForeignKey("seismic_surfaces.id", ondelete="SET NULL"), nullable=True)
     name = Column(String(160), nullable=False)
     fluid_type = Column(String(20), default="oil")
     contact_depth_m = Column(Float, nullable=True)
@@ -795,7 +796,7 @@ class SeismicMigration(Base):
     __tablename__ = "seismic_migrations"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(160), nullable=False)
     velocity_m_s = Column(Float, nullable=False)
     inline_spacing_m = Column(Float, nullable=False)
@@ -814,7 +815,7 @@ class ProspectPortfolio(Base):
     __tablename__ = "prospect_portfolios"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(160), nullable=False)
     inputs_json = Column(Text, default="{}")
     result_json = Column(Text, default="{}")
@@ -827,8 +828,8 @@ class WellSeismicTie(Base):
     __tablename__ = "well_seismic_ties"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(160), nullable=False)
     inline = Column(Integer, nullable=False)
     crossline = Column(Integer, nullable=False)
@@ -845,14 +846,14 @@ class FaultSurface(Base):
     __tablename__ = "fault_surfaces"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
-    link_id = Column(Integer, ForeignKey("seismic_fault_links.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
+    link_id = Column(Integer, ForeignKey("seismic_fault_links.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(160), nullable=False)
     grid_json = Column(Text, default="[]")
     inlines_json = Column(Text, default="[]")
     crosslines_json = Column(Text, default="[]")
     domain = Column(String(20), default="time")
-    velocity_model_id = Column(Integer, ForeignKey("velocity_models.id"), nullable=True)
+    velocity_model_id = Column(Integer, ForeignKey("velocity_models.id", ondelete="SET NULL"), nullable=True)
     stats_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=utcnow)
 
@@ -863,7 +864,7 @@ class VelocityModel(Base):
     __tablename__ = "velocity_models"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     kind = Column(String(20), default="constant")
     velocity_m_s = Column(Float, nullable=True)
@@ -877,7 +878,7 @@ class SeismicSurface(Base):
     __tablename__ = "seismic_surfaces"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     grid_json = Column(Text, default="[]")
     inlines_json = Column(Text, default="[]")
@@ -889,7 +890,7 @@ class SeismicSurface(Base):
     depth_grid_json = Column(Text, default="[]")
     depth_stats_json = Column(Text, default="{}")
     compartments_json = Column(Text, default="[]")
-    velocity_model_id = Column(Integer, ForeignKey("velocity_models.id"), nullable=True)
+    velocity_model_id = Column(Integer, ForeignKey("velocity_models.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
     line = relationship("SeismicLine", back_populates="surfaces")
@@ -901,7 +902,7 @@ class SeismicFaultLink(Base):
     __tablename__ = "seismic_fault_links"
 
     id = Column(Integer, primary_key=True, index=True)
-    line_id = Column(Integer, ForeignKey("seismic_lines.id"), nullable=False, index=True)
+    line_id = Column(Integer, ForeignKey("seismic_lines.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(120), nullable=False)
     color = Column(String(20), default="#f85149")
     points_json = Column(Text, default="[]")
@@ -924,8 +925,8 @@ class SourceRockAnalysis(Base):
     __tablename__ = "source_rock_analyses"
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
-    log_run_id = Column(Integer, ForeignKey("log_runs.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
+    log_run_id = Column(Integer, ForeignKey("log_runs.id", ondelete="CASCADE"), nullable=False, index=True)
     method = Column(String(30), nullable=False, default="passey")
     porosity_mode = Column(String(20), default="sonic")
     lom = Column(Float, nullable=True)
@@ -990,8 +991,9 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=True)
+    # Decoupled from projects/wells FKs so deleting entities preserves immutable audit rows.
+    project_id = Column(Integer, nullable=True, index=True)
+    well_id = Column(Integer, nullable=True, index=True)
     action = Column(String(100), nullable=False)  # upload, compute, export, edit, delete
     entity_type = Column(String(50), default="")  # well, top, zone, curve, petro_params
     entity_id = Column(Integer, nullable=True)
@@ -1034,7 +1036,7 @@ class WellMember(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    well_id = Column(Integer, ForeignKey("wells.id"), nullable=False, index=True)
+    well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     subject = Column(String(160), nullable=False, index=True)
     role = Column(String(20), nullable=False, default="viewer")
     created_at = Column(DateTime, default=utcnow)
@@ -1051,7 +1053,7 @@ class ProjectMember(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     subject = Column(String(160), nullable=False, index=True)
     role = Column(String(20), nullable=False, default="viewer")
     created_at = Column(DateTime, default=utcnow)

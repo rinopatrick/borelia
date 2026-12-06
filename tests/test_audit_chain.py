@@ -20,7 +20,7 @@ import json
 
 from fastapi.testclient import TestClient
 
-from backend.audit import _canonical_payload, append_audit_entry
+from backend.audit import _canonical_payload, _canonical_payload_v1, _format_audit_ts, append_audit_entry
 from backend.database import SessionLocal
 from backend.main import app
 from backend.models import AuditLog
@@ -95,20 +95,40 @@ def test_entry_hash_matches_the_canonical_payload():
 
     mismatched = []
     for row in rows:
-        canonical = _canonical_payload(
+        status_val = int(row.status_code) if row.status_code is not None else 0
+        canonical_v2 = _canonical_payload(
             request_id=row.request_id or "",
             subject=row.auth_subject or "",
             role=row.auth_role or "viewer",
             method=row.method or "",
             path=row.route_path or "",
-            status_code=int(row.status_code) if row.status_code is not None else 0,
+            status_code=status_val,
+            payload_hash=row.payload_hash or "",
+            prev_hash=row.prev_hash or "",
+            well_id=row.well_id,
+            project_id=row.project_id,
+            action=row.action or "",
+            entity_type=row.entity_type or "",
+            entity_id=row.entity_id,
+            details=row.details or "",
+            user_label=row.user_label or "local",
+            created_at=_format_audit_ts(row.created_at),
+        )
+        canonical_v1 = _canonical_payload_v1(
+            request_id=row.request_id or "",
+            subject=row.auth_subject or "",
+            role=row.auth_role or "viewer",
+            method=row.method or "",
+            path=row.route_path or "",
+            status_code=status_val,
             payload_hash=row.payload_hash or "",
             prev_hash=row.prev_hash or "",
             well_id=row.well_id,
             project_id=row.project_id,
         )
-        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        if recomputed != (row.entry_hash or ""):
+        recomputed_v2 = hashlib.sha256(canonical_v2.encode("utf-8")).hexdigest()
+        recomputed_v1 = hashlib.sha256(canonical_v1.encode("utf-8")).hexdigest()
+        if (row.entry_hash or "").lower() not in {recomputed_v2, recomputed_v1}:
             mismatched.append(row.id)
     assert mismatched == [], f"entry_hash does not match its payload: {mismatched[:5]}"
 

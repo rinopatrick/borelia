@@ -6,12 +6,13 @@ Extracted from backend/main.py; the helpers below were used only by these routes
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime
 import hashlib
 
 import numpy as np
 from email.utils import format_datetime, parsedate_to_datetime
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 try:
@@ -38,9 +39,26 @@ except ImportError:
 
 router = APIRouter(prefix="/api/log-runs", tags=["log-runs"])
 
-# In-memory original-value snapshots for curve point edits.
+# In-memory original-value snapshots for curve point edits (bounded LRU).
 # Keyed by "<log_run_id>:<mnemonic>" -> {"index": original_value}
-CURVE_EDIT_ORIGINALS = {}
+MAX_CURVE_EDIT_CACHE_KEYS = 200
+MAX_CURVE_EDIT_POINTS_PER_KEY = 50000
+CURVE_EDIT_ORIGINALS: OrderedDict[str, dict] = OrderedDict()
+
+
+def _record_curve_edit_original(key: str, idx: int, value: float | None) -> None:
+    originals = CURVE_EDIT_ORIGINALS.get(key)
+    if originals is None:
+        originals = {}
+        CURVE_EDIT_ORIGINALS[key] = originals
+    else:
+        CURVE_EDIT_ORIGINALS.move_to_end(key)
+    while len(CURVE_EDIT_ORIGINALS) > MAX_CURVE_EDIT_CACHE_KEYS:
+        CURVE_EDIT_ORIGINALS.popitem(last=False)
+    if idx not in originals:
+        if len(originals) >= MAX_CURVE_EDIT_POINTS_PER_KEY:
+            originals.pop(next(iter(originals)))
+        originals[idx] = value
 
 
 def _httpdate(dt: datetime.datetime) -> str:
@@ -164,6 +182,9 @@ def delete_log_run(lr_id: int, db: Session = Depends(get_db)):
     db.query(LogRunDepthShift).filter(LogRunDepthShift.log_run_id == lr_id).delete()
     db.delete(lr)
     db.commit()
+    prefix = f"{lr_id}:"
+    for key in [k for k in CURVE_EDIT_ORIGINALS if k.startswith(prefix)]:
+        CURVE_EDIT_ORIGINALS.pop(key, None)
 
 
 @router.post("/diff")
@@ -370,6 +391,7 @@ def replace_depth_control_points(lr_id: int, data: dict, db: Session = Depends(g
         db.add(DepthControlPoint(
             log_run_id=lr_id, md=md, corrected_depth=corrected, sort_order=order,
         ))
+    lr.updated_at = utcnow()
     db.commit()
     return {"status": "ok", "count": len(prepared)}
 
@@ -379,6 +401,7 @@ def clear_depth_control_points(lr_id: int, db: Session = Depends(get_db)):
     if not lr:
         raise HTTPException(404, "Log run not found")
     db.query(DepthControlPoint).filter(DepthControlPoint.log_run_id == lr_id).delete()
+    lr.updated_at = utcnow()
     db.commit()
 
 @router.post("/{lr_id}/data")
@@ -414,14 +437,16 @@ def get_curve_data(
         lr_id, mnemonics, start, stop, step,
         extra=result["metadata"]["input_hash"],
     )
-    last_modified_dt = (lr.uploaded_at or utcnow()).replace(tzinfo=datetime.timezone.utc)
+    last_modified_dt = ((lr.updated_at or lr.uploaded_at) or utcnow()).replace(
+        microsecond=0, tzinfo=datetime.timezone.utc
+    )
     headers["Last-Modified"] = _httpdate(last_modified_dt)
 
     if if_none_match and if_none_match.strip() == headers["ETag"]:
-        return SafeJSONResponse(status_code=304, content=None, headers=headers)
+        return Response(status_code=304, headers=headers)
     ims = _parse_if_modified_since(if_modified_since)
     if ims is not None and last_modified_dt <= ims:
-        return SafeJSONResponse(status_code=304, content=None, headers=headers)
+        return Response(status_code=304, headers=headers)
 
     content = dict(result["curves"])
     content["semantics"] = result["metadata"]
@@ -635,6 +660,7 @@ def save_depth_shift(lr_id: int, data: dict, db: Session = Depends(get_db)):
             stretch=stretch,
             notes=notes,
         ))
+    db.query(LogRun).filter(LogRun.id == lr_id).update({"updated_at": utcnow()})
     db.commit()
     return {"status": "ok"}
 
@@ -698,6 +724,7 @@ def filter_curve(lr_id: int, data: dict, db: Session = Depends(get_db)):
             max_value=float(np.max(valid)) if len(valid) else None,
             data_binary=result.tobytes(),
         ))
+    db.query(LogRun).filter(LogRun.id == lr_id).update({"updated_at": utcnow()})
     db.commit()
     return {"status": "ok", "new_curve": new_mnemonic, "filter": filter_type, "window": window}
 
@@ -736,6 +763,7 @@ def curve_override(lr_id: int, data: dict, db: Session = Depends(get_db)):
     cd.data_binary = arr.tobytes()
     cd.min_value = float(np.min(valid)) if len(valid) else None
     cd.max_value = float(np.max(valid)) if len(valid) else None
+    db.query(LogRun).filter(LogRun.id == lr_id).update({"updated_at": utcnow()})
     db.commit()
     return {"status": "ok", "points_overridden": count}
 
@@ -766,7 +794,6 @@ def curve_edit(lr_id: int, data: dict, db: Session = Depends(get_db)):
         dept = dept[:n]
 
     key = f"{lr_id}:{mnemonic}"
-    originals = CURVE_EDIT_ORIGINALS.setdefault(key, {})
 
     applied = []
     changed = 0
@@ -784,8 +811,7 @@ def curve_edit(lr_id: int, data: dict, db: Session = Depends(get_db)):
 
         idx = int(np.argmin(np.abs(dept - depth)))
         old_val = arr[idx]
-        if idx not in originals:
-            originals[idx] = None if np.isnan(old_val) else float(old_val)
+        _record_curve_edit_original(key, idx, None if np.isnan(old_val) else float(old_val))
 
         nv_raw = e.get("new_value")
         try:
@@ -809,8 +835,10 @@ def curve_edit(lr_id: int, data: dict, db: Session = Depends(get_db)):
     cd.num_points = int(len(arr))
     cd.min_value = float(np.min(valid)) if len(valid) else None
     cd.max_value = float(np.max(valid)) if len(valid) else None
+    db.query(LogRun).filter(LogRun.id == lr_id).update({"updated_at": utcnow()})
     db.commit()
 
+    originals = CURVE_EDIT_ORIGINALS.get(key, {})
     return {
         "status": "ok",
         "mnemonic": mnemonic,
@@ -855,14 +883,16 @@ def get_decimated_data(
         start_depth, stop_depth, 1, max_points=max_points,
         extra=result["metadata"]["input_hash"],
     )
-    last_modified_dt = (lr.uploaded_at or utcnow()).replace(tzinfo=datetime.timezone.utc)
+    last_modified_dt = ((lr.updated_at or lr.uploaded_at) or utcnow()).replace(
+        microsecond=0, tzinfo=datetime.timezone.utc
+    )
     headers["Last-Modified"] = _httpdate(last_modified_dt)
 
     if if_none_match and if_none_match.strip() == headers["ETag"]:
-        return SafeJSONResponse(status_code=304, content=None, headers=headers)
+        return Response(status_code=304, headers=headers)
     ims = _parse_if_modified_since(if_modified_since)
     if ims is not None and last_modified_dt <= ims:
-        return SafeJSONResponse(status_code=304, content=None, headers=headers)
+        return Response(status_code=304, headers=headers)
 
     depth = np.asarray(result["depth"], dtype=np.float64)
     tvd = np.asarray(result["tvd"], dtype=np.float64)

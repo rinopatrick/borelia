@@ -629,6 +629,7 @@ def compute_permeability(wid: int, data: dict, db: Session = Depends(get_db)):
                 data_binary=np.where(np.isfinite(arr), arr, np.nan).tobytes(),
             ))
             saved.append(mnemonic)
+        lr.updated_at = utcnow()
         db.commit()
         result["saved"] = {"log_run_id": lr.id, "mnemonics": saved}
 
@@ -797,6 +798,7 @@ def curve_calc(wid: int, data: dict, db: Session = Depends(get_db)):
         db.add(new_cd)
         curve_name = output_name
 
+    lr.updated_at = utcnow()
     db.commit()
 
     return {
@@ -1277,6 +1279,7 @@ def compute_saturation(wid: int, data: dict, db: Session = Depends(get_db)):
                 data_binary=np.where(np.isnan(arr), np.nan, arr).tobytes(),
             ))
             saved.append(mnemonic)
+        lr.updated_at = utcnow()
         db.commit()
         result["saved"] = {"log_run_id": lr.id, "mnemonics": saved}
 

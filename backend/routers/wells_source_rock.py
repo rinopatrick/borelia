@@ -13,11 +13,13 @@ try:
     from models import CurveData, LogRun, SourceRockAnalysis, Well
     from routers.wells import _aligned, _first_curve, _semantic_curves
     from source_rock import kerogen_volume, passey_toc, schmoker_toc, stats
+    from timeutils import utcnow
 except ImportError:
     from backend.database import get_db
     from backend.models import CurveData, LogRun, SourceRockAnalysis, Well
     from backend.routers.wells import _aligned, _first_curve, _semantic_curves
     from backend.source_rock import kerogen_volume, passey_toc, schmoker_toc, stats
+    from backend.timeutils import utcnow
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
 
@@ -150,6 +152,7 @@ def compute_source_rock(wid: int, data: dict, db: Session = Depends(get_db)):
         stats_json=json.dumps({"toc": toc_stats, "vker": vker_stats}),
         warnings_json=json.dumps(warnings),
     )
+    lr.updated_at = utcnow()
     db.add(analysis)
     db.commit()
     db.refresh(analysis)

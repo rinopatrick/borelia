@@ -35,4 +35,4 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
 # Schema migrations are a deploy step, not a worker startup step. Set
 # BORELIA_ENV=prod and run `alembic upgrade head` once before starting workers.
 ENV BORELIA_ENV=prod
-CMD ["sh", "-c", "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers ${BORELIA_WORKERS:-2}"]
+CMD ["sh", "-c", "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers ${BORELIA_WORKERS:-2} --proxy-headers --forwarded-allow-ips \"${BORELIA_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}\""]

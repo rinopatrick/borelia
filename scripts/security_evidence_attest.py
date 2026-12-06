@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 import urllib.error
@@ -21,6 +22,16 @@ def _read_json(path: pathlib.Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _read_secret(name: str) -> str:
+    file_path = (os.getenv(f"{name}_FILE") or "").strip()
+    if file_path:
+        try:
+            return pathlib.Path(file_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"cannot read {name}_FILE ({file_path}): {exc}") from exc
+    return (os.getenv(name) or "").strip()
+
+
 def _resolve_evidence_paths(artifact_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path] | None:
     report_path = artifact_dir / "report.json"
     sig_path = artifact_dir / "report.signature.json"
@@ -29,7 +40,7 @@ def _resolve_evidence_paths(artifact_dir: pathlib.Path) -> tuple[pathlib.Path, p
 
     candidates = sorted(
         [p for p in artifact_dir.glob("*/report.json") if p.is_file()],
-        key=lambda p: p.stat().st_mtime,
+        key=lambda p: (p.parent.name, p.stat().st_mtime),
         reverse=True,
     )
     for rp in candidates:
@@ -43,6 +54,8 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--base-url", default="http://127.0.0.1:8000")
     p.add_argument("--artifact-dir", default="artifacts/backup-drill")
+    p.add_argument("--token", default="")
+    p.add_argument("--role", default="interpreter")
     args = p.parse_args()
 
     artifact_dir = pathlib.Path(args.artifact_dir)
@@ -57,15 +70,23 @@ def main() -> int:
         "signature": _read_json(sig_path),
     }
 
+    token = (
+        (args.token or "").strip()
+        or _read_secret("BORELIA_AUTH_TOKEN")
+        or _read_secret("BORELIA_BEARER_TOKEN")
+    )
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    else:
+        headers["X-User-Role"] = args.role
+
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         args.base_url.rstrip("/") + "/api/ops/security-evidence/attest",
         data=body,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-User-Role": "interpreter",
-        },
+        headers=headers,
     )
 
     try:

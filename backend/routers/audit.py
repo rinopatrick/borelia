@@ -107,7 +107,7 @@ def get_audit_log(request: Request, project_id: int = None, well_id: int = None,
 
 
 @router.get("/verify")
-def verify_audit_log_chain(limit: int = 2000, db: Session = Depends(get_db)):
+def verify_audit_log_chain(limit: int = 0, db: Session = Depends(get_db)):
     """Recompute immutable audit chain and report tamper gaps."""
     return compute_audit_chain_report(limit, db)
 
@@ -119,9 +119,21 @@ def audit_log_immutability_status(_role: str = Depends(require_viewer)):
     present: dict[str, bool] = {k: False for k in trigger_names}
 
     with engine.connect() as conn:
-        rows = conn.execute(
-            text("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('trg_audit_log_no_update','trg_audit_log_no_delete')")
-        ).fetchall()
+        if engine.dialect.name == "postgresql":
+            rows = conn.execute(
+                text(
+                    "SELECT t.tgname FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "WHERE c.relname = 'audit_log' "
+                    "AND NOT t.tgisinternal "
+                    "AND t.tgenabled != 'D' "
+                    "AND t.tgname IN ('trg_audit_log_no_update','trg_audit_log_no_delete')"
+                )
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('trg_audit_log_no_update','trg_audit_log_no_delete')")
+            ).fetchall()
 
     for row in rows:
         n = str(row[0])
@@ -138,7 +150,7 @@ def audit_log_immutability_status(_role: str = Depends(require_viewer)):
 @router.get("/verify/export")
 def export_audit_log_verification(
     request: Request,
-    limit: int = 2000,
+    limit: int = 0,
     sign: bool = False,
     kid: str | None = None,
     db: Session = Depends(get_db),

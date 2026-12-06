@@ -1,8 +1,9 @@
 """Copy/verify/rollback Borelia data between databases.
 
-The target must be empty. Copy creates the schema, inserts rows in FK order,
-verifies row counts and content hashes, and deletes the copied rows if
-verification fails. On PostgreSQL, identity sequences are advanced afterwards.
+The target must be empty. Copy initializes the target schema via Alembic
+migrations, streams rows in FK order, verifies row counts and content hashes,
+and deletes the copied rows if verification fails. On PostgreSQL, identity
+sequences are advanced afterwards.
 
 Usage:
   python -m backend.pg_tools copy --source sqlite:///backend/borelia.db \
@@ -22,18 +23,26 @@ import sys
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import create_engine, func, inspect, select, text
+from alembic import command
+from sqlalchemy import LargeBinary, create_engine, func, inspect, select, text
 from sqlalchemy.engine import Engine
 
 try:
+    from database import normalize_database_url
     from models import Base
+    from schema import _alembic_config
 except ImportError:
+    from backend.database import normalize_database_url
     from backend.models import Base
+    from backend.schema import _alembic_config
+
 
 def _engine(url: str) -> Engine:
-    if url.startswith("sqlite"):
-        return create_engine(url)
-    return create_engine(url, pool_pre_ping=True)
+    norm = normalize_database_url(url)
+    if norm.startswith("sqlite"):
+        return create_engine(norm)
+    return create_engine(norm, pool_pre_ping=True)
+
 
 def _value(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -44,55 +53,127 @@ def _value(value: Any) -> Any:
         return {"__decimal__": str(value)}
     return value
 
+
 def _raw_map(table, row) -> dict:
     return {c.name: row._mapping[c.name] for c in table.columns}
+
 
 def _row_map(table, row) -> dict:
     return {c.name: _value(row._mapping[c.name]) for c in table.columns}
 
-def _sort_key(table, row):
-    cols = list(table.primary_key.columns) or list(table.columns)
-    return tuple(str(row._mapping[c.name]) for c in cols)
 
-def _digest(table, rows) -> str:
+def _order_columns(table):
+    pk = list(table.primary_key.columns)
+    if pk:
+        return pk
+    non_blob = [c for c in table.columns if not isinstance(c.type, LargeBinary)]
+    return non_blob or list(table.columns)
+
+
+def _stream_table_digest(conn, table, batch_size: int = 1000) -> tuple[int, str]:
     h = hashlib.sha256()
-    for row in sorted(rows, key=lambda r: _sort_key(table, r)):
-        h.update(json.dumps(_row_map(table, row), sort_keys=True, separators=(",", ":"),
-                            default=str).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
+    count = 0
+    order_cols = _order_columns(table)
+    stmt = select(table).order_by(*order_cols)
+    res = conn.execution_options(stream_results=True).execute(stmt)
+    try:
+        step = max(1, int(batch_size or 1000))
+        while True:
+            rows = res.fetchmany(step)
+            if not rows:
+                break
+            for row in rows:
+                h.update(
+                    json.dumps(
+                        _row_map(table, row),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")
+                )
+                h.update(b"\n")
+                count += 1
+    finally:
+        res.close()
+    return count, h.hexdigest()
+
 
 def _count(engine: Engine, table) -> int:
     with engine.connect() as conn:
         return int(conn.execute(select(func.count()).select_from(table)).scalar() or 0)
 
-def _snapshot(engine: Engine) -> dict[str, dict]:
+
+def _snapshot(engine: Engine, batch_size: int = 1000) -> dict[str, dict]:
     out = {}
     with engine.connect() as conn:
         for table in Base.metadata.sorted_tables:
-            rows = conn.execute(select(table)).all()
-            out[table.name] = {"count": len(rows), "hash": _digest(table, rows)}
+            count, digest = _stream_table_digest(conn, table, batch_size=batch_size)
+            out[table.name] = {"count": count, "hash": digest}
     return out
 
-def verify_database(source_url: str, target_url: str) -> dict:
+
+def verify_database(source_url: str, target_url: str, batch_size: int = 1000) -> dict:
     src, dst = _engine(source_url), _engine(target_url)
-    with src.connect() as sc, dst.connect() as dc:
-        report = {}
-        for table in Base.metadata.sorted_tables:
-            srows = sc.execute(select(table)).all()
-            drows = dc.execute(select(table)).all()
-            sh, dh = _digest(table, srows), _digest(table, drows)
-            report[table.name] = {
-                "source_count": len(srows), "target_count": len(drows),
-                "source_hash": sh, "target_hash": dh,
-                "ok": len(srows) == len(drows) and sh == dh,
-            }
-    return {"ok": all(v["ok"] for v in report.values()), "tables": report}
+    try:
+        with src.connect() as sc, dst.connect() as dc:
+            report = {}
+            for table in Base.metadata.sorted_tables:
+                scount, sh = _stream_table_digest(sc, table, batch_size=batch_size)
+                dcount, dh = _stream_table_digest(dc, table, batch_size=batch_size)
+                report[table.name] = {
+                    "source_count": scount,
+                    "target_count": dcount,
+                    "source_hash": sh,
+                    "target_hash": dh,
+                    "ok": scount == dcount and sh == dh,
+                }
+        return {"ok": all(v["ok"] for v in report.values()), "tables": report}
+    finally:
+        src.dispose()
+        dst.dispose()
+
 
 def _delete_all(engine: Engine) -> None:
     with engine.begin() as conn:
-        for table in reversed(Base.metadata.sorted_tables):
-            conn.execute(table.delete())
+        existing = set(inspect(conn).get_table_names())
+        sqlite_trigger_sql: str | None = None
+        pg_has_trigger = False
+
+        if "audit_log" in existing:
+            if conn.dialect.name == "postgresql":
+                pg_has_trigger = bool(
+                    conn.execute(
+                        text(
+                            "SELECT 1 FROM pg_trigger t "
+                            "JOIN pg_class c ON c.oid = t.tgrelid "
+                            "WHERE c.relname = 'audit_log' "
+                            "AND t.tgname = 'trg_audit_log_no_delete' "
+                            "AND NOT t.tgisinternal"
+                        )
+                    ).first()
+                )
+                if pg_has_trigger:
+                    conn.execute(text("ALTER TABLE audit_log DISABLE TRIGGER trg_audit_log_no_delete"))
+            elif conn.dialect.name == "sqlite":
+                sqlite_trigger_sql = conn.execute(
+                    text(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='trigger' AND name='trg_audit_log_no_delete'"
+                    )
+                ).scalar()
+                if sqlite_trigger_sql:
+                    conn.execute(text("DROP TRIGGER IF EXISTS trg_audit_log_no_delete"))
+
+        try:
+            for table in reversed(Base.metadata.sorted_tables):
+                if table.name in existing:
+                    conn.execute(table.delete())
+        finally:
+            if pg_has_trigger:
+                conn.execute(text("ALTER TABLE audit_log ENABLE TRIGGER trg_audit_log_no_delete"))
+            elif sqlite_trigger_sql:
+                conn.execute(text(sqlite_trigger_sql))
+
 
 def _advance_sequences(engine: Engine) -> None:
     if engine.dialect.name != "postgresql":
@@ -103,49 +184,84 @@ def _advance_sequences(engine: Engine) -> None:
                 continue
             seq = conn.execute(text("SELECT pg_get_serial_sequence(:t, 'id')"), {"t": table.name}).scalar()
             if seq:
-                conn.execute(text(
-                    f'SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM "{table.name}"), 1), '
-                    f'(SELECT MAX(id) FROM "{table.name}") IS NOT NULL)'
-                ), {"seq": seq})
+                conn.execute(
+                    text(
+                        f'SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM "{table.name}"), 1), '
+                        f'(SELECT MAX(id) FROM "{table.name}") IS NOT NULL)'
+                    ),
+                    {"seq": seq},
+                )
+
+
+def _run_alembic_upgrade(target_url: str) -> None:
+    cfg = _alembic_config()
+    cfg.set_main_option("sqlalchemy.url", normalize_database_url(target_url))
+    cfg.attributes["explicit_url"] = True
+    command.upgrade(cfg, "head")
+
 
 def copy_database(source_url: str, target_url: str, batch_size: int = 1000) -> dict:
-    if source_url == target_url:
+    src_norm = normalize_database_url(source_url)
+    dst_norm = normalize_database_url(target_url)
+    if src_norm == dst_norm:
         raise ValueError("source and target must differ")
-    src, dst = _engine(source_url), _engine(target_url)
-    existing = set(inspect(dst).get_table_names())
-    if existing:
-        nonempty = [t.name for t in Base.metadata.sorted_tables
-                    if t.name in existing and _count(dst, t) > 0]
-        if nonempty:
-            raise RuntimeError(f"target is not empty: {', '.join(nonempty[:5])}")
-    Base.metadata.create_all(dst)
-    copied = []
+
+    step = max(1, int(batch_size or 1000))
+    src, dst = _engine(src_norm), _engine(dst_norm)
     try:
-        with src.connect() as sc, dst.begin() as dc:
-            for table in Base.metadata.sorted_tables:
-                rows = sc.execute(select(table)).all()
-                if rows:
-                    batch = [_raw_map(table, r) for r in rows]
-                    for i in range(0, len(batch), max(1, batch_size)):
-                        dc.execute(table.insert(), batch[i:i + batch_size])
-                copied.append((table, len(rows)))
-        _advance_sequences(dst)
-        report = verify_database(source_url, target_url)
-        if not report["ok"]:
+        existing = set(inspect(dst).get_table_names())
+        if existing:
+            nonempty = [
+                t.name
+                for t in Base.metadata.sorted_tables
+                if t.name in existing and _count(dst, t) > 0
+            ]
+            if nonempty:
+                raise RuntimeError(f"target is not empty: {', '.join(nonempty[:5])}")
+
+        _run_alembic_upgrade(dst_norm)
+        copied: list[tuple[str, int]] = []
+        try:
+            with src.connect() as sc, dst.begin() as dc:
+                for table in Base.metadata.sorted_tables:
+                    total_rows = 0
+                    res = sc.execution_options(stream_results=True).execute(select(table))
+                    try:
+                        while True:
+                            chunk = res.fetchmany(step)
+                            if not chunk:
+                                break
+                            dc.execute(table.insert(), [_raw_map(table, r) for r in chunk])
+                            total_rows += len(chunk)
+                    finally:
+                        res.close()
+                    copied.append((table.name, total_rows))
+
+            _advance_sequences(dst)
+            report = verify_database(src_norm, dst_norm, batch_size=step)
+            if not report["ok"]:
+                _delete_all(dst)
+                raise RuntimeError("verification failed; copied rows removed")
+            report["copied"] = dict(copied)
+            return report
+        except Exception:
             _delete_all(dst)
-            raise RuntimeError("verification failed; copied rows removed")
-        report["copied"] = {t.name: n for t, n in copied}
-        return report
-    except Exception:
-        _delete_all(dst)
-        raise
+            raise
+    finally:
+        src.dispose()
+        dst.dispose()
+
 
 def rollback(target_url: str, confirm: bool = False) -> dict:
     if not confirm:
         raise RuntimeError("rollback deletes every row in the target; pass --confirm")
     eng = _engine(target_url)
-    _delete_all(eng)
-    return {"ok": True, "action": "deleted all rows", "dialect": eng.dialect.name}
+    try:
+        _delete_all(eng)
+        return {"ok": True, "action": "deleted all rows", "dialect": eng.dialect.name}
+    finally:
+        eng.dispose()
+
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Borelia database copy/verify/rollback")
@@ -172,6 +288,7 @@ def main(argv=None) -> int:
         return 1
     print(json.dumps(result, indent=2))
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

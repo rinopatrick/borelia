@@ -23,6 +23,7 @@ Alembic now owns the schema. Three things happen at startup:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import os
 import pathlib
@@ -32,12 +33,14 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 try:
     from database import Base, engine
+    import models  # noqa: F401  (register ORM tables on Base.metadata)
 except ImportError:
     from backend.database import Base, engine
+    from backend import models  # noqa: F401  (register ORM tables on Base.metadata)
 
 logger = logging.getLogger("borelia")
 
@@ -74,32 +77,54 @@ def _alembic_config() -> Config:
     return cfg
 
 
-def run_migrations() -> None:
-    """Bring the database up to head.
+@contextmanager
+def db_advisory_lock(lock_key: int, fallback_lock_name: str, timeout: float = 120.0):
+    """Serialize startup DDL/seeding across workers via PG advisory lock or file lock."""
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as conn:
+            autocommit_conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+            autocommit_conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": lock_key})
+            try:
+                yield
+            finally:
+                autocommit_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+        return
 
-    A database created before Alembic existed already has the baseline schema —
-    the old ``_ensure_*`` helpers kept it current on every start — but has no
-    ``alembic_version`` row. Stamping it at head records that fact instead of
-    replaying the baseline and failing on the first CREATE TABLE.
-
-    Dev/test can start several workers at once, so the DDL run is serialized
-    with the same advisory file lock used by the other file-backed state.
-    Production does not call this at startup.
-    """
     try:
         from filelock import interprocess_lock
     except ImportError:
         from backend.filelock import interprocess_lock
 
     lock_root = os.getenv("BORELIA_ARTIFACT_DIR") or str(REPO_ROOT / "backend" / "artifacts")
-    lock_path = os.path.join(lock_root, "schema-migrations.json")
+    lock_path = os.path.join(lock_root, fallback_lock_name)
+    with interprocess_lock(lock_path, timeout=timeout):
+        yield
 
-    with interprocess_lock(lock_path, timeout=120.0):
+
+def run_migrations() -> None:
+    """Bring the database up to head.
+
+    A database created before Alembic existed already has the baseline schema —
+    the old ``_ensure_*`` helpers kept it current on every start — but has no
+    ``alembic_version`` row. Stamping it at head records that fact ONLY after
+    verifying the unversioned schema matches the models.
+
+    Dev/test can start several workers at once, so the DDL run is serialized
+    with a PostgreSQL advisory lock or the file lock fallback.
+    Production does not call this at startup.
+    """
+    with db_advisory_lock(0x424F52454C494101, "schema-migrations.json", timeout=120.0):
         cfg = _alembic_config()
         inspector = inspect(engine)
         existing = set(inspector.get_table_names())
 
         if existing and "alembic_version" not in existing:
+            problems = verify_schema()
+            if problems:
+                raise RuntimeError(
+                    f"Refusing to stamp unversioned incomplete database ({len(problems)} schema problem(s)): "
+                    + "; ".join(problems[:5])
+                )
             logger.info(
                 "Existing pre-Alembic database detected; stamping baseline %s",
                 _head_revision(cfg),

@@ -41,6 +41,7 @@ try:
     from database import SessionLocal, get_db
     from deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from http_utils import unlink_artifact_files
     from jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
@@ -52,22 +53,29 @@ try:
     from models import (
         Annotation,
         CompletionData,
+        CorePhoto,
+        CorePlug,
         CurveAlias,
         CurveData,
         DeviationSurvey,
         DSTTest,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
         ProductionData,
         Project,
         RFTPoint,
+        ThinSection,
         Well,
+        WellMember,
         Zone,
     )
     from well_state import (
+        ARTIFACT_DIR,
         default_template_lock as _default_template_lock,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
         load_snapshots as _load_snapshots,
@@ -98,6 +106,7 @@ except ImportError:
     from backend.database import SessionLocal, get_db
     from backend.deps import SafeJSONResponse, get_well_log_run, require_admin, require_interpreter
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
+    from backend.http_utils import unlink_artifact_files
     from backend.jobs import (
         register_handler as _register_handler,
         submit_job as _submit_job,
@@ -110,22 +119,28 @@ except ImportError:
         WellMember,
         Annotation,
         CompletionData,
+        CorePhoto,
+        CorePlug,
         CurveAlias,
         CurveData,
         DeviationSurvey,
         DSTTest,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
         ProductionData,
         Project,
         RFTPoint,
+        ThinSection,
         Well,
         Zone,
     )
     from backend.well_state import (
+        ARTIFACT_DIR,
         default_template_lock as _default_template_lock,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
         load_snapshots as _load_snapshots,
@@ -453,9 +468,30 @@ def delete_well(wid: int, db: Session = Depends(get_db)):
     w = db.query(Well).filter(Well.id == wid).first()
     if not w:
         raise HTTPException(404, "Well not found")
+    artifact_paths = (
+        [r[0] for r in db.query(ImageAsset.file_path).filter(ImageAsset.well_id == wid).all() if r[0]]
+        + [
+            r[0]
+            for r in db.query(CorePhoto.file_path)
+            .join(CorePlug, CorePhoto.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id == wid)
+            .all()
+            if r[0]
+        ]
+        + [
+            r[0]
+            for r in db.query(ThinSection.file_path)
+            .join(CorePlug, ThinSection.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id == wid)
+            .all()
+            if r[0]
+        ]
+    )
     _delete_well_data(db, wid)
     db.delete(w)
     db.commit()
+    _delete_well_state(wid)
+    unlink_artifact_files(artifact_paths, ARTIFACT_DIR)
 
 
 @router.put("/{wid}")

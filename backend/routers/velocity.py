@@ -12,13 +12,13 @@ from sqlalchemy.orm import Session
 try:
     from acl import require_project_access
     from database import get_db
-    from models import Project, SeismicSurface, VelocityModel
+    from models import FaultSurface, Project, SeismicSurface, VelocityModel
     from velocity import normalize_model, time_to_depth_ms
     from velocity_inversion import invert_checkshot
 except ImportError:
     from backend.acl import require_project_access
     from backend.database import get_db
-    from backend.models import Project, SeismicSurface, VelocityModel
+    from backend.models import FaultSurface, Project, SeismicSurface, VelocityModel
     from backend.velocity import normalize_model, time_to_depth_ms
     from backend.velocity_inversion import invert_checkshot
 
@@ -119,6 +119,9 @@ def delete_velocity_model(pid: int, model_id: int, request: Request, db: Session
         raise HTTPException(404, "Velocity model not found")
     db.query(SeismicSurface).filter(SeismicSurface.velocity_model_id == item.id).update(
         {"velocity_model_id": None, "depth_grid_json": "[]", "depth_stats_json": "{}"}
+    )
+    db.query(FaultSurface).filter(FaultSurface.velocity_model_id == item.id).update(
+        {"velocity_model_id": None}
     )
     db.delete(item)
     db.commit()

@@ -27,7 +27,7 @@ try:
     )
     from database import SessionLocal, get_db
     from deps import require_interpreter, require_viewer
-    from http_utils import csv_safe_cell, sanitize_filename
+    from http_utils import csv_safe_cell, sanitize_filename, unlink_artifact_files
     from validation import optional_str, require_str
     from jobs import (
         register_handler as _register_handler,
@@ -35,17 +35,25 @@ try:
         update_job as _update_job,
     )
     from models import (
+        CorePhoto,
+        CorePlug,
         CurveData,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
         Project,
         ProjectMember,
+        SeismicLine,
+        SeismicMigration,
+        ThinSection,
         Well,
         Zone,
     )
     from well_state import (
+        ARTIFACT_DIR,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
     )
@@ -61,7 +69,7 @@ except ImportError:
     )
     from backend.database import SessionLocal, get_db
     from backend.deps import require_interpreter, require_viewer
-    from backend.http_utils import csv_safe_cell, sanitize_filename
+    from backend.http_utils import csv_safe_cell, sanitize_filename, unlink_artifact_files
     from backend.validation import optional_str, require_str
     from backend.jobs import (
         register_handler as _register_handler,
@@ -69,17 +77,25 @@ except ImportError:
         update_job as _update_job,
     )
     from backend.models import (
+        CorePhoto,
+        CorePlug,
         CurveData,
         FormationTop,
+        ImageAsset,
         LogRun,
         PetroParams,
         Project,
         ProjectMember,
+        SeismicLine,
+        SeismicMigration,
+        ThinSection,
         Well,
         Zone,
     )
     from backend.well_state import (
+        ARTIFACT_DIR,
         delete_well_data as _delete_well_data,
+        delete_well_state as _delete_well_state,
         get_template_lock as _get_template_lock,
         get_well_lock as _get_well_lock,
     )
@@ -233,10 +249,52 @@ def delete_project(pid: int, db: Session = Depends(get_db)):
     p = db.query(Project).filter(Project.id == pid).first()
     if not p:
         raise HTTPException(404, "Project not found")
-    for well in p.wells:
-        _delete_well_data(db, well.id)
+    well_ids = [w.id for w in p.wells]
+    artifact_paths: list[str] = []
+    if well_ids:
+        artifact_paths.extend(
+            r[0] for r in db.query(ImageAsset.file_path).filter(ImageAsset.well_id.in_(well_ids)).all() if r[0]
+        )
+        artifact_paths.extend(
+            r[0]
+            for r in db.query(CorePhoto.file_path)
+            .join(CorePlug, CorePhoto.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id.in_(well_ids))
+            .all()
+            if r[0]
+        )
+        artifact_paths.extend(
+            r[0]
+            for r in db.query(ThinSection.file_path)
+            .join(CorePlug, ThinSection.plug_id == CorePlug.id)
+            .filter(CorePlug.well_id.in_(well_ids))
+            .all()
+            if r[0]
+        )
+    lines = db.query(SeismicLine.id, SeismicLine.file_path, SeismicLine.trace_headers_path).filter(
+        SeismicLine.project_id == pid
+    ).all()
+    line_ids = [r[0] for r in lines]
+    for _, sgy_path, idx_path in lines:
+        if sgy_path:
+            artifact_paths.append(sgy_path)
+        if idx_path:
+            artifact_paths.append(idx_path)
+    if line_ids:
+        artifact_paths.extend(
+            r[0]
+            for r in db.query(SeismicMigration.file_path)
+            .filter(SeismicMigration.line_id.in_(line_ids))
+            .all()
+            if r[0]
+        )
+    for wid in well_ids:
+        _delete_well_data(db, wid)
     db.delete(p)
     db.commit()
+    for wid in well_ids:
+        _delete_well_state(wid)
+    unlink_artifact_files(artifact_paths, ARTIFACT_DIR)
 
 
 @router.get("/{pid}/well-comparison")

@@ -88,32 +88,33 @@ def extract_dlis_image(path: str, channel_name: str, depth_channel: str = "DEPT"
     """
     from dlisio import dlis
 
-    for logical in dlis.load(path):
-        for frame in logical.frames:
-            try:
-                curves = frame.curves()
-            except Exception:
-                continue
-            names = curves.dtype.names or ()
-            if channel_name not in names:
-                continue
-            data = np.asarray(curves[channel_name])
-            if data.ndim == 1:
-                data = data[:, None]
-            elif data.ndim > 2:
-                data = data.reshape(data.shape[0], -1)
-            if data.shape[1] < 2 or data.shape[0] < 2:
-                continue
-            if depth_channel in names:
-                depth = np.asarray(curves[depth_channel], dtype=np.float64)
-            else:
-                depth = np.arange(data.shape[0], dtype=np.float64)
-            return {
-                "depth": depth,
-                "image": _normalize(data),
-                "channel": channel_name,
-                "width": int(data.shape[1]),
-                "height": int(data.shape[0]),
-                "frame": getattr(frame, "name", ""),
-            }
+    with dlis.load(path) as files:
+        for logical in files:
+            for frame in logical.frames:
+                try:
+                    curves = frame.curves()
+                except Exception:
+                    continue
+                names = curves.dtype.names or ()
+                if channel_name not in names:
+                    continue
+                data = np.asarray(curves[channel_name])
+                if data.ndim == 1:
+                    data = data[:, None]
+                elif data.ndim > 2:
+                    data = data.reshape(data.shape[0], -1)
+                if data.shape[1] < 2 or data.shape[0] < 2:
+                    continue
+                if depth_channel in names:
+                    depth = np.asarray(curves[depth_channel], dtype=np.float64)
+                else:
+                    depth = np.arange(data.shape[0], dtype=np.float64)
+                return {
+                    "depth": depth,
+                    "image": _normalize(data),
+                    "channel": channel_name,
+                    "width": int(data.shape[1]),
+                    "height": int(data.shape[0]),
+                    "frame": getattr(frame, "name", ""),
+                }
     raise ValueError(f"image channel {channel_name!r} not found")

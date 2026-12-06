@@ -14,12 +14,14 @@ from sqlalchemy.orm import Session
 try:
     from acl import require_project_access
     from database import get_db
+    from http_utils import unlink_artifact_files
     from models import (
         Project,
         SeismicFault,
         SeismicFaultLink,
         SeismicHorizon,
         SeismicLine,
+        SeismicMigration,
         SeismicSurface,
         VelocityModel,
     )
@@ -40,12 +42,14 @@ try:
 except ImportError:
     from backend.acl import require_project_access
     from backend.database import get_db
+    from backend.http_utils import unlink_artifact_files
     from backend.models import (
         Project,
         SeismicFault,
         SeismicFaultLink,
         SeismicHorizon,
         SeismicLine,
+        SeismicMigration,
         SeismicSurface,
         VelocityModel,
     )
@@ -856,6 +860,20 @@ def detect_seismic_faults(line_id: int, data: dict, request: Request, db: Sessio
     for item in created:
         db.refresh(item)
     return {"faults": [_fault(item) for item in created]}
+
+
+@router.delete("/seismic/{line_id}", status_code=204)
+def delete_seismic_line(line_id: int, request: Request, db: Session = Depends(get_db)):
+    row = _line(db, line_id)
+    require_project_access(db, request, row.project_id, write=True)
+    paths = [row.file_path, row.trace_headers_path] + [
+        r[0]
+        for r in db.query(SeismicMigration.file_path).filter(SeismicMigration.line_id == line_id).all()
+        if r[0]
+    ]
+    db.delete(row)
+    db.commit()
+    unlink_artifact_files(paths, ARTIFACT_DIR)
 
 
 @router.delete("/seismic/{line_id}/faults/{fault_id}", status_code=204)

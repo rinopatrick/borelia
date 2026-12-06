@@ -392,6 +392,32 @@ def is_token_revoked(
     finally:
         db.close()
 
+
+def purge_expired_revoked_tokens() -> int:
+    """Delete revoked JTI rows whose expiration timestamp has passed."""
+    try:
+        from database import SessionLocal
+        from models import RevokedToken
+        from timeutils import utcnow
+    except ImportError:
+        from backend.database import SessionLocal
+        from backend.models import RevokedToken
+        from backend.timeutils import utcnow
+
+    db = SessionLocal()
+    try:
+        now = utcnow()
+        deleted = (
+            db.query(RevokedToken)
+            .filter(RevokedToken.expires_at.isnot(None), RevokedToken.expires_at < now)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return int(deleted or 0)
+    finally:
+        db.close()
+
+
 def create_refresh_token(subject: str, role: str, cfg: AuthConfig) -> str:
     return create_access_token(subject, role, cfg, cfg.jwt_refresh_ttl_seconds, token_type="refresh")
 

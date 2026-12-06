@@ -179,3 +179,15 @@ def ensure_within_dir(path_str: str, base_dir: str | Path) -> Path:
         raise ValueError("path escapes allowed directory")
     return candidate
 
+
+def unlink_artifact_files(paths, base_dir: str | Path) -> None:
+    """Best-effort delete artifact files constrained within `base_dir`."""
+    for raw in paths or ():
+        if not raw:
+            continue
+        try:
+            safe_path = ensure_within_dir(str(raw), base_dir)
+            safe_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+

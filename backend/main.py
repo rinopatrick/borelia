@@ -1,8 +1,10 @@
 """Borelia — Oil & Gas Well Log Viewer."""
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import traceback
 import uuid
@@ -41,10 +43,13 @@ try:
     from jobs import (
         get_job as _get_job,
         list_jobs as _list_jobs,
+        purge_old_jobs,
         recover_jobs as _recover_jobs,
+        shutdown_jobs,
+        startup_jobs,
     )
-    from observability import record_request
-    from schema import bootstrap_schema
+    from observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request
+    from schema import bootstrap_schema, db_advisory_lock
     from version import __api_version__, __version__
     from well_state import get_well_lock as _get_well_lock
     from routers.audit import router as audit_router
@@ -92,10 +97,13 @@ except ImportError:
     from backend.jobs import (
         get_job as _get_job,
         list_jobs as _list_jobs,
+        purge_old_jobs,
         recover_jobs as _recover_jobs,
+        shutdown_jobs,
+        startup_jobs,
     )
-    from backend.observability import record_request
-    from backend.schema import bootstrap_schema
+    from backend.observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request
+    from backend.schema import bootstrap_schema, db_advisory_lock
     from backend.version import __api_version__, __version__
     from backend.well_state import get_well_lock as _get_well_lock
     from backend.routers.audit import router as audit_router
@@ -158,10 +166,12 @@ try:
         consume_ws_ticket,
         current_env,
         is_token_revoked,
+        purge_expired_revoked_tokens,
         resolve_auth_context,
         role_from_request,
         sync_file_secrets,
     )
+    from state_backend import enabled as _db_state_enabled, purge_expired_rate_limits
     from api_version import APIVersionAliasMiddleware
     from error_reporting import report_exception
     from tracing import setup_tracing, shutdown_tracing
@@ -189,17 +199,18 @@ except ImportError:
         consume_ws_ticket,
         current_env,
         is_token_revoked,
+        purge_expired_revoked_tokens,
         resolve_auth_context,
         role_from_request,
         sync_file_secrets,
     )
+    from backend.state_backend import enabled as _db_state_enabled, purge_expired_rate_limits
     from backend.api_version import APIVersionAliasMiddleware
     from backend.error_reporting import report_exception
     from backend.tracing import setup_tracing, shutdown_tracing
     from backend.uploads import BodySizeLimitMiddleware
     from backend.acl import ProjectAccessMiddleware, can_access_project, can_access_well, require_project_access, require_well_access, request_role, request_subject, visible_project_ids
 
-# Create tables
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -208,6 +219,31 @@ logging.basicConfig(
 logger = logging.getLogger("borelia")
 
 
+def _enforce_rename_policy() -> None:
+    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
+    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
+    if stale:
+        raise RuntimeError(
+            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
+            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
+        )
+
+
+def _enforce_secrets_source_policy() -> None:
+    """Fail fast in non-dev environments when secrets source is not configured."""
+    env = (os.getenv("BORELIA_ENV") or os.getenv("ENV") or "dev").strip().lower()
+    secrets_source = (os.getenv("BORELIA_SECRETS_SOURCE") or "").strip()
+    strict = (os.getenv("BORELIA_ENFORCE_SECRETS_SOURCE", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if not strict:
+        return
+    if env in DEV_ENVIRONMENTS:
+        return
+    if not secrets_source:
+        raise RuntimeError("BORELIA_SECRETS_SOURCE is required for non-dev environments")
+
+
+# Validate environment before schema bootstrap so stale vars abort before touching the DB.
+_enforce_rename_policy()
 
 # Schema is owned by Alembic. Dev/test migrate here; production must run
 # `alembic upgrade head` as a deploy step and only verifies at startup.
@@ -228,6 +264,59 @@ _docs_enabled = _env in {"dev", "local", "test", "ci"} or (
     (os.getenv("BORELIA_ENABLE_DOCS") or "").strip().lower() in {"1", "true", "yes", "on"}
 )
 
+_RETENTION_STOP = threading.Event()
+_RETENTION_THREAD: threading.Thread | None = None
+
+
+def run_retention_sweep() -> dict[str, int]:
+    """Purge expired revoked tokens, rate-limit rows, old jobs, and stale metric files."""
+    tokens = purge_expired_revoked_tokens()
+    rate_limits = purge_expired_rate_limits() if _db_state_enabled() else 0
+    jobs_purged = purge_old_jobs()
+    metric_files = purge_stale_metric_files()
+    return {
+        "revoked_tokens": int(tokens),
+        "rate_limits": int(rate_limits),
+        "jobs": int(jobs_purged),
+        "metric_files": int(metric_files),
+    }
+
+
+def _retention_loop() -> None:
+    while not _RETENTION_STOP.wait(3600):
+        try:
+            run_retention_sweep()
+        except Exception:
+            logger.debug("Retention sweep failed", exc_info=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _RETENTION_THREAD
+    startup_jobs()
+    _startup_security_guards()
+    _auto_seed()
+    _RETENTION_STOP.clear()
+    if _RETENTION_THREAD is None or not _RETENTION_THREAD.is_alive():
+        _RETENTION_THREAD = threading.Thread(
+            target=_retention_loop, name="borelia-retention-gc", daemon=True
+        )
+        _RETENTION_THREAD.start()
+    try:
+        yield
+    finally:
+        _RETENTION_STOP.set()
+        if _RETENTION_THREAD is not None and _RETENTION_THREAD.is_alive():
+            _RETENTION_THREAD.join(timeout=1.0)
+        _RETENTION_THREAD = None
+        shutdown_jobs(wait=True)
+        try:
+            flush_metrics()
+        except Exception:
+            pass
+        _shutdown_security_guards()
+
+
 app = FastAPI(
     title="Borelia",
     description="Oil & Gas Well Log Viewer",
@@ -236,6 +325,7 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None,
     default_response_class=SafeJSONResponse,
+    lifespan=lifespan,
 )
 
 
@@ -362,7 +452,9 @@ def _extract_trace_id_from_traceparent(traceparent: str) -> str:
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        request_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex[:16]
+        raw_rid = (request.headers.get("X-Request-ID") or "").replace("\r", "").replace("\n", "").strip()
+        raw_rid = "".join(ch for ch in raw_rid if ch >= " " and ch != "\x7f")
+        request_id = raw_rid[:64] if raw_rid else uuid.uuid4().hex[:16]
         trace_id = _extract_trace_id_from_traceparent(request.headers.get("traceparent", ""))
         request.state.request_id = request_id
         request.state.trace_id = trace_id
@@ -626,6 +718,38 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
         if method not in {"POST", "PUT", "PATCH", "DELETE"} or not path.startswith("/api/"):
             return await call_next(request)
 
+        # Resolve well_id / project_id before call_next so DELETEs still record parent scope.
+        well_id = None
+        project_id = None
+        parts = [p for p in path.split("/") if p]
+        try:
+            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells":
+                well_id = int(parts[2])
+            elif len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
+                project_id = int(parts[2])
+            elif len(parts) >= 3 and parts[0] == "api" and parts[1] == "log-runs":
+                lr_id = int(parts[2])
+                _lookup_db = SessionLocal()
+                try:
+                    _lr = _lookup_db.query(LogRun.well_id).filter(LogRun.id == lr_id).first()
+                    if _lr is not None:
+                        well_id = int(_lr[0])
+                finally:
+                    _lookup_db.close()
+        except Exception:
+            pass
+
+        if well_id is not None and project_id is None:
+            _lookup_db = SessionLocal()
+            try:
+                _w = _lookup_db.query(Well.project_id).filter(Well.id == well_id).first()
+                if _w is not None:
+                    project_id = int(_w[0])
+            except Exception:
+                pass
+            finally:
+                _lookup_db.close()
+
         # Uploads and very large JSON bodies are not copied into the audit
         # middleware: buffering them here would defeat the upload limit and
         # double peak memory for every write.
@@ -647,20 +771,7 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
 
         role = (getattr(request.state, "user_role", None) or "viewer").strip().lower()
         subject = (getattr(request.state, "auth_subject", None) or "").strip()
-        request_id = str(getattr(request.state, "request_id", "") or request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16])
-
-        # best effort well/project extraction
-        well_id = None
-        project_id = None
-        parts = [p for p in path.split("/") if p]
-        try:
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "wells":
-                well_id = int(parts[2])
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
-                project_id = int(parts[2])
-        except Exception:
-            pass
-
+        request_id = str(getattr(request.state, "request_id", "") or request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16])[:64]
         payload_hash = hashlib.sha256(body).hexdigest() if body else ""
 
         db = SessionLocal()
@@ -683,8 +794,18 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
                 status_code=int(response.status_code),
                 payload_hash=payload_hash,
             )
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            logger.error(
+                "Audit trail persistence failed for %s %s (request_id=%s): %s",
+                method,
+                path,
+                request_id,
+                exc,
+                exc_info=True,
+            )
+            record_audit_failure()
+            response.headers["X-Audit-Status"] = "failed"
         finally:
             db.close()
 
@@ -710,34 +831,10 @@ app.add_middleware(DynamicCORSMiddleware)
 setup_tracing(app)
 
 
-def _enforce_rename_policy() -> None:
-    """Fail fast when stale GEOLOG_ env vars are present (breaking 1.0 rename)."""
-    stale = sorted(k for k in os.environ if k.startswith("GEOLOG_"))
-    if stale:
-        raise RuntimeError(
-            "Stale GEOLOG_ env vars present (%s); rename every GEOLOG_* to BORELIA_* "
-            "per docs/UPGRADE_1_0.md" % ", ".join(stale)
-        )
-
-def _enforce_secrets_source_policy() -> None:
-    """Fail fast in non-dev environments when secrets source is not configured."""
-    env = (os.getenv("BORELIA_ENV") or os.getenv("ENV") or "dev").strip().lower()
-    secrets_source = (os.getenv("BORELIA_SECRETS_SOURCE") or "").strip()
-    strict = (os.getenv("BORELIA_ENFORCE_SECRETS_SOURCE", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-    if not strict:
-        return
-    if env in {"dev", "local", "test"}:
-        return
-    if not secrets_source:
-        raise RuntimeError("BORELIA_SECRETS_SOURCE is required for non-dev environments")
-
-
-@app.on_event("shutdown")
 def _shutdown_security_guards():
     shutdown_tracing()
 
 
-@app.on_event("startup")
 def _startup_security_guards():
     _enforce_rename_policy()
     _enforce_secrets_source_policy()
@@ -773,105 +870,110 @@ def seed_demo_data(db: Session = None) -> bool:
     console codepage (cp1252) cannot encode emoji, which aborted startup.
     """
     owns_session = db is None
-    db = db if db is not None else SessionLocal()
-    try:
-        if db.query(Project).count() > 0:
-            return False  # Already seeded
+    lock_ctx = (
+        db_advisory_lock(0x424F52454C494102, "demo-seed.lock", timeout=60.0)
+        if owns_session
+        else nullcontext()
+    )
+    with lock_ctx:
+        session = db if db is not None else SessionLocal()
+        try:
+            if session.query(Project).count() > 0:
+                return False  # Already seeded
 
-        # Find demo LAS file (try multiple paths for Docker compat)
-        _here = os.path.dirname(os.path.abspath(__file__))
-        demo_paths = [
-            os.path.join(_here, "demo.las"),
-            os.path.join(_here, "..", "data", "hawkins_01.las"),
-            os.path.join(_here, "data", "hawkins_01.las"),
-        ]
-        demo_las = next((p for p in demo_paths if os.path.isfile(p)), None)
-        if not demo_las:
-            print("[seed] no demo LAS found, skipping")
-            return False
-
-        las = LASParser.parse_file(demo_las)
-        fname = os.path.basename(demo_las)
-
-        proj = Project(name="Demo Field Study", field_name="Demo Field", operator="Borelia Demo", country="US")
-        db.add(proj)
-        db.flush()
-
-        # ── Helper: create a well + log run + curves from LAS data ──
-        def _seed_well(name, uwi, operator, depth_offset=0.0, tops_offset=0.0):
-            well = Well(
-                project_id=proj.id, name=name, uwi=uwi,
-                operator=operator, total_depth=las.well.stop + depth_offset,
-                depth_unit="FT",
-            )
-            db.add(well)
-            db.flush()
-
-            curves_def = [{"mnemonic": c.mnemonic, "unit": c.unit, "description": c.description} for c in las.curves]
-            lr = LogRun(
-                well_id=well.id, run_number=1, filename=fname,
-                las_version=las.version,
-                start_depth=las.well.start + depth_offset,
-                stop_depth=las.well.stop + depth_offset,
-                step=las.well.step, null_value=las.well.null,
-                num_points=len(las.depth),
-                curves_json=json.dumps(curves_def),
-            )
-            db.add(lr)
-            db.flush()
-
-            for curve in las.curves:
-                arr = las.data.get(curve.mnemonic)
-                if arr is not None:
-                    valid = arr[~np.isnan(arr)]
-                    db.add(CurveData(
-                        log_run_id=lr.id, mnemonic=curve.mnemonic,
-                        unit=curve.unit, description=curve.description,
-                        num_points=len(arr),
-                        min_value=float(np.min(valid)) if len(valid) else None,
-                        max_value=float(np.max(valid)) if len(valid) else None,
-                        data_binary=arr.tobytes(),
-                    ))
-
-            # Formation tops (offset for structural dip between wells)
-            tops_data = [
-                ("Formation A", las.well.start + (las.well.stop - las.well.start) * 0.15 + tops_offset, "#e74c3c", "Sandstone"),
-                ("Formation B", las.well.start + (las.well.stop - las.well.start) * 0.45 + tops_offset, "#3498db", "Limestone"),
-                ("Formation C", las.well.start + (las.well.stop - las.well.start) * 0.75 + tops_offset, "#2ecc71", "Shale"),
+            # Find demo LAS file (try multiple paths for Docker compat)
+            _here = os.path.dirname(os.path.abspath(__file__))
+            demo_paths = [
+                os.path.join(_here, "demo.las"),
+                os.path.join(_here, "..", "data", "hawkins_01.las"),
+                os.path.join(_here, "data", "hawkins_01.las"),
             ]
-            for tname, depth, color, lith in tops_data:
-                db.add(FormationTop(well_id=well.id, formation_name=tname, depth=depth, color=color, lithology=lith))
+            demo_las = next((p for p in demo_paths if os.path.isfile(p)), None)
+            if not demo_las:
+                print("[seed] no demo LAS found, skipping")
+                return False
 
-            return well, len(las.curves), len(las.depth), len(tops_data)
+            las = LASParser.parse_file(demo_las)
+            fname = os.path.basename(demo_las)
 
-        # Well 1: reference well
-        w1, nc1, np1, nt1 = _seed_well(
-            name=las.well.well_name or "DEMO-01",
-            uwi=las.well.uwi or "00-000-00000",
-            operator=las.well.operator or "Borelia Demo",
-        )
-        # Well 2: offset well (25 ft structural dip, for correlation demo)
-        w2, nc2, np2, nt2 = _seed_well(
-            name="DEMO-02", uwi="00-000-00001", operator="Borelia Demo",
-            depth_offset=25.0, tops_offset=12.0,
-        )
+            proj = Project(name="Demo Field Study", field_name="Demo Field", operator="Borelia Demo", country="US")
+            session.add(proj)
+            session.flush()
 
-        db.commit()
-        print(
-            f"[seed] Auto-seeded: {w1.name} ({nc1} curves, {np1} pts), "
-            f"{w2.name} ({nc2} curves, {np2} pts), {nt1} tops each"
-        )
-        return True
-    except Exception as e:
-        db.rollback()
-        print(f"[seed] Auto-seed failed: {e}")
-        return False
-    finally:
-        if owns_session:
-            db.close()
+            # ── Helper: create a well + log run + curves from LAS data ──
+            def _seed_well(name, uwi, operator, depth_offset=0.0, tops_offset=0.0):
+                well = Well(
+                    project_id=proj.id, name=name, uwi=uwi,
+                    operator=operator, total_depth=las.well.stop + depth_offset,
+                    depth_unit="FT",
+                )
+                session.add(well)
+                session.flush()
+
+                curves_def = [{"mnemonic": c.mnemonic, "unit": c.unit, "description": c.description} for c in las.curves]
+                lr = LogRun(
+                    well_id=well.id, run_number=1, filename=fname,
+                    las_version=las.version,
+                    start_depth=las.well.start + depth_offset,
+                    stop_depth=las.well.stop + depth_offset,
+                    step=las.well.step, null_value=las.well.null,
+                    num_points=len(las.depth),
+                    curves_json=json.dumps(curves_def),
+                )
+                session.add(lr)
+                session.flush()
+
+                for curve in las.curves:
+                    arr = las.data.get(curve.mnemonic)
+                    if arr is not None:
+                        valid = arr[~np.isnan(arr)]
+                        session.add(CurveData(
+                            log_run_id=lr.id, mnemonic=curve.mnemonic,
+                            unit=curve.unit, description=curve.description,
+                            num_points=len(arr),
+                            min_value=float(np.min(valid)) if len(valid) else None,
+                            max_value=float(np.max(valid)) if len(valid) else None,
+                            data_binary=arr.tobytes(),
+                        ))
+
+                # Formation tops (offset for structural dip between wells)
+                tops_data = [
+                    ("Formation A", las.well.start + (las.well.stop - las.well.start) * 0.15 + tops_offset, "#e74c3c", "Sandstone"),
+                    ("Formation B", las.well.start + (las.well.stop - las.well.start) * 0.45 + tops_offset, "#3498db", "Limestone"),
+                    ("Formation C", las.well.start + (las.well.stop - las.well.start) * 0.75 + tops_offset, "#2ecc71", "Shale"),
+                ]
+                for tname, depth, color, lith in tops_data:
+                    session.add(FormationTop(well_id=well.id, formation_name=tname, depth=depth, color=color, lithology=lith))
+
+                return well, len(las.curves), len(las.depth), len(tops_data)
+
+            # Well 1: reference well
+            w1, nc1, np1, nt1 = _seed_well(
+                name=las.well.well_name or "DEMO-01",
+                uwi=las.well.uwi or "00-000-00000",
+                operator=las.well.operator or "Borelia Demo",
+            )
+            # Well 2: offset well (25 ft structural dip, for correlation demo)
+            w2, nc2, np2, nt2 = _seed_well(
+                name="DEMO-02", uwi="00-000-00001", operator="Borelia Demo",
+                depth_offset=25.0, tops_offset=12.0,
+            )
+
+            session.commit()
+            print(
+                f"[seed] Auto-seeded: {w1.name} ({nc1} curves, {np1} pts), "
+                f"{w2.name} ({nc2} curves, {np2} pts), {nt1} tops each"
+            )
+            return True
+        except Exception as e:
+            session.rollback()
+            print(f"[seed] Auto-seed failed: {e}")
+            return False
+        finally:
+            if owns_session:
+                session.close()
 
 
-@app.on_event("startup")
 def _auto_seed():
     """Seed demo data if database is empty. Gate behind BORELIA_ENABLE_DEMO_SEED=true."""
     if os.environ.get("BORELIA_ENABLE_DEMO_SEED", "false").lower() != "true":

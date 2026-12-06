@@ -24,6 +24,7 @@ EXPECTED_ROUTES = [
     "DELETE /api/projects/{pid}/prospects/{prospect_id}",
     "DELETE /api/projects/{pid}/velocity-models/{model_id}",
     "DELETE /api/report-templates/{template_id}",
+    "DELETE /api/seismic/{line_id}",
     "DELETE /api/seismic/{line_id}/fault-links/{link_id}",
     "DELETE /api/seismic/{line_id}/fault-surfaces/{surface_id}",
     "DELETE /api/seismic/{line_id}/faults/{fault_id}",

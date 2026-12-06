@@ -63,6 +63,7 @@ try:
         Project,
         RFTPoint,
         Well,
+        WellMember,
         Zone,
     )
     from well_state import (

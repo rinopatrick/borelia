@@ -448,7 +448,7 @@ def _attest_security_evidence_payload(report: dict[str, Any] | None, signature_o
             "retention_days": retention_days,
             "timestamp": utcnow().isoformat() + "Z",
         }
-    key = (os.getenv("BACKUP_DRILL_SIGNING_KEY") or "").strip()
+    key = (read_secret("BACKUP_DRILL_SIGNING_KEY") or "").strip()
     if not key:
         return {
             "ok": False,
@@ -573,6 +573,22 @@ def _security_evidence_gate_failure_detail(gate: dict[str, Any]) -> dict[str, An
     }
 
 
+def _read_metrics_snapshot() -> dict[str, Any]:
+    with OBS_METRICS_LOCK:
+        total = int(OBS_METRICS.get("requests_total", 0))
+        count = int(OBS_METRICS.get("latency_ms_count", 0))
+        avg = (float(OBS_METRICS.get("latency_ms_sum", 0.0)) / count) if count > 0 else 0.0
+        return {
+            "requests_total": total,
+            "requests_by_method": dict(OBS_METRICS.get("requests_by_method", {})),
+            "requests_by_status": dict(OBS_METRICS.get("requests_by_status", {})),
+            "latency_ms_avg": round(avg, 2),
+            "latency_samples": count,
+            "recent_events_size": len(OBS_METRICS.get("recent_events", [])) if isinstance(OBS_METRICS.get("recent_events"), list) else 0,
+            "timestamp": utcnow().isoformat() + "Z",
+        }
+
+
 @router.get(
     "/metrics",
     response_model=OpsMetricsResponse,
@@ -598,19 +614,7 @@ def _security_evidence_gate_failure_detail(gate: dict[str, Any]) -> dict[str, An
 def ops_metrics(_role: str = Depends(require_viewer)):
     """Lightweight in-process metrics snapshot (Phase 2 baseline)."""
     refresh_metrics()
-    with OBS_METRICS_LOCK:
-        total = int(OBS_METRICS.get("requests_total", 0))
-        count = int(OBS_METRICS.get("latency_ms_count", 0))
-        avg = (float(OBS_METRICS.get("latency_ms_sum", 0.0)) / count) if count > 0 else 0.0
-        return {
-            "requests_total": total,
-            "requests_by_method": dict(OBS_METRICS.get("requests_by_method", {})),
-            "requests_by_status": dict(OBS_METRICS.get("requests_by_status", {})),
-            "latency_ms_avg": round(avg, 2),
-            "latency_samples": count,
-            "recent_events_size": len(OBS_METRICS.get("recent_events", [])) if isinstance(OBS_METRICS.get("recent_events"), list) else 0,
-            "timestamp": utcnow().isoformat() + "Z",
-        }
+    return _read_metrics_snapshot()
 
 
 @router.get(
@@ -676,29 +680,7 @@ def ops_metrics_recent(
     }
 
 
-@router.get(
-    "/slo-status",
-    response_model=OpsSloStatusResponse,
-    responses={
-        200: {
-            "description": "SLO evaluation snapshot",
-            "content": {
-                "application/json": {
-                    "example": {
-                        "ok": True,
-                        "targets": {"latency_ms_avg_max": 500.0, "latency_ms_p95_max": 800.0, "error_rate_max": 0.01},
-                        "current": {"latency_ms_avg": 42.1, "latency_ms_p95": 88.2, "error_rate": 0.0, "requests_total": 123, "errors_5xx": 0},
-                        "checks": {"latency_ok": True, "latency_avg_ok": True, "latency_p95_ok": True, "error_rate_ok": True},
-                        "timestamp": "2026-01-01T00:00:00Z",
-                    }
-                }
-            },
-        }
-    },
-)
-def ops_slo_status(_role: str = Depends(require_viewer)):
-    """Basic SLO evaluation snapshot from in-process counters."""
-    refresh_metrics()
+def _read_slo_snapshot() -> dict[str, Any]:
     target_latency_avg_ms = float(os.getenv("OPS_SLO_AVG_MS", "500") or 500)
     target_latency_p95_ms = float(os.getenv("OPS_SLO_P95_MS", "800") or 800)
     target_error_rate = float(os.getenv("OPS_SLO_ERROR_RATE", "0.01") or 0.01)
@@ -763,22 +745,18 @@ def ops_slo_status(_role: str = Depends(require_viewer)):
 
 
 @router.get(
-    "/alerts",
-    response_model=OpsAlertsResponse,
+    "/slo-status",
+    response_model=OpsSloStatusResponse,
     responses={
         200: {
-            "description": "SLO breach alerts",
+            "description": "SLO evaluation snapshot",
             "content": {
                 "application/json": {
                     "example": {
-                        "ok": False,
-                        "alerts": [
-                            {"code": "LATENCY_P95_SLO_BREACH", "severity": "warning", "message": "latency_ms_p95 920.0 > target 800.0"}
-                        ],
-                        "count": 1,
-                        "severity_counts": {"warning": 1, "critical": 0},
-                        "code_counts": {"LATENCY_P95_SLO_BREACH": 1},
-                        "highest_severity": "warning",
+                        "ok": True,
+                        "targets": {"latency_ms_avg_max": 500.0, "latency_ms_p95_max": 800.0, "error_rate_max": 0.01},
+                        "current": {"latency_ms_avg": 42.1, "latency_ms_p95": 88.2, "error_rate": 0.0, "requests_total": 123, "errors_5xx": 0},
+                        "checks": {"latency_ok": True, "latency_avg_ok": True, "latency_p95_ok": True, "error_rate_ok": True},
                         "timestamp": "2026-01-01T00:00:00Z",
                     }
                 }
@@ -786,9 +764,14 @@ def ops_slo_status(_role: str = Depends(require_viewer)):
         }
     },
 )
-def ops_alerts(_role: str = Depends(require_viewer)):
-    """Simple alert evaluation based on SLO snapshot."""
-    slo = ops_slo_status(_role)
+def ops_slo_status(_role: str = Depends(require_viewer)):
+    """Basic SLO evaluation snapshot from in-process counters."""
+    refresh_metrics()
+    return _read_slo_snapshot()
+
+
+def _read_alerts_snapshot(slo: dict[str, Any] | None = None) -> dict[str, Any]:
+    slo = slo if slo is not None else _read_slo_snapshot()
     alerts = []
 
     if not slo["checks"]["latency_avg_ok"]:
@@ -843,6 +826,36 @@ def ops_alerts(_role: str = Depends(require_viewer)):
         "highest_severity": highest_severity,
         "timestamp": utcnow().isoformat() + "Z",
     }
+
+
+@router.get(
+    "/alerts",
+    response_model=OpsAlertsResponse,
+    responses={
+        200: {
+            "description": "SLO breach alerts",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "ok": False,
+                        "alerts": [
+                            {"code": "LATENCY_P95_SLO_BREACH", "severity": "warning", "message": "latency_ms_p95 920.0 > target 800.0"}
+                        ],
+                        "count": 1,
+                        "severity_counts": {"warning": 1, "critical": 0},
+                        "code_counts": {"LATENCY_P95_SLO_BREACH": 1},
+                        "highest_severity": "warning",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                    }
+                }
+            },
+        }
+    },
+)
+def ops_alerts(_role: str = Depends(require_viewer)):
+    """Simple alert evaluation based on SLO snapshot."""
+    refresh_metrics()
+    return _read_alerts_snapshot()
 
 
 @router.get(
@@ -961,6 +974,31 @@ def ops_metrics_prometheus(_role: str = Depends(require_viewer)):
     return StreamingResponse(iter(["\n".join(lines)]), media_type="text/plain; version=0.0.4")
 
 
+def _read_health_snapshot(
+    db: Session,
+    *,
+    slo: dict[str, Any] | None = None,
+    alerts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    db_ok = True
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+
+    slo = slo if slo is not None else _read_slo_snapshot()
+    alerts = alerts if alerts is not None else _read_alerts_snapshot(slo)
+
+    return {
+        "ok": bool(db_ok and alerts.get("ok", False)),
+        "db_ok": db_ok,
+        "slo_ok": bool(slo.get("ok", False)),
+        "alerts_ok": bool(alerts.get("ok", False)),
+        "alert_count": int(alerts.get("count", 0)),
+        "timestamp": utcnow().isoformat() + "Z",
+    }
+
+
 @router.get(
     "/health",
     response_model=OpsHealthResponse,
@@ -984,23 +1022,8 @@ def ops_metrics_prometheus(_role: str = Depends(require_viewer)):
 )
 def ops_health(db: Session = Depends(get_db), _role: str = Depends(require_viewer)):
     """Operational health snapshot: db connectivity + SLO + alert summary."""
-    db_ok = True
-    try:
-        db.execute(text("SELECT 1"))
-    except Exception:
-        db_ok = False
-
-    slo = ops_slo_status(_role)
-    alerts = ops_alerts(_role)
-
-    return {
-        "ok": bool(db_ok and alerts.get("ok", False)),
-        "db_ok": db_ok,
-        "slo_ok": bool(slo.get("ok", False)),
-        "alerts_ok": bool(alerts.get("ok", False)),
-        "alert_count": int(alerts.get("count", 0)),
-        "timestamp": utcnow().isoformat() + "Z",
-    }
+    refresh_metrics()
+    return _read_health_snapshot(db)
 
 
 @router.get("/observability-status", response_model=OpsObservabilityStatusResponse)
@@ -1010,7 +1033,10 @@ def ops_observability_status(_role: str = Depends(require_viewer)):
         recent = list(OBS_METRICS.get("recent_events", []))
     has_request_id = any(bool(str(e.get("request_id", "")).strip()) for e in recent if isinstance(e, dict))
     has_trace_id = any(bool(str(e.get("trace_id", "")).strip()) for e in recent if isinstance(e, dict))
-    otel_enabled = bool((os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip())
+    otel_enabled = bool(
+        (os.getenv("BORELIA_OTEL_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+        or (os.getenv("BORELIA_OTEL_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
+    )
     return {
         "ok": True,
         "request_id_propagation": True,
@@ -1025,10 +1051,14 @@ def ops_observability_status(_role: str = Depends(require_viewer)):
 
 @router.get("/otel-status", response_model=OpsOtelStatusResponse)
 def ops_otel_status(_role: str = Depends(require_viewer)):
-    endpoint = (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
-    service_name = (os.getenv("OTEL_SERVICE_NAME") or "borelia-app").strip() or "borelia-app"
-    resource_attrs = (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or "").strip()
-    enabled = bool(endpoint)
+    bor_enabled = (os.getenv("BORELIA_OTEL_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+    endpoint = (os.getenv("BORELIA_OTEL_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
+    default_service = "borelia" if bor_enabled else "borelia-app"
+    service_name = (
+        os.getenv("BORELIA_OTEL_SERVICE_NAME") or os.getenv("OTEL_SERVICE_NAME") or default_service
+    ).strip() or default_service
+    resource_attrs = (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or os.getenv("BORELIA_OTEL_HEADERS") or "").strip()
+    enabled = bool(bor_enabled or endpoint)
     return {
         "ok": True,
         "enabled": enabled,
@@ -1096,22 +1126,19 @@ def ops_evidence_status(
 @router.get("/security-posture-status", response_model=OpsSecurityPostureStatusResponse)
 def ops_security_posture_status(_role: str = Depends(require_viewer)):
     secrets_source = (os.getenv("BORELIA_SECRETS_SOURCE") or "").strip()
-    tls_required = (os.getenv("BORELIA_REQUIRE_TLS", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    raw_https = os.getenv("BORELIA_REQUIRE_HTTPS")
+    raw_tls = os.getenv("BORELIA_REQUIRE_TLS")
+    tls_raw = raw_https if raw_https is not None else (raw_tls if raw_tls is not None else "false")
+    tls_required = tls_raw.strip().lower() in {"1", "true", "yes", "on"}
     ci_security_gates_enabled = os.path.exists(".github/workflows/security-gates.yml")
     backup_drill_script_present = os.path.exists("scripts/backup_restore_drill.sh")
     branch_protection_checklist_present = os.path.exists("docs/BRANCH_PROTECTION_CHECKLIST.md")
     security_evidence_template_present = os.path.exists("docs/SECURITY_EVIDENCE_TEMPLATE.md")
-    container_non_root = True
+    container_non_root = (os.geteuid() != 0) if hasattr(os, "geteuid") else True
 
-    ok = bool(
-        container_non_root
-        and bool(secrets_source)
-        and tls_required
-        and ci_security_gates_enabled
-        and backup_drill_script_present
-        and branch_protection_checklist_present
-        and security_evidence_template_present
-    )
+    # Repo docs and CI files are not shipped inside production container images, so
+    # operational readiness depends on actual runtime posture rather than checkout files.
+    ok = bool(container_non_root and bool(secrets_source) and tls_required)
 
     return {
         "ok": ok,
@@ -1126,35 +1153,46 @@ def ops_security_posture_status(_role: str = Depends(require_viewer)):
     }
 
 
+def _resolve_latest_drill_paths(artifact_dir: str) -> tuple[str, str]:
+    root_report = os.path.join(artifact_dir, "report.json")
+    root_sig = os.path.join(artifact_dir, "report.signature.json")
+    if os.path.exists(root_report) and os.path.exists(root_sig):
+        return root_report, root_sig
+
+    try:
+        candidates = []
+        for name in os.listdir(artifact_dir):
+            sub = os.path.join(artifact_dir, name)
+            rp = os.path.join(sub, "report.json")
+            sp = os.path.join(sub, "report.signature.json")
+            if os.path.isdir(sub) and os.path.exists(rp) and os.path.exists(sp):
+                candidates.append((name, os.path.getmtime(rp), rp, sp))
+        if candidates:
+            # Drill directories are ISO timestamps; sort by directory name first, mtime second.
+            candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            _, _, rp, sp = candidates[0]
+            return rp, sp
+    except Exception:
+        return root_report, root_sig
+    return root_report, root_sig
+
+
+def _canonical_report_sha256(report_path: str) -> str:
+    with open(report_path, "rb") as f:
+        raw_bytes = f.read()
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict):
+            return hashlib.sha256(canonical_json(parsed).encode("utf-8")).hexdigest()
+    except Exception:
+        pass
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
 @router.get("/security-evidence-status", response_model=OpsSecurityEvidenceStatusResponse)
 def ops_security_evidence_status(_role: str = Depends(require_admin)):
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
-
-    def _resolve_paths(base_dir: str):
-        root_report = os.path.join(base_dir, "report.json")
-        root_sig = os.path.join(base_dir, "report.signature.json")
-        if os.path.exists(root_report) and os.path.exists(root_sig):
-            return root_report, root_sig
-
-        try:
-            candidates = []
-            for name in os.listdir(base_dir):
-                sub = os.path.join(base_dir, name)
-                rp = os.path.join(sub, "report.json")
-                sp = os.path.join(sub, "report.signature.json")
-                if os.path.isdir(sub) and os.path.exists(rp) and os.path.exists(sp):
-                    candidates.append((name, os.path.getmtime(rp), rp, sp))
-            if candidates:
-                # Drill directories are ISO timestamps; use the name as the
-                # deterministic primary key and mtime only as a tiebreaker.
-                candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                _, _, rp, sp = candidates[0]
-                return rp, sp
-        except Exception:
-            return root_report, root_sig
-        return root_report, root_sig
-
-    report_path, sig_path = _resolve_paths(artifact_dir)
+    report_path, sig_path = _resolve_latest_drill_paths(artifact_dir)
 
     report_present = os.path.exists(report_path)
     signature_present = os.path.exists(sig_path)
@@ -1166,9 +1204,7 @@ def ops_security_evidence_status(_role: str = Depends(require_admin)):
 
     if report_present and signature_present:
         try:
-            with open(report_path, "rb") as f:
-                report_bytes = f.read()
-            report_sha = hashlib.sha256(report_bytes).hexdigest()
+            report_sha = _canonical_report_sha256(report_path)
 
             with open(sig_path, "r", encoding="utf-8") as f:
                 sig_obj = json.load(f)
@@ -1222,23 +1258,7 @@ def ops_security_evidence_status(_role: str = Depends(require_admin)):
 @router.get("/security-evidence/manifest", response_model=OpsSecurityEvidenceManifestResponse)
 def ops_security_evidence_manifest(sign: bool = False, kid: str | None = None, _role: str = Depends(require_admin)):
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
-
-    report_path = os.path.join(artifact_dir, "report.json")
-    sig_path = os.path.join(artifact_dir, "report.signature.json")
-    if not (os.path.exists(report_path) and os.path.exists(sig_path)):
-        try:
-            candidates = []
-            for name in os.listdir(artifact_dir):
-                sub = os.path.join(artifact_dir, name)
-                rp = os.path.join(sub, "report.json")
-                sp = os.path.join(sub, "report.signature.json")
-                if os.path.isdir(sub) and os.path.exists(rp) and os.path.exists(sp):
-                    candidates.append((os.path.getmtime(rp), rp, sp))
-            if candidates:
-                candidates.sort(key=lambda x: x[0], reverse=True)
-                _, report_path, sig_path = candidates[0]
-        except Exception:
-            pass
+    report_path, sig_path = _resolve_latest_drill_paths(artifact_dir)
 
     if not (os.path.exists(report_path) and os.path.exists(sig_path)):
         return {
@@ -1247,12 +1267,10 @@ def ops_security_evidence_manifest(sign: bool = False, kid: str | None = None, _
             "timestamp": utcnow().isoformat() + "Z",
         }
 
-    with open(report_path, "rb") as f:
-        report_bytes = f.read()
     with open(sig_path, "rb") as f:
         sig_bytes = f.read()
 
-    report_sha = hashlib.sha256(report_bytes).hexdigest()
+    report_sha = _canonical_report_sha256(report_path)
     signature_sha = hashlib.sha256(sig_bytes).hexdigest()
 
     payload = {
@@ -1382,10 +1400,11 @@ def ops_security_evidence_manifest_verify_signature_post(
 )
 def ops_summary(db: Session = Depends(get_db), _role: str = Depends(require_viewer)):
     """One-shot ops summary for dashboards and external monitors."""
-    health = ops_health(db, _role)
-    slo = ops_slo_status(_role)
-    alerts = ops_alerts(_role)
-    metrics = ops_metrics(_role)
+    refresh_metrics()
+    slo = _read_slo_snapshot()
+    alerts = _read_alerts_snapshot(slo)
+    health = _read_health_snapshot(db, slo=slo, alerts=alerts)
+    metrics = _read_metrics_snapshot()
 
     return {
         "ok": bool(health.get("ok", False)),
@@ -1544,23 +1563,7 @@ def ops_security_evidence_attest(
 )
 def ops_security_evidence_attest_latest(_role: str = Depends(require_viewer)):
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
-    report_path = os.path.join(artifact_dir, "report.json")
-    sig_path = os.path.join(artifact_dir, "report.signature.json")
-
-    if not (os.path.exists(report_path) and os.path.exists(sig_path)):
-        try:
-            candidates = []
-            for name in os.listdir(artifact_dir):
-                sub = os.path.join(artifact_dir, name)
-                rp = os.path.join(sub, "report.json")
-                sp = os.path.join(sub, "report.signature.json")
-                if os.path.isdir(sub) and os.path.exists(rp) and os.path.exists(sp):
-                    candidates.append((os.path.getmtime(rp), rp, sp))
-            if candidates:
-                candidates.sort(key=lambda x: x[0], reverse=True)
-                _, report_path, sig_path = candidates[0]
-        except Exception:
-            pass
+    report_path, sig_path = _resolve_latest_drill_paths(artifact_dir)
 
     report_obj = None
     signature_obj = None
@@ -1587,23 +1590,7 @@ def ops_security_evidence_attest_latest(_role: str = Depends(require_viewer)):
 def ops_security_evidence_freshness(max_age_seconds: int = 86400, _role: str = Depends(require_viewer)):
     max_age_seconds = max(60, int(max_age_seconds))
     artifact_dir = (os.getenv("BORELIA_BACKUP_DRILL_ARTIFACT_DIR") or "artifacts/backup-drill").strip() or "artifacts/backup-drill"
-    report_path = os.path.join(artifact_dir, "report.json")
-    sig_path = os.path.join(artifact_dir, "report.signature.json")
-
-    if not (os.path.exists(report_path) and os.path.exists(sig_path)):
-        try:
-            candidates = []
-            for name in os.listdir(artifact_dir):
-                sub = os.path.join(artifact_dir, name)
-                rp = os.path.join(sub, "report.json")
-                sp = os.path.join(sub, "report.signature.json")
-                if os.path.isdir(sub) and os.path.exists(rp) and os.path.exists(sp):
-                    candidates.append((os.path.getmtime(rp), rp, sp))
-            if candidates:
-                candidates.sort(key=lambda x: x[0], reverse=True)
-                _, report_path, sig_path = candidates[0]
-        except Exception:
-            pass
+    report_path, sig_path = _resolve_latest_drill_paths(artifact_dir)
 
     if not (os.path.exists(report_path) and os.path.exists(sig_path)):
         return {

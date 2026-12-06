@@ -47,6 +47,8 @@ OBS_METRICS: dict[str, Any] = {
 
 RECENT_EVENT_LIMIT = 200
 _MAX_EVENT_FILES = 200
+_STANDARD_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_AUDIT_WRITE_FAILURES = 0
 
 
 def _empty_metrics() -> dict[str, Any]:
@@ -182,6 +184,19 @@ def current_metrics() -> dict[str, Any]:
     return _aggregate()
 
 
+def record_audit_failure() -> int:
+    """Increment the audit persistence failure counter and return the new count."""
+    global _AUDIT_WRITE_FAILURES
+    with OBS_METRICS_LOCK:
+        _AUDIT_WRITE_FAILURES += 1
+        return _AUDIT_WRITE_FAILURES
+
+
+def audit_write_failures() -> int:
+    with OBS_METRICS_LOCK:
+        return _AUDIT_WRITE_FAILURES
+
+
 def record_request(
     method: str,
     path: str,
@@ -191,13 +206,15 @@ def record_request(
     trace_id: str = "",
 ) -> None:
     """Record one completed request in this worker's in-memory counters."""
+    raw_method = (method or "").upper()
+    norm_method = raw_method if raw_method in _STANDARD_HTTP_METHODS else "OTHER"
     with OBS_METRICS_LOCK:
         _LOCAL_METRICS["requests_total"] = int(_LOCAL_METRICS.get("requests_total", 0)) + 1
         _LOCAL_METRICS["latency_ms_sum"] = float(_LOCAL_METRICS.get("latency_ms_sum", 0.0)) + elapsed_ms
         _LOCAL_METRICS["latency_ms_count"] = int(_LOCAL_METRICS.get("latency_ms_count", 0)) + 1
         by_method = _LOCAL_METRICS.setdefault("requests_by_method", {})
         by_status = _LOCAL_METRICS.setdefault("requests_by_status", {})
-        by_method[method] = int(by_method.get(method, 0)) + 1
+        by_method[norm_method] = int(by_method.get(norm_method, 0)) + 1
         by_status[str(status)] = int(by_status.get(str(status), 0)) + 1
         recent = _LOCAL_METRICS.setdefault("recent_events", [])
         if isinstance(recent, list):
@@ -205,13 +222,50 @@ def record_request(
                 "ts": utcnow().isoformat() + "Z",
                 "request_id": request_id,
                 "trace_id": trace_id,
-                "method": method,
+                "method": norm_method,
                 "path": path,
                 "status": int(status),
                 "latency_ms": round(elapsed_ms, 2),
             })
             if len(recent) > RECENT_EVENT_LIMIT:
                 del recent[:-RECENT_EVENT_LIMIT]
+
+
+def purge_stale_metric_files(max_age_seconds: int = 86400) -> int:
+    """Delete stale per-worker metric files and DB rows older than `max_age_seconds`."""
+    removed = 0
+    if _db_enabled():
+        try:
+            from state_backend import purge_stale_metric_workers
+        except ImportError:
+            from backend.state_backend import purge_stale_metric_workers
+        removed += int(purge_stale_metric_workers(max_age_seconds, keep_worker_id=_START_TOKEN) or 0)
+
+    cutoff = time.time() - max(1, int(max_age_seconds))
+    directory = os.path.dirname(os.path.abspath(METRICS_FILE))
+    current = os.path.abspath(_worker_path())
+    for path in glob.glob(os.path.join(directory, "metrics-*.json")):
+        if os.path.abspath(path) == current:
+            continue
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _flush_on_exit() -> None:
+    # Avoid recreating removed test directories during interpreter teardown.
+    if not _db_enabled():
+        directory = os.path.dirname(os.path.abspath(METRICS_FILE))
+        if not os.path.isdir(directory):
+            return
+    try:
+        flush_metrics()
+    except Exception:
+        pass
 
 
 def _flush_loop() -> None:
@@ -228,5 +282,5 @@ def _flush_loop() -> None:
             pass
 
 
-atexit.register(flush_metrics)
+atexit.register(_flush_on_exit)
 threading.Thread(target=_flush_loop, name="borelia-metrics-flush", daemon=True).start()
