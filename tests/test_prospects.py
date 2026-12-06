@@ -360,9 +360,13 @@ def test_portfolio_capex_timing_and_correlated_risk():
     assert pre_drill.status_code == 201, pre_drill.text
     success_result = success.json()["result"]
     pre_result = pre_drill.json()["result"]
-    assert success_result["portfolio"]["total_emv"] == pre_result["portfolio"]["total_emv"]
+    # Pre-drill capex is sunk in both success and dry outcomes:
+    # EMV(pre_drill) = EMV(success) - sum((1 - chance_i) * capex) = EMV(success) - 2 * 0.5 * 1e6.
+    assert pre_result["portfolio"]["total_emv"] == pytest.approx(
+        success_result["portfolio"]["total_emv"] - 1_000_000.0
+    )
     assert pre_result["prospects"][0]["dry_net"] < success_result["prospects"][0]["dry_net"]
-    assert pre_result["prospects"][0]["success_net"] > success_result["prospects"][0]["success_net"]
+    assert pre_result["prospects"][0]["success_net"] == success_result["prospects"][0]["success_net"]
 
     risked = success_result["portfolio"]
     assert risked["risked_boe_p90"] == 0

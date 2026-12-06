@@ -62,7 +62,7 @@ def invert_checkshot(
         x, y = twt[mask], depth[mask]
         slope, intercept = np.polyfit(x, y, 1)
         velocity = 2000.0 * float(slope)
-        if not 200.0 <= velocity <= 12000.0:
+        if not 500.0 <= velocity <= 8000.0:
             raise ValueError(f"layer {i}: inverted velocity {velocity:.0f} m/s outside physical range")
         layers.append({
             "top_ms": round(float(lo), 3),
@@ -70,6 +70,22 @@ def invert_checkshot(
         })
         pred[mask] = slope * x + intercept
     resid = depth - pred
+    # Align with normalize_model contract: layer 0 must start at top_ms == 0.0.
+    if layers[0]["top_ms"] > 0.0:
+        if depth[0] > 0.0:
+            v_overburden = 2000.0 * float(depth[0]) / float(twt[0])
+            if 500.0 <= v_overburden <= 8000.0:
+                if abs(v_overburden - layers[0]["velocity_m_s"]) <= 1.0:
+                    layers[0]["top_ms"] = 0.0
+                else:
+                    layers.insert(0, {
+                        "top_ms": 0.0,
+                        "velocity_m_s": round(v_overburden, 2),
+                    })
+            else:
+                layers[0]["top_ms"] = 0.0
+        else:
+            layers[0]["top_ms"] = 0.0
     # Enforce strictly increasing tops for downstream normalize_model.
     tops = [l["top_ms"] for l in layers]
     for i in range(1, len(tops)):
@@ -78,7 +94,7 @@ def invert_checkshot(
             layers[i]["top_ms"] = tops[i]
     out: dict[str, Any] = {
         "layers": layers,
-        "n_layers": n_layers,
+        "n_layers": len(layers),
         "n_points": len(points),
         "max_residual_m": round(float(np.max(np.abs(resid))), 3),
         "rmse_m": round(float(np.sqrt(np.mean(resid ** 2))), 3),

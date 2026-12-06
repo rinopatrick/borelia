@@ -218,9 +218,10 @@ def test_duplicate_canonical_mnemonics_keep_columns_aligned():
 
 
 def test_percent_unit_porosity_normalized_to_fraction():
-    """PERC porosity curves become fractions; PU curves are left alone."""
+    """PERC porosity curves become fractions with V/V unit; PU curves are left alone."""
     p = _parse(PERCENT_LAS)
     assert p.data['NPHI'][0] == 0.40, f"Expected 0.40, got {p.data['NPHI'][0]}"
+    assert next(c for c in p.curves if c.mnemonic == 'NPHI').unit == 'V/V'
     assert p.data['DPOR'][0] == 0.25, f"PU must not be rescaled, got {p.data['DPOR'][0]}"
     print("✅ test_percent_unit_porosity_normalized_to_fraction")
 

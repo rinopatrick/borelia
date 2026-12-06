@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
 
 try:
-    from seismic import read_indexed_traces
+    from seismic import _segy_stream, read_indexed_traces
 except ImportError:
-    from backend.seismic import read_indexed_traces
+    from backend.seismic import _segy_stream, read_indexed_traces
 
 
 def _decimate(values: list[int], limit: int) -> list[int]:
@@ -30,7 +31,7 @@ def _relative_coords(values: list[int], spacing_m: float) -> np.ndarray:
     return axis - axis.mean()
 
 def volume_cube(
-    content: bytes,
+    content: bytes | str | Any,
     index: dict[str, Any],
     max_inlines: int = 32,
     max_crosslines: int = 32,
@@ -40,28 +41,36 @@ def volume_cube(
     crosslines = _decimate(index.get("trace_crosslines") or [], max(2, int(max_crosslines)))
     if len(inlines) < 2 or len(crosslines) < 2:
         raise ValueError("3D migration needs at least two inlines and crosslines")
-    ns = min(int(index["samples_per_trace"]), max(1, int(max_samples)))
+    raw_ns = int(index["samples_per_trace"])
+    limit = max(2, int(max_samples))
+    sample_step = max(1, math.ceil(raw_ns / limit))
+    sample_indices = np.arange(0, raw_ns, sample_step, dtype=int)
+    ns = len(sample_indices)
     cube = np.zeros((len(inlines), len(crosslines), ns), dtype=np.float32)
+    inline_set = set(inlines)
+    crossline_set = set(crosslines)
     inline_positions = index.get("trace_inlines") or []
     crossline_positions = index.get("trace_crosslines") or []
     lookup: dict[tuple[int, int], list[int]] = {}
     for position, (inline, crossline) in enumerate(zip(inline_positions, crossline_positions)):
-        key = (int(inline), int(crossline))
-        if int(inline) in inlines and int(crossline) in crosslines:
-            lookup.setdefault(key, []).append(position)
-    for row, inline in enumerate(inlines):
-        for column, crossline in enumerate(crosslines):
-            positions = lookup.get((inline, crossline))
-            if not positions:
-                continue
-            traces = read_indexed_traces(content, index, positions)
-            trace = np.mean(traces, axis=0)[:ns]
-            cube[row, column, :len(trace)] = trace
+        il, xl = int(inline), int(crossline)
+        if il in inline_set and xl in crossline_set:
+            lookup.setdefault((il, xl), []).append(position)
+    with _segy_stream(content) as stream:
+        for row, inline in enumerate(inlines):
+            for column, crossline in enumerate(crosslines):
+                positions = lookup.get((inline, crossline))
+                if not positions:
+                    continue
+                traces = read_indexed_traces(stream, index, positions)
+                trace = np.mean(traces, axis=0)[sample_indices]
+                cube[row, column, :len(trace)] = trace
     return {
         "cube": cube,
         "inlines": inlines,
         "crosslines": crosslines,
-        "sample_interval_ms": float(index["sample_interval_ms"]),
+        "sample_interval_ms": float(index["sample_interval_ms"]) * sample_step,
+        "sample_step": sample_step,
         "samples": ns,
     }
 

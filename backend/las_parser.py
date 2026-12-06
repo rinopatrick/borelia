@@ -279,8 +279,6 @@ class LASParser:
                 elif section_char == 'A':
                     current_section = 'data'
                     in_curve_section = False
-                    if 'WRAP' in stripped.upper() or 'YES' in stripped.upper():
-                        wrap = True
                 elif section_char == 'O':
                     current_section = 'other'
                     in_curve_section = False
@@ -298,7 +296,7 @@ class LASParser:
                 match = LASParser.LINE_RE.match(stripped)
                 if match:
                     raw_mnemonic = (match.group('mnemonic') or '').strip().upper()
-                    mnemonic = LASParser._canonical_mnemonic(raw_mnemonic)
+                    mnemonic = LASParser._canonical_mnemonic(raw_mnemonic) if current_section == 'curves' else raw_mnemonic
                     unit = (match.group('unit') or '').strip()
                     value = (match.group('value') or '').strip()
                     description = (match.group('description') or '').strip()
@@ -376,6 +374,7 @@ class LASParser:
             'LOC': 'location',
             'PROV': 'province',
             'CTRY': 'country',
+            'COMP': 'operator',
             'OPER': 'operator',
             'SRVC': 'service_company',
             'DATE': 'date',
@@ -389,7 +388,8 @@ class LASParser:
                 except ValueError:
                     pass
             else:
-                setattr(well, attr, value)
+                if value and not (mnemonic.upper() == 'COMP' and getattr(well, attr, '')):
+                    setattr(well, attr, value)
 
     @staticmethod
     def _parse_data(las: LASFile, data_lines: List[str], wrap: bool, delimiter=None):
@@ -411,7 +411,7 @@ class LASParser:
             for line in data_lines:
                 values = split_line(line)
                 current_row.extend(values)
-                if len(current_row) >= num_curves:
+                while len(current_row) >= num_curves:
                     all_values.append(current_row[:num_curves])
                     current_row = current_row[num_curves:]
         else:
@@ -448,6 +448,7 @@ class LASParser:
                 # fractions; normalise when the unit says so.
                 if (curve.unit or '').strip().upper() in PERCENT_UNITS and curve.mnemonic in FRACTION_CURVES:
                     arr = arr / 100.0
+                    curve.unit = 'V/V'
                 las.data[curve.mnemonic] = arr
             except Exception:
                 las.data[curve.mnemonic] = np.full(len(all_values), np.nan)

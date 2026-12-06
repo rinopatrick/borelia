@@ -355,8 +355,8 @@ def test_dlis_fallback_reports_a_warning():
     tokens = []
     for i in range(10):
         tokens.extend([str(1000.0 + i), str(40.0 + i), str(2.5)])
-    parsed = parse_dlis_content(("HEADER " + " ".join(tokens)).encode("latin1"), "x.dlis")
-    assert parsed.warnings, "fallback parser must tell the caller the curves are heuristic"
+    with pytest.raises(ValueError, match="Failed to parse DLIS"):
+        parse_dlis_content(("HEADER " + " ".join(tokens)).encode("latin1"), "x.dlis")
 
 # ─── Ops evidence / numpy compatibility ────────────────────────
 

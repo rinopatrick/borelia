@@ -16,8 +16,39 @@ def _boe_stats(prospect: dict[str, Any]) -> tuple[float, float, float, float]:
     p90 = float(boe.get("p90_bbl") or 0)
     p50 = float(boe.get("p50_bbl") or 0)
     p10 = float(boe.get("p10_bbl") or 0)
-    mean = float(boe.get("mean_bbl") or p50)
+    mean = float(boe["mean_bbl"] if boe.get("mean_bbl") is not None else p50)
     return p90, p50, p10, mean
+
+
+_Z90 = NormalDist().inv_cdf(0.9)
+
+
+def _sample_volume_from_quantiles(
+    z: np.ndarray,
+    p90: float,
+    p50: float,
+    p10: float,
+) -> np.ndarray:
+    """Map standard-normal copula draws z to volumes matching P90/P50/P10 with uncapped tails.
+
+    Uses a smooth piecewise (split) lognormal calibrated at Z = -Z90 (P90), Z = 0 (P50),
+    and Z = +Z90 (P10), collapsing identically to a 2-parameter lognormal when P10/P50 == P50/P90
+    and preserving downside (< P90) and upside (> P10) tails.
+    """
+    lo, mid, hi = sorted((max(0.0, float(p90)), max(0.0, float(p50)), max(0.0, float(p10))))
+    if hi - lo <= 1e-12:
+        return np.full(z.shape, mid, dtype=float)
+    if lo > 0.0 and mid > 0.0:
+        sigma_lo = float(np.log(mid / lo)) / _Z90
+        sigma_hi = float(np.log(hi / mid)) / _Z90
+        sigma = np.where(z >= 0.0, sigma_hi, sigma_lo)
+        return mid * np.exp(np.clip(sigma * z, -700.0, 700.0))
+    if mid > 0.0:
+        sigma_hi = float(np.log(hi / mid)) / _Z90
+        upper = mid * np.exp(np.clip(sigma_hi * z, -700.0, 700.0))
+        lower = np.maximum(0.0, mid + (mid - lo) / _Z90 * z)
+        return np.where(z >= 0.0, upper, lower)
+    return np.maximum(0.0, (hi / _Z90) * z)
 
 
 def _summary(values: np.ndarray) -> dict[str, float]:
@@ -102,7 +133,7 @@ def build_portfolio(
         p90, p50, p10, mean = _boe_stats(prospect)
         result = prospect.get("result") or {}
         chance = min(1.0, max(0.0, float((result.get("risk") or {}).get("probability", 1.0))))
-        success_net = (price - opex) * mean - (capex_value if timing == "success" else 0.0)
+        success_net = (price - opex) * mean - capex_value
         dry_net = -(dry_value + (capex_value if timing == "pre_drill" else 0.0))
         emv = chance * success_net + (1.0 - chance) * dry_net
         items.append({
@@ -133,11 +164,11 @@ def build_portfolio(
     portfolio_samples = np.zeros(iterations, dtype=float)
     risked_samples = np.zeros(iterations, dtype=float)
     for index, item in enumerate(items):
-        volume_u = np.asarray([norm.cdf(float(value)) for value in volume_normals[index]])
-        volume = np.interp(
-            volume_u,
-            [0.1, 0.5, 0.9],
-            [item["boe_p90"], item["boe_p50"], item["boe_p10"]],
+        volume = _sample_volume_from_quantiles(
+            volume_normals[index],
+            item["boe_p90"],
+            item["boe_p50"],
+            item["boe_p10"],
         )
         risk_u = np.asarray([norm.cdf(float(value)) for value in risk_normals[index]])
         success = risk_u <= item["chance"]

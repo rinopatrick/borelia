@@ -1,10 +1,10 @@
-"""Per-cell posterior maps: P10/P50/P90 hydrocarbon column + probability.
+"""Per-cell posterior maps: P90/P50/P10 hydrocarbon column + probability.
 
-Each grid cell gets an independent Monte Carlo over the same triangular
-inputs as `calculate_prospect` (porosity, Sw, NTG), applied to that cell's
-deterministic gross column `max(0, min(base, contact) - top)`. Output maps
-quantify sub-prospect spatial uncertainty; prospect totals stay in
-`calculate_prospect`.
+Uses oilfield exceedance convention (P90 conservative / 10th percentile, P50 median,
+P10 upside / 90th percentile), matching volumetrics and portfolio engines. Each grid
+cell gets a Monte Carlo over the same triangular inputs as `calculate_prospect`
+(porosity, Sw, NTG), applied to that cell's deterministic gross column
+`max(0, min(base, contact) - top)`.
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ import numpy as np
 
 try:
     from volumetrics import _cell_area_m2, normalize_range
-    from spatial import simulate_gaussian_field
+    from spatial import simulate_gaussian_fields
 except ImportError:
     from backend.volumetrics import _cell_area_m2, normalize_range
-    from backend.spatial import simulate_gaussian_field
+    from backend.spatial import simulate_gaussian_fields
 
 
 def cell_posterior_maps(
@@ -88,20 +88,23 @@ def cell_posterior_maps(
     sw = sample(sw_range)[:, None, None]
     ntg = sample(ntg_range)[:, None, None]
     if mode == "lateral":
-        # One correlated NTG multiplier field per iteration: neighbouring
-        # cells move together (shared geology), mean-preserving (mean 1).
+        # Correlated NTG multiplier fields per iteration: reuse one precomputed
+        # covariance FFT spectrum across the entire simulation batch.
         rows, cols = int(grid.shape[0]), int(grid.shape[1])
-        fields = np.stack([
-            simulate_gaussian_field(rows, cols, mean=0.0, std=0.25,
-                                    range_cells=corr_range, seed=None if seed is None else seed + k)
-            for k in range(iterations)
-        ])
+        fields = simulate_gaussian_fields(
+            rows,
+            cols,
+            iterations,
+            mean=0.0,
+            std=0.25,
+            range_cells=corr_range,
+            seed=seed,
+        )
         ntg = np.clip(ntg * (1.0 + fields), 0.0, 1.0)
     pay = gross[None, :, :] * ntg * poro * (1.0 - sw)
 
-    p10 = np.percentile(pay, 10, axis=0)
-    p50 = np.percentile(pay, 50, axis=0)
-    p90 = np.percentile(pay, 90, axis=0)
+    # Oilfield exceedance convention: P90 = conservative (10th pct), P10 = upside (90th pct).
+    p90, p50, p10 = np.percentile(pay, [10, 50, 90], axis=0)
     prob = np.mean(pay > 0, axis=0)
     mean = np.mean(pay, axis=0)
     return {

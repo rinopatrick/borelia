@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import numpy as np
 
+MIN_SWEEP_FREQS = 2
+MAX_SWEEP_FREQS = 9
+MIN_FREQ_HZ = 5.0
+MAX_FREQ_HZ = 120.0
+
 
 def ricker_wavelet(freq_hz: float, dt_s: float, length_s: float = 0.128) -> np.ndarray:
     if not freq_hz > 0:
@@ -74,7 +79,6 @@ def wedge_gather(
     half_n = int(round((max_lag_s / 2.0 + len(wave) * float(dt_s)) / float(dt_s))) + len(wave)
     n = 2 * half_n + 1
     center = half_n
-    gathers = []
     peak_amplitude = []
     for thick in thicknesses:
         lag_samples = int(round(float(thick) * 2.0 / float(velocity_m_s) / float(dt_s)))
@@ -82,7 +86,6 @@ def wedge_gather(
         rc[center] = rc_top
         rc[min(center + lag_samples, n - 1)] += rc_base
         trace = np.convolve(rc, wave, mode="same")
-        gathers.append(trace.tolist())
         peak_amplitude.append(float(np.max(np.abs(trace))))
     peak_amplitude = np.asarray(peak_amplitude)
     tuning_index = int(np.argmax(peak_amplitude))
@@ -101,21 +104,24 @@ def wedge_gather(
 
 
 def sweep_frequencies(ai_top, ai_reservoir, ai_base, velocity_m_s, freqs_hz, thickness_m, dt_s=0.001):
-    """Run wedge_gather per frequency; return curves + P10/P50/P90 band."""
+    """Run wedge_gather per frequency; return gathers, curves + P10/P50/P90 band."""
     freqs = [float(f) for f in freqs_hz]
-    if len(freqs) < 2:
-        raise ValueError("sweep needs at least two frequencies")
-    if any(not f > 0 for f in freqs):
-        raise ValueError("frequencies must be positive")
+    if len(freqs) < MIN_SWEEP_FREQS or len(freqs) > MAX_SWEEP_FREQS:
+        raise ValueError(f"sweep needs between {MIN_SWEEP_FREQS} and {MAX_SWEEP_FREQS} frequencies (at least two)")
+    if any(not np.isfinite(f) or not (MIN_FREQ_HZ <= f <= MAX_FREQ_HZ) for f in freqs):
+        raise ValueError(f"frequencies must be between {MIN_FREQ_HZ} and {MAX_FREQ_HZ} Hz")
+    gathers = []
     curves = []
     for f in freqs:
         r = wedge_gather(ai_top, ai_reservoir, ai_base, velocity_m_s, f, thickness_m, dt_s)
+        gathers.append(r)
         curves.append(r["peak_amplitude"])
     arr = np.asarray(curves, dtype=float)
     return {
         "freqs_hz": freqs,
         "thickness_m": [round(float(v), 3) for v in np.asarray(thickness_m, dtype=float)],
         "curves": curves,
+        "gathers": gathers,
         "p10": [round(float(v), 6) for v in np.percentile(arr, 10, axis=0)],
         "p50": [round(float(v), 6) for v in np.percentile(arr, 50, axis=0)],
         "p90": [round(float(v), 6) for v in np.percentile(arr, 90, axis=0)],

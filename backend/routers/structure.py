@@ -50,8 +50,7 @@ def _index(row: SeismicLine) -> dict:
                 return json.load(handle)
         except (OSError, json.JSONDecodeError):
             pass
-    with open(row.file_path, "rb") as handle:
-        return index_segy(handle.read())
+    return index_segy(row.file_path)
 
 
 def _fault_surface(row: FaultSurface) -> dict:

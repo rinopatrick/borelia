@@ -12,12 +12,14 @@ try:
     from database import get_db
     from deps import get_well_log_run
     from models import CurveData, LogRun, Well
+    from petro_deterministic import porosity_blend as _porosity_blend, vclay as _vclay
     from saturation import saturation
 except ImportError:
     from backend.acl import require_well_access
     from backend.database import get_db
     from backend.deps import get_well_log_run
     from backend.models import CurveData, LogRun, Well
+    from backend.petro_deterministic import porosity_blend as _porosity_blend, vclay as _vclay
     from backend.saturation import saturation
 
 router = APIRouter(prefix="/api/wells", tags=["petro-uncertainty"])
@@ -71,24 +73,21 @@ def petro_uncertainty(wid: int, data: dict, request: Request, db: Session = Depe
     gr_max = float(np.max(gr_valid)) if len(gr_valid) else 150.0
     if gr_max <= gr_min:
         gr_max = gr_min + 1.0
-    vsh = np.clip((gr - gr_min) / (gr_max - gr_min), 0.0, 1.0)
+    vsh_method = str(data.get("vsh_method", "igr")).lower()
+    vsh = _vclay(gr, gr_min, gr_max, method=vsh_method)
+    vsh = np.where(np.isfinite(vsh), vsh, 0.0)
     rho_ma = float(data.get("rho_ma", 2.65))
     rho_f = float(data.get("rho_f", 1.0))
     phi_sh = float(data.get("phi_sh", 0.30))
-    if rhob is not None:
-        phi_d = np.clip((rho_ma - rhob) / max(1e-9, rho_ma - rho_f), -0.15, 0.60)
-        phi_raw = np.where(
-            np.isfinite(phi_d) & np.isfinite(nphi),
-            np.where(nphi < phi_d - 0.03, phi_d, (phi_d + nphi) / 2.0),
-            np.where(np.isfinite(phi_d), phi_d, nphi),
-        )
-    else:
-        phi_raw = nphi
-    phi_base = np.maximum(0.0, phi_raw - vsh * phi_sh)
+    rhob_in = rhob if rhob is not None else np.full(len(nphi), np.nan)
+    phi_base = np.nan_to_num(
+        _porosity_blend(nphi, rhob_in, vsh, rho_ma=rho_ma, rho_f=rho_f, phi_sh=phi_sh),
+        nan=0.0,
+    )
 
-    model = str(data.get("saturation_model", "archie")).lower()
-    if model not in {"archie", "simandoux", "indonesian"}:
-        raise HTTPException(400, "saturation_model must be archie, simandoux or indonesian")
+    model = str(data.get("saturation_model", "archie")).lower().strip().replace("-", "_")
+    if model not in {"archie", "simandoux", "indonesian", "waxman_smits", "dual_water"}:
+        raise HTTPException(400, "saturation_model must be archie, simandoux, indonesian, waxman_smits or dual_water")
     iterations = max(20, min(int(data.get("iterations", 200)), 500))
     variation = max(0.0, min(float(data.get("variation_pct", 25)) / 100.0, 0.95))
     a_base = max(float(data.get("a", 1.0)), 1e-6)
@@ -96,6 +95,8 @@ def petro_uncertainty(wid: int, data: dict, request: Request, db: Session = Depe
     n_base = max(float(data.get("n", 2.0)), 0.2)
     rw_base = max(float(data.get("rw", 0.1)), 1e-6)
     rsh_base = max(float(data.get("rsh", 4.0)), 1e-6)
+    qv_base = max(float(data.get("qv", 0.0)), 0.0)
+    rwb_base = max(float(data.get("rwb", 0.03)), 1e-6)
     seed = data.get("seed")
     rng = np.random.default_rng(seed)
 
@@ -125,6 +126,9 @@ def petro_uncertainty(wid: int, data: dict, request: Request, db: Session = Depe
             n=n_v,
             rw=rw_v,
             rsh=rsh_v,
+            qv=qv_base,
+            rwb=rwb_base,
+            phi_sh=phi_sh,
         )
         phie_samples[index] = phi_i
         vsh_samples[index] = vsh_i

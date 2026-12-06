@@ -10,8 +10,11 @@ signed, so negative or unassigned coordinates parse correctly.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import io
 import math
-from typing import Any
+import os
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -42,43 +45,69 @@ def ibm_to_ieee(raw: bytes) -> np.ndarray:
     return value.astype(np.float32)
 
 
-def parse_segy(content: bytes, max_traces: int = 2500) -> dict[str, Any]:
-    if len(content) < TEXT_HEADER + BINARY_HEADER + TRACE_HEADER:
-        raise ValueError("file is too small to be SEG-Y")
-    binary = content[TEXT_HEADER:TEXT_HEADER + BINARY_HEADER]
-    dt_us = int.from_bytes(binary[16:18], "big")
-    binary_ns = int.from_bytes(binary[20:22], "big")
-    format_code = int.from_bytes(binary[24:26], "big")
-    if format_code not in SUPPORTED_FORMATS:
-        raise ValueError(f"unsupported SEG-Y sample format {format_code}; expected 1 or 5")
+@contextmanager
+def _segy_stream(source: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO):
+    """Yield a seekable binary stream without loading large SEG-Y files into RAM."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        yield io.BytesIO(source)
+    elif isinstance(source, (str, os.PathLike)):
+        with open(source, "rb") as handle:
+            yield handle
+    else:
+        yield source
 
-    offset = TEXT_HEADER + BINARY_HEADER
-    traces: list[np.ndarray] = []
-    inlines: list[int] = []
-    crosslines: list[int] = []
-    ns = binary_ns
-    while offset + TRACE_HEADER <= len(content) and len(traces) < max_traces:
-        header = content[offset:offset + TRACE_HEADER]
-        offset += TRACE_HEADER
-        trace_ns = int.from_bytes(header[114:116], "big") or ns
-        if trace_ns <= 0:
-            raise ValueError("trace has no sample count")
-        if ns <= 0:
-            ns = trace_ns
-        nbytes = trace_ns * SUPPORTED_FORMATS[format_code]
-        if offset + nbytes > len(content):
-            break
-        raw = content[offset:offset + nbytes]
-        offset += nbytes
-        if format_code == 1:
-            values = ibm_to_ieee(raw)
-        else:
-            values = np.frombuffer(raw, dtype=">f4").astype(np.float32)
-        if len(values) < ns:
-            values = np.pad(values, (0, ns - len(values)), constant_values=np.nan)
-        traces.append(values[:ns].copy())
-        inlines.append(int.from_bytes(header[188:192], "big", signed=True))
-        crosslines.append(int.from_bytes(header[192:196], "big", signed=True))
+
+def parse_segy(
+    content: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO,
+    max_traces: int = 2500,
+) -> dict[str, Any]:
+    with _segy_stream(content) as stream:
+        stream.seek(0, os.SEEK_END)
+        total_size = stream.tell()
+        if total_size < TEXT_HEADER + BINARY_HEADER + TRACE_HEADER:
+            raise ValueError("file is too small to be SEG-Y")
+        stream.seek(TEXT_HEADER)
+        binary = stream.read(BINARY_HEADER)
+        if len(binary) < BINARY_HEADER:
+            raise ValueError("file is too small to be SEG-Y")
+        dt_us = int.from_bytes(binary[16:18], "big")
+        binary_ns = int.from_bytes(binary[20:22], "big")
+        format_code = int.from_bytes(binary[24:26], "big")
+        if format_code not in SUPPORTED_FORMATS:
+            raise ValueError(f"unsupported SEG-Y sample format {format_code}; expected 1 or 5")
+
+        offset = TEXT_HEADER + BINARY_HEADER
+        stream.seek(offset)
+        traces: list[np.ndarray] = []
+        inlines: list[int] = []
+        crosslines: list[int] = []
+        ns = binary_ns
+        while offset + TRACE_HEADER <= total_size and len(traces) < max_traces:
+            header = stream.read(TRACE_HEADER)
+            if len(header) < TRACE_HEADER:
+                break
+            offset += TRACE_HEADER
+            trace_ns = int.from_bytes(header[114:116], "big") or ns
+            if trace_ns <= 0:
+                raise ValueError("trace has no sample count")
+            if ns <= 0:
+                ns = trace_ns
+            nbytes = trace_ns * SUPPORTED_FORMATS[format_code]
+            if offset + nbytes > total_size:
+                break
+            raw = stream.read(nbytes)
+            if len(raw) < nbytes:
+                break
+            offset += nbytes
+            if format_code == 1:
+                values = ibm_to_ieee(raw)
+            else:
+                values = np.frombuffer(raw, dtype=">f4").astype(np.float32)
+            if len(values) < ns:
+                values = np.pad(values, (0, ns - len(values)), constant_values=np.nan)
+            traces.append(values[:ns].copy())
+            inlines.append(int.from_bytes(header[188:192], "big", signed=True))
+            crosslines.append(int.from_bytes(header[192:196], "big", signed=True))
 
     if not traces:
         raise ValueError("no traces could be read")
@@ -139,37 +168,50 @@ def section_payload(parsed: dict[str, Any], max_traces: int = 500, max_samples: 
         sample_interval_ms=parsed["sample_interval_ms"],
     )
 
-def index_segy(content: bytes, max_traces: int = 500000) -> dict[str, Any]:
-    """Scan trace headers and offsets without decoding trace samples."""
-    if len(content) < TEXT_HEADER + BINARY_HEADER + TRACE_HEADER:
-        raise ValueError("file is too small to be SEG-Y")
-    binary = content[TEXT_HEADER:TEXT_HEADER + BINARY_HEADER]
-    dt_us = int.from_bytes(binary[16:18], "big")
-    binary_ns = int.from_bytes(binary[20:22], "big")
-    format_code = int.from_bytes(binary[24:26], "big")
-    if format_code not in SUPPORTED_FORMATS:
-        raise ValueError(f"unsupported SEG-Y sample format {format_code}; expected 1 or 5")
+def index_segy(
+    content: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO,
+    max_traces: int = 500000,
+) -> dict[str, Any]:
+    """Scan trace headers and offsets without loading trace sample payloads into memory."""
+    with _segy_stream(content) as stream:
+        stream.seek(0, os.SEEK_END)
+        total_size = stream.tell()
+        if total_size < TEXT_HEADER + BINARY_HEADER + TRACE_HEADER:
+            raise ValueError("file is too small to be SEG-Y")
+        stream.seek(TEXT_HEADER)
+        binary = stream.read(BINARY_HEADER)
+        if len(binary) < BINARY_HEADER:
+            raise ValueError("file is too small to be SEG-Y")
+        dt_us = int.from_bytes(binary[16:18], "big")
+        binary_ns = int.from_bytes(binary[20:22], "big")
+        format_code = int.from_bytes(binary[24:26], "big")
+        if format_code not in SUPPORTED_FORMATS:
+            raise ValueError(f"unsupported SEG-Y sample format {format_code}; expected 1 or 5")
 
-    offset = TEXT_HEADER + BINARY_HEADER
-    offsets: list[int] = []
-    sample_counts: list[int] = []
-    inlines: list[int] = []
-    crosslines: list[int] = []
-    delays: list[int] = []
-    while offset + TRACE_HEADER <= len(content) and len(offsets) < max_traces:
-        header = content[offset:offset + TRACE_HEADER]
-        trace_ns = int.from_bytes(header[114:116], "big") or binary_ns
-        if trace_ns <= 0:
-            break
-        nbytes = trace_ns * SUPPORTED_FORMATS[format_code]
-        if offset + TRACE_HEADER + nbytes > len(content):
-            break
-        offsets.append(offset + TRACE_HEADER)
-        sample_counts.append(int(trace_ns))
-        inlines.append(int.from_bytes(header[188:192], "big", signed=True))
-        crosslines.append(int.from_bytes(header[192:196], "big", signed=True))
-        delays.append(int.from_bytes(header[108:110], "big", signed=True))
-        offset += TRACE_HEADER + nbytes
+        offset = TEXT_HEADER + BINARY_HEADER
+        stream.seek(offset)
+        offsets: list[int] = []
+        sample_counts: list[int] = []
+        inlines: list[int] = []
+        crosslines: list[int] = []
+        delays: list[int] = []
+        while offset + TRACE_HEADER <= total_size and len(offsets) < max_traces:
+            header = stream.read(TRACE_HEADER)
+            if len(header) < TRACE_HEADER:
+                break
+            trace_ns = int.from_bytes(header[114:116], "big") or binary_ns
+            if trace_ns <= 0:
+                break
+            nbytes = trace_ns * SUPPORTED_FORMATS[format_code]
+            if offset + TRACE_HEADER + nbytes > total_size:
+                break
+            offsets.append(offset + TRACE_HEADER)
+            sample_counts.append(int(trace_ns))
+            inlines.append(int.from_bytes(header[188:192], "big", signed=True))
+            crosslines.append(int.from_bytes(header[192:196], "big", signed=True))
+            delays.append(int.from_bytes(header[108:110], "big", signed=True))
+            stream.seek(nbytes, os.SEEK_CUR)
+            offset += TRACE_HEADER + nbytes
     if not offsets:
         raise ValueError("no traces could be read")
     ns = max(sample_counts) if sample_counts else binary_ns
@@ -189,7 +231,11 @@ def index_segy(content: bytes, max_traces: int = 500000) -> dict[str, Any]:
         "crossline_max": int(max(crosslines)),
     }
 
-def read_indexed_traces(content: bytes, index: dict[str, Any], positions: list[int]) -> np.ndarray:
+def read_indexed_traces(
+    content: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO,
+    index: dict[str, Any],
+    positions: list[int],
+) -> np.ndarray:
     """Decode only the requested trace positions from an indexed SEG-Y file."""
     if not positions:
         raise ValueError("no traces selected")
@@ -197,17 +243,32 @@ def read_indexed_traces(content: bytes, index: dict[str, Any], positions: list[i
     ns = int(index["samples_per_trace"])
     width = SUPPORTED_FORMATS[fmt]
     traces = []
-    for position in positions:
-        offset = int(index["trace_offsets"][int(position)])
-        count = int(index["trace_sample_counts"][int(position)])
-        raw = content[offset:offset + count * width]
-        if fmt == 1:
-            values = ibm_to_ieee(raw)
-        else:
-            values = np.frombuffer(raw, dtype=">f4").astype(np.float32)
-        if len(values) < ns:
-            values = np.pad(values, (0, ns - len(values)), constant_values=np.nan)
-        traces.append(values[:ns])
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        for position in positions:
+            offset = int(index["trace_offsets"][int(position)])
+            count = int(index["trace_sample_counts"][int(position)])
+            raw = content[offset:offset + count * width]
+            if fmt == 1:
+                values = ibm_to_ieee(raw)
+            else:
+                values = np.frombuffer(raw, dtype=">f4").astype(np.float32)
+            if len(values) < ns:
+                values = np.pad(values, (0, ns - len(values)), constant_values=np.nan)
+            traces.append(values[:ns])
+    else:
+        with _segy_stream(content) as stream:
+            for position in positions:
+                offset = int(index["trace_offsets"][int(position)])
+                count = int(index["trace_sample_counts"][int(position)])
+                stream.seek(offset)
+                raw = stream.read(count * width)
+                if fmt == 1:
+                    values = ibm_to_ieee(raw)
+                else:
+                    values = np.frombuffer(raw, dtype=">f4").astype(np.float32)
+                if len(values) < ns:
+                    values = np.pad(values, (0, ns - len(values)), constant_values=np.nan)
+                traces.append(values[:ns])
     return np.vstack(traces)
 
 def line_section(
@@ -289,7 +350,7 @@ def volume_section(
     return payload
 
 def surface_from_horizons(
-    content: bytes,
+    content: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO,
     index: dict[str, Any],
     horizons: list[dict[str, Any]],
     max_grid: int = 96,
@@ -303,41 +364,42 @@ def surface_from_horizons(
     """Grid inline/crossline horizon picks into a time surface with IDW."""
     points: list[tuple[float, float, float]] = []
     cache: dict[tuple[str, int], dict[str, Any]] = {}
-    for horizon in horizons:
-        mode = str(horizon.get("mode") or "")
-        if mode not in {"inline", "crossline"}:
-            continue
-        value = horizon.get("section_value")
-        if value is None:
-            continue
-        key = (mode, int(value))
-        if key not in cache:
-            cache[key] = volume_section(
-                content,
-                index,
-                mode,
-                int(value),
-                max_traces=600,
-                max_samples=600,
-            )
-        section = cache[key]
-        labels = section.get("labels") or []
-        step = int(section.get("sample_step") or 1)
-        for pick in horizon.get("picks") or []:
-            try:
-                trace = int(pick["trace"])
-                sample = int(pick["sample"])
-            except (KeyError, TypeError, ValueError):
+    with _segy_stream(content) as stream:
+        for horizon in horizons:
+            mode = str(horizon.get("mode") or "")
+            if mode not in {"inline", "crossline"}:
                 continue
-            if trace < 0 or trace >= len(labels):
+            value = horizon.get("section_value")
+            if value is None:
                 continue
-            if mode == "inline":
-                inline_value = float(value)
-                crossline_value = float(labels[trace])
-            else:
-                inline_value = float(labels[trace])
-                crossline_value = float(value)
-            points.append((inline_value, crossline_value, float(sample * step) * float(index["sample_interval_ms"])))
+            key = (mode, int(value))
+            if key not in cache:
+                cache[key] = volume_section(
+                    stream,
+                    index,
+                    mode,
+                    int(value),
+                    max_traces=600,
+                    max_samples=600,
+                )
+            section = cache[key]
+            labels = section.get("labels") or []
+            step = int(section.get("sample_step") or 1)
+            for pick in horizon.get("picks") or []:
+                try:
+                    trace = int(pick["trace"])
+                    sample = int(pick["sample"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if trace < 0 or trace >= len(labels):
+                    continue
+                if mode == "inline":
+                    inline_value = float(value)
+                    crossline_value = float(labels[trace])
+                else:
+                    inline_value = float(labels[trace])
+                    crossline_value = float(value)
+                points.append((inline_value, crossline_value, float(sample * step) * float(index["sample_interval_ms"])))
     if len(points) < 3:
         raise ValueError("need at least three inline/crossline horizon picks")
     if len(points) > 8000:
@@ -542,19 +604,23 @@ def _link_geometry(
             return time_to_depth_ms(values, "layers", None, layers)
         return values
 
-    depth_values = convert(sample_values)
+    depth_values = convert(sample_values * float(sample_interval_ms))
     depth_coefficients, *_ = np.linalg.lstsq(design, depth_values, rcond=None)
     depth_prediction = design @ depth_coefficients
     depth_rms = float(np.sqrt(np.mean((depth_prediction - depth_values) ** 2)))
     depth_throws: list[float] = []
     if velocity_m_s is not None or layers:
+        dt_ms = float(sample_interval_ms)
         for segment in segments:
             throw = segment.get("throw") or {}
             lag = throw.get("lag_ms")
             if lag is None:
                 continue
-            center = float(segment["sample"])
-            depth_throws.append(abs(float(convert(np.asarray([center + lag]))[0]) - float(convert(np.asarray([center]))[0])))
+            center_ms = float(segment["sample"]) * dt_ms
+            shifted_ms = max(0.0, center_ms + float(lag))
+            depth_throws.append(
+                abs(float(convert(np.asarray([shifted_ms]))[0]) - float(convert(np.asarray([center_ms]))[0]))
+            )
     geometry: dict[str, Any] = {
         "point_count": len(points),
         "inline_span": int(inline_values.max() - inline_values.min()),
@@ -598,7 +664,7 @@ def _link_geometry(
     return geometry, _convex_hull(points)
 
 def link_faults_3d(
-    content: bytes,
+    content: bytes | bytearray | memoryview | str | os.PathLike[str] | BinaryIO,
     index: dict[str, Any],
     threshold: float = 0.35,
     min_points: int = 8,
@@ -630,49 +696,50 @@ def link_faults_3d(
         spacing = float(np.median(gaps)) if gaps else 1.0
 
     segments: list[dict[str, Any]] = []
-    for inline in sampled:
-        positions = [pos for pos, value in enumerate(inlines) if int(value) == inline]
-        if len(positions) < 3:
-            continue
-        order = sorted(range(len(positions)), key=lambda pos: int(crosslines[positions[pos]]))
-        positions = [positions[pos] for pos in order]
-        labels = [int(crosslines[pos]) for pos in positions]
-        matrix = read_indexed_traces(content, index, positions)
-        view = _section_view(matrix, labels=labels, max_traces=600, max_samples=600)
-        sampled_matrix = np.asarray(view["data"], dtype=float)
-        faults = detect_faults(
-            sampled_matrix,
-            threshold=threshold,
-            min_points=min_points,
-            max_faults=max_faults,
-        )
-        for fault in faults:
-            points = []
-            for pick in fault["picks"]:
-                pos = max(0, min(len(view["labels"]) - 1, int(pick["trace"])))
-                points.append({
-                    "inline": int(inline),
-                    "crossline": int(view["labels"][pos]),
-                    "sample": int(pick["sample"]) * int(view["sample_step"]),
-                })
-            if not points:
+    with _segy_stream(content) as stream:
+        for inline in sampled:
+            positions = [pos for pos, value in enumerate(inlines) if int(value) == inline]
+            if len(positions) < 3:
                 continue
-            segments.append({
-                "inline": int(inline),
-                "points": points,
-                "crossline": float(np.mean([point["crossline"] for point in points])),
-                "sample": float(np.mean([point["sample"] for point in points])),
-                "score": float(fault.get("score") or 0.0),
-                "size": int(fault.get("size") or len(points)),
-                "throw": _throw_estimate(
-                    sampled_matrix,
-                    view["labels"],
-                    float(np.mean([point["crossline"] for point in points])),
-                    float(np.mean([point["sample"] for point in points])),
-                    int(view["sample_step"]),
-                    float(index["sample_interval_ms"]),
-                ),
-            })
+            order = sorted(range(len(positions)), key=lambda pos: int(crosslines[positions[pos]]))
+            positions = [positions[pos] for pos in order]
+            labels = [int(crosslines[pos]) for pos in positions]
+            matrix = read_indexed_traces(stream, index, positions)
+            view = _section_view(matrix, labels=labels, max_traces=600, max_samples=600)
+            sampled_matrix = np.asarray(view["data"], dtype=float)
+            faults = detect_faults(
+                sampled_matrix,
+                threshold=threshold,
+                min_points=min_points,
+                max_faults=max_faults,
+            )
+            for fault in faults:
+                points = []
+                for pick in fault["picks"]:
+                    pos = max(0, min(len(view["labels"]) - 1, int(pick["trace"])))
+                    points.append({
+                        "inline": int(inline),
+                        "crossline": int(view["labels"][pos]),
+                        "sample": int(pick["sample"]) * int(view["sample_step"]),
+                    })
+                if not points:
+                    continue
+                segments.append({
+                    "inline": int(inline),
+                    "points": points,
+                    "crossline": float(np.mean([point["crossline"] for point in points])),
+                    "sample": float(np.mean([point["sample"] for point in points])),
+                    "score": float(fault.get("score") or 0.0),
+                    "size": int(fault.get("size") or len(points)),
+                    "throw": _throw_estimate(
+                        sampled_matrix,
+                        view["labels"],
+                        float(np.mean([point["crossline"] for point in points])),
+                        float(np.mean([point["sample"] for point in points])),
+                        int(view["sample_step"]),
+                        float(index["sample_interval_ms"]),
+                    ),
+                })
 
     links: list[dict[str, Any]] = []
     for segment in sorted(segments, key=lambda item: item["inline"]):

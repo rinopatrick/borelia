@@ -48,7 +48,7 @@ try:
         update_job as _update_job,
     )
     from las_parser import LASParser
-    from semantics import apply_run_semantics
+    from semantics import apply_run_semantics, piecewise_linear
     from uploads import read_upload
     from models import (
         Annotation,
@@ -106,7 +106,7 @@ except ImportError:
         update_job as _update_job,
     )
     from backend.las_parser import LASParser
-    from backend.semantics import apply_run_semantics
+    from backend.semantics import apply_run_semantics, piecewise_linear
     from backend.uploads import read_upload
     from backend.models import (
         WellMember,
@@ -285,16 +285,41 @@ def export_tops_petrel(wid: int, db: Session = Depends(get_db)):
         "WELL", "UWI", "HORIZON", "MD", "TVD", "X_OFFSET", "Y_OFFSET", "LATITUDE", "LONGITUDE", "COMMENTS"
     ])
 
+    survey = (
+        db.query(DeviationSurvey)
+        .filter(DeviationSurvey.well_id == wid)
+        .order_by(DeviationSurvey.md.asc())
+        .all()
+    )
+    survey_rows = [s for s in survey if s.md is not None and s.tvd is not None]
+    s_md = np.array([float(s.md) for s in survey_rows], dtype=np.float64)
+    s_tvd = np.array([float(s.tvd) for s in survey_rows], dtype=np.float64)
+    s_east = np.array([float(s.easting or 0.0) for s in survey_rows], dtype=np.float64)
+    s_north = np.array([float(s.northing or 0.0) for s in survey_rows], dtype=np.float64)
+
     for t in tops:
         depth_val = t.depth if t.depth is not None else t.top_depth
+        if depth_val is not None and s_md.size > 0:
+            md_arr = np.array([float(depth_val)], dtype=np.float64)
+            tvd_val = round(float(piecewise_linear(md_arr, s_md, s_tvd)[0]), 4)
+            if s_md.size >= 2:
+                x_off = round(float(piecewise_linear(md_arr, s_md, s_east)[0]), 4)
+                y_off = round(float(piecewise_linear(md_arr, s_md, s_north)[0]), 4)
+            else:
+                x_off = round(float(s_east[0]), 4)
+                y_off = round(float(s_north[0]), 4)
+        else:
+            tvd_val = depth_val
+            x_off = ""
+            y_off = ""
         writer.writerow([
             csv_safe_cell(well.name or ""),
             csv_safe_cell(well.uwi or ""),
             csv_safe_cell(t.formation_name or ""),
             csv_safe_cell(depth_val) if depth_val is not None else "",
-            csv_safe_cell(depth_val) if depth_val is not None else "",
-            "",
-            "",
+            csv_safe_cell(tvd_val) if tvd_val is not None else "",
+            csv_safe_cell(x_off) if x_off != "" else "",
+            csv_safe_cell(y_off) if y_off != "" else "",
             csv_safe_cell(well.latitude) if well.latitude is not None else "",
             csv_safe_cell(well.longitude) if well.longitude is not None else "",
             csv_safe_cell(t.notes or ""),
@@ -305,6 +330,67 @@ def export_tops_petrel(wid: int, db: Session = Depends(get_db)):
     fname = sanitize_filename(f"well_{wid}_tops_petrel.csv")
     headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return StreamingResponse(iter([csv_text]), media_type="text/csv", headers=headers)
+
+
+def _render_las(well: Well, lr: LogRun, curves: list[CurveData]) -> tuple[str, str]:
+    """Serialize a log run to LAS 2.0 with consistent curve order, depth unit and finite null handling."""
+    depth_mnems = ("DEPT", "DEPTH", "MD", "TVD")
+    depth_curve = None
+    for candidate in depth_mnems:
+        depth_curve = next((c for c in curves if (c.mnemonic or "").strip().upper() == candidate), None)
+        if depth_curve is not None:
+            break
+    ordered = ([depth_curve] + [c for c in curves if c.id != depth_curve.id]) if depth_curve is not None else list(curves)
+    depth_unit = ((depth_curve.unit if depth_curve is not None and depth_curve.unit else "") or well.depth_unit or "FT").strip() or "FT"
+    null_val = float(lr.null_value) if lr.null_value is not None and np.isfinite(lr.null_value) else -999.25
+
+    lines = [
+        "~Version Information",
+        "VERS.                  2.0:   CWLS Log ASCII Standard - VERSION 2.0",
+        "WRAP.                  NO:    One line per depth step",
+        "~Well Information",
+        "#MNEM.UNIT       DATA                   DESCRIPTION",
+        "#----.----      -----                   -----------",
+        f"WELL.                 {well.name or 'Well'}:    Well Name",
+        f"UWI.                  {well.uwi or 'N/A'}:    Unique Well Identifier",
+        f"COMP.                 {well.operator or 'N/A'}:    Company",
+        f"FLD.                  {well.field_name or 'N/A'}:    Field",
+        "SRVC.                 Borelia:    Service Company",
+        f"DATE.                 {utcnow().strftime('%Y-%m-%d')}:    Date",
+        f"STRT.{depth_unit:<8s}         {float(lr.start_depth or 0.0):.4f}:    START DEPTH",
+        f"STOP.{depth_unit:<8s}         {float(lr.stop_depth or 0.0):.4f}:    STOP DEPTH",
+        f"STEP.{depth_unit:<8s}         {float(lr.step if lr.step is not None else 0.5):.4f}:    STEP",
+        f"NULL.                {null_val:.2f}:    NULL VALUE",
+        "~Curve Information",
+    ]
+    for c in ordered:
+        lines.append(f"{(c.mnemonic or ''):8s}.{(c.unit or ''):6s}:   {c.description or c.mnemonic or ''}")
+    lines.append("~Ascii")
+
+    arrays = [
+        np.frombuffer(c.data_binary, dtype=np.float64) if c.data_binary else np.array([], dtype=np.float64)
+        for c in ordered
+    ]
+    n = len(arrays[0]) if arrays else 0
+    aligned = []
+    for arr in arrays:
+        if len(arr) >= n:
+            aligned.append(arr[:n])
+        else:
+            padded = np.full(n, null_val, dtype=np.float64)
+            if len(arr) > 0:
+                padded[: len(arr)] = arr
+            aligned.append(padded)
+
+    null_str = f"{null_val:12.4f}"
+    for i in range(n):
+        row = []
+        for arr in aligned:
+            v = float(arr[i])
+            row.append(f"{v:12.4f}" if np.isfinite(v) else null_str)
+        lines.append("  ".join(row))
+
+    return "\n".join(lines) + "\n", depth_unit
 
 
 @router.get("/{wid}/export-las")
@@ -319,52 +405,7 @@ def export_las(wid: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "No log run")
 
     curves = db.query(CurveData).filter(CurveData.log_run_id == lr.id).order_by(CurveData.id).all()
-
-    # Build LAS header
-    las = "~Version Information\n"
-    las += "VERS.                  2.0:   CWLS Log ASCII Standard - VERSION 2.0\n"
-    las += "WRAP.                  NO:    One line per depth step\n"
-    las += "~Well Information\n"
-    las += "#MNEM.UNIT       DATA                   DESCRIPTION\n"
-    las += "#----.----      -----                   -----------\n"
-    las += f"WELL.                 {well.name}:    Well Name\n"
-    las += f"UWI.                  {well.uwi or 'N/A'}:    Unique Well Identifier\n"
-    las += f"COMP.                 {well.operator or 'N/A'}:    Company\n"
-    las += f"FLD.                  {well.field_name or 'N/A'}:    Field\n"
-    las += "SRVC.                 Borelia:    Service Company\n"
-    las += f"DATE.                 {datetime.datetime.now().strftime('%Y-%m-%d')}:    Date\n"
-    las += f"STRT.{well.depth_unit or 'FT'}         {lr.start_depth or 0:.4f}                  START DEPTH\n"
-    las += f"STOP.{well.depth_unit or 'FT'}         {lr.stop_depth or 0:.4f}                  STOP DEPTH\n"
-    las += f"STEP.{well.depth_unit or 'FT'}         {lr.step or 0.5:.4f}                  STEP\n"
-    las += f"NULL.                {lr.null_value or -999.25:.2f}                 NULL VALUE\n"
-
-    las += "~Curve Information\n"
-    mnemonics = []
-    for c in curves:
-        las += f"{c.mnemonic:8s}.{c.unit or '':6s} {c.description or ''}\n"
-        mnemonics.append(c.mnemonic)
-
-    las += "~Ascii\n"
-
-    # Build data matrix
-    n = curves[0].num_points if curves else 0
-    arrays = []
-    for c in curves:
-        arr = np.frombuffer(c.data_binary, dtype=np.float64)
-        if len(arr) == n:
-            arrays.append(arr)
-        else:
-            arrays.append(np.full(n, lr.null_value or -999.25))
-
-    for i in range(n):
-        row = []
-        for arr in arrays:
-            v = arr[i]
-            if np.isnan(v):
-                row.append(f"{lr.null_value or -999.25:12.4f}")
-            else:
-                row.append(f"{v:12.4f}")
-        las += "  ".join(row) + "\n"
+    las, _ = _render_las(well, lr, curves)
 
     fname = sanitize_filename(f"{well.name or 'well'}.las", default="well.las")
     headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
@@ -374,8 +415,6 @@ def export_las(wid: int, db: Session = Depends(get_db)):
 @router.get("/{wid}/export-bundle")
 def export_client_bundle(wid: int, db: Session = Depends(get_db)):
     """Export a ZIP bundle with LAS, tops, zones, params, and summary report."""
-    import zipfile
-    import io
     well = db.query(Well).filter(Well.id == wid).first()
     if not well:
         raise HTTPException(404, "Well not found")
@@ -384,47 +423,16 @@ def export_client_bundle(wid: int, db: Session = Depends(get_db)):
     tops = db.query(FormationTop).filter(FormationTop.well_id == wid).order_by(FormationTop.depth).all()
     zones = db.query(Zone).filter(Zone.well_id == wid).order_by(Zone.top_depth).all()
     params = db.query(PetroParams).filter(PetroParams.well_id == wid).first()
+    depth_unit = (well.depth_unit or "FT").strip() or "FT"
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
         # 1. LAS file
         if lr:
-            cds = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
-            las_lines = [
-                "~Version Information",
-                "VERS.                  2.0:   CWLS Log ASCII Standard - VERSION 2.0",
-                "WRAP.                  NO:   One line per depth step",
-                "~Well Information",
-                f"WELL.                  {well.name}:   Well Name",
-                f"STRT. {float(lr.start_depth or 0):>10.2f} {getattr(lr, 'depth_unit', 'FT')}:   Start Depth",
-                f"STOP. {float(lr.stop_depth or 0):>10.2f} {getattr(lr, 'depth_unit', 'FT')}:   Stop Depth",
-                f"STEP. {float(lr.step or 1):>10.4f} {getattr(lr, 'depth_unit', 'FT')}:   Step",
-                "NULL.              -999.25:   Null Value",
-                "COMP.                  Borelia:   Company",
-                f"DATE.          {__import__('datetime').date.today()}:   Date",
-                "~Curve Information",
-            ]
-            for c in cds:
-                las_lines.append(f"{c.mnemonic:>8}.{c.unit:>4}:   {c.description or c.mnemonic}")
-            las_lines.append("~Ascii")
-            depth_arr = None
-            curve_arrays = {}
-            for c in cds:
-                arr = np.frombuffer(c.data_binary, dtype=np.float64)
-                if c.mnemonic in ('DEPT', 'DEPTH'):
-                    depth_arr = arr
-                else:
-                    curve_arrays[c.mnemonic] = arr
-            if depth_arr is not None:
-                for i in range(len(depth_arr)):
-                    vals = [f"{depth_arr[i]:>10.2f}"]
-                    for c in cds:
-                        if c.mnemonic not in ('DEPT', 'DEPTH'):
-                            v = curve_arrays.get(c.mnemonic, [])
-                            vals.append(f"{v[i]:>10.4f}" if i < len(v) else "   -999.25")
-                    las_lines.append(" ".join(vals))
+            cds = db.query(CurveData).filter(CurveData.log_run_id == lr.id).order_by(CurveData.id).all()
+            las_text, depth_unit = _render_las(well, lr, cds)
             las_entry = f"{sanitize_filename(well.name or 'well', default='well')}.las"
-            zf.writestr(las_entry, "\n".join(las_lines))
+            zf.writestr(las_entry, las_text)
 
         # 2. Tops CSV
         if tops:
@@ -456,19 +464,18 @@ def export_client_bundle(wid: int, db: Session = Depends(get_db)):
 
         # 4. Petro params JSON
         if params:
-            import json
             p = {k: getattr(params, k) for k in ['saturation_model', 'a', 'm', 'n', 'rw', 'vsh_cutoff', 'phie_cutoff', 'sw_cutoff', 'template'] if hasattr(params, k)}
             zf.writestr("petro_params.json", json.dumps(p, indent=2))
 
         # 5. Summary report
-        report = f"# Borelia Export Report\nWell: {well.name}\nDate: {__import__('datetime').datetime.now().isoformat()}\n\n"
-        report += f"## Log Runs\n- Depth range: {lr.start_depth} - {lr.stop_depth} ft\n- Points: {lr.num_points}\n\n" if lr else ""
+        report = f"# Borelia Export Report\nWell: {well.name}\nDate: {utcnow().isoformat()}Z\n\n"
+        report += f"## Log Runs\n- Depth range: {lr.start_depth} - {lr.stop_depth} {depth_unit}\n- Points: {lr.num_points}\n\n" if lr else ""
         report += f"## Formation Tops ({len(tops)} entries)\n"
         for t in tops:
-            report += f"- {t.depth:.1f} ft: {t.formation_name or ''}\n"
+            report += f"- {t.depth:.1f} {depth_unit}: {t.formation_name or ''}\n"
         report += f"\n## Zones ({len(zones)} entries)\n"
         for z in zones:
-            report += f"- {z.name or ''}: {z.top_depth:.1f} - {z.bottom_depth:.1f} ft\n"
+            report += f"- {z.name or ''}: {z.top_depth:.1f} - {z.bottom_depth:.1f} {depth_unit}\n"
         zf.writestr("report.md", report)
 
     buf.seek(0)

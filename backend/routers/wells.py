@@ -763,6 +763,15 @@ def approve_snapshot(
                         "snapshot_id": snapshot_id,
                     },
                 )
+            if s.get("approved"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "snapshot already approved",
+                        "snapshot_id": snapshot_id,
+                        "current_version": current_version,
+                    },
+                )
 
             approved_at = utcnow().isoformat() + "Z"
             s["approved"] = True
@@ -806,8 +815,12 @@ def diff_snapshot(wid: int, base_id: str, target_id: str):
     added_tops = [v for k, v in ttops.items() if k not in btops]
     removed_tops = [v for k, v in btops.items() if k not in ttops]
 
-    bz = {(z.get("name"), z.get("top_depth"), z.get("base_depth")) for z in base.get("zones", [])}
-    tz = {(z.get("name"), z.get("top_depth"), z.get("base_depth")) for z in target.get("zones", [])}
+    def _zone_key(z):
+        bottom = z.get("bottom_depth") if z.get("bottom_depth") is not None else z.get("base_depth")
+        return (z.get("name"), z.get("top_depth"), bottom)
+
+    bz = {_zone_key(z) for z in base.get("zones", [])}
+    tz = {_zone_key(z) for z in target.get("zones", [])}
 
     changed_params = {}
     bp = base.get("petro_params", {})
@@ -1121,6 +1134,7 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
         "depth": depths_out,
         "image": image_data,
         "n_bins": n_bins,
+        "synthetic": True,
         "params": {"curve": cd.mnemonic, "v_min": round(10**v_min, 2), "v_max": round(10**v_max, 2)},
         "color_scale": "blue-white-red (log resistivity)",
     }
@@ -1128,13 +1142,14 @@ def image_log(wid: int, data: dict, db: Session = Depends(get_db)):
 
 @router.post("/{wid}/seismic-tie")
 def seismic_tie(wid: int, payload: dict, db: Session = Depends(get_db)):
-    lr = db.query(LogRun).filter(LogRun.well_id == wid).order_by(LogRun.num_points.desc()).first()
-    if not lr:
-        raise HTTPException(404, "No log run")
+    well = db.query(Well).filter(Well.id == wid).first()
+    if not well:
+        raise HTTPException(404, "Well not found")
+    lr = get_well_log_run(db, wid, payload.get("log_run_id"))
     cds = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
     cmap = {c.mnemonic: c for c in cds}
-    rhob_cd = cmap.get("RHOB")
-    dt_cd = cmap.get("DT")
+    rhob_cd = cmap.get("RHOB") or cmap.get("RHOZ") or cmap.get("DEN")
+    dt_cd = cmap.get("DT") or cmap.get("DTC") or cmap.get("DTCO")
     dept_cd = cmap.get("DEPT") or cmap.get("DEPTH")
     if not rhob_cd or not dt_cd:
         raise HTTPException(400, "RHOB and DT curves are required")
@@ -1148,37 +1163,37 @@ def seismic_tie(wid: int, payload: dict, db: Session = Depends(get_db)):
         depth = np.linspace(float(lr.start_depth or 0.0), float(lr.stop_depth or 0.0), n)
     rhob, dt = rhob[:n], dt[:n]
 
-    vel = np.where(dt > 0, 1e6 / dt, np.nan)
-    ai = rhob * vel
-    ai = np.where(np.isfinite(ai), ai, np.nan)
-
-    rc = np.zeros(n)
-    for i in range(1, n):
-        a0, a1 = ai[i - 1], ai[i]
-        if np.isfinite(a0) and np.isfinite(a1) and abs(a1 + a0) > 1e-12:
-            rc[i] = (a1 - a0) / (a1 + a0)
-        else:
-            rc[i] = 0.0
-
     freq = float(payload.get("frequency_hz", 30.0) or 30.0)
     freq = max(20.0, min(60.0, freq))
-    dt_s = 0.001
-    t = np.arange(-0.064, 0.064 + dt_s, dt_s)
-    pf = np.pi * freq * t
-    wavelet = (1.0 - 2.0 * (pf ** 2)) * np.exp(-(pf ** 2))
-    synthetic = np.convolve(rc, wavelet, mode="same")
+    try:
+        try:
+            from synthetic import compute_synthetic_seismogram as _synth
+        except ImportError:
+            from backend.synthetic import compute_synthetic_seismogram as _synth
+        result = _synth(
+            dt,
+            rhob,
+            depth,
+            dt_unit=dt_cd.unit or "US/F",
+            depth_unit=well.depth_unit or "FT",
+            wavelet_freq=freq,
+            polarity=str(payload.get("polarity", "normal")),
+            phase=int(float(payload.get("phase", 0) or 0)),
+            max_points=1200,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
-    step = max(1, int(n / 1200))
     return {
-        "depth": np.where(np.isnan(depth[::step]), None, depth[::step]).tolist(),
-        "ai": np.where(np.isnan(ai[::step]), None, ai[::step]).tolist(),
-        "rc": rc[::step].tolist(),
-        "synthetic": synthetic[::step].tolist(),
-        "frequency_hz": freq,
-        "wavelet": {
-            "time": t.tolist(),
-            "amplitude": wavelet.tolist(),
-        },
+        "depth": result["depth"],
+        "twt": result["twt"],
+        "ai": result["ai"],
+        "rc": result["rc"],
+        "synthetic": result["synthetic"],
+        "frequency_hz": result["params"]["wavelet_freq"],
+        "wavelet": result["wavelet"],
+        "params": result["params"],
+        "stats": result["stats"],
     }
 
 
@@ -1233,7 +1248,7 @@ def image_log_get(wid: int, db: Session = Depends(get_db)):
         "image": image,
         "n_bins": n_bins,
         "curve_used": amp_cd.mnemonic,
-        "synthetic": amp_cd.mnemonic == "GR",
+        "synthetic": True,
     }
 
 

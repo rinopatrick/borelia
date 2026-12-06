@@ -1,7 +1,7 @@
-"""A1: per-cell P10/P50/P90 maps + hydrocarbon probability (TDD Red).
+"""A1: per-cell P90/P50/P10 maps + hydrocarbon probability (TDD Red).
 
 Production-grade bar: seeded reproducibility, analytic column check,
-monotonic P10<=P50<=P90 everywhere, probability in [0,1].
+oilfield exceedance P90<=P50<=P10 everywhere, probability in [0,1].
 """
 
 from __future__ import annotations
@@ -44,7 +44,9 @@ def test_cell_maps_monotonic_and_bounded():
     p50 = np.asarray(out["p50_column_m"])
     p90 = np.asarray(out["p90_column_m"])
     prob = np.asarray(out["hydrocarbon_probability"])
-    assert np.all(p10 <= p50) and np.all(p50 <= p90)
+    # Oilfield exceedance convention: P90 conservative (10th pct) <= P50 <= P10 upside (90th pct).
+    assert np.all(p90 <= p50) and np.all(p50 <= p10)
+    assert np.all(p90 < p10)
     assert np.all(prob >= 0.0) and np.all(prob <= 1.0)
     # Flat 100 m column, deterministic props: P50 column ~100*0.8*0.2*0.7
     assert p50[0][0] == pytest.approx(100 * 0.8 * 0.2 * 0.7, rel=0.15)
@@ -93,7 +95,8 @@ def test_prospect_maps_endpoint_rejects_and_accepts():
         f"/api/projects/{pid}/prospect-maps",
         json={
             "surface_id": surface["id"], "contact_depth_m": 1000,
-            "porosity": 0.2, "water_saturation": 0.3,
+            "porosity": {"low": 0.12, "mode": 0.2, "high": 0.28},
+            "water_saturation": 0.3,
             "net_to_gross": 0.8, "iterations": 200, "seed": 7,
         },
         headers=admin,
@@ -102,7 +105,11 @@ def test_prospect_maps_endpoint_rejects_and_accepts():
     data = good.json()
     assert data["surface_id"] == surface["id"]
     assert len(data["p50_column_m"]) == len(data["hydrocarbon_probability"])
-    assert min(min(r) for r in data["p10_column_m"]) <= max(max(r) for r in data["p90_column_m"])
+    p90_g = np.asarray(data["p90_column_m"])
+    p50_g = np.asarray(data["p50_column_m"])
+    p10_g = np.asarray(data["p10_column_m"])
+    assert np.all(p90_g <= p50_g) and np.all(p50_g <= p10_g)
+    assert np.any(p90_g < p10_g)
 
 def test_cell_maps_rejects_oversize_workload():
     from backend.cell_maps import cell_posterior_maps

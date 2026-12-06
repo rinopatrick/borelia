@@ -200,7 +200,8 @@ def calculate_prospect(
             "seed": seed,
             "stoiip": stoiip_stats,
             "recoverable": recovery_stats,
-            "recoverable_boe": barrel_percentiles(recoverable),
+            # recoverable is in m3; convert to stock-tank barrels (BBL_PER_M3 = 6.2898) for BOE percentiles.
+            "recoverable_boe": barrel_percentiles(recoverable * BBL_PER_M3),
             "risked_stoiip": risked,
         }
 

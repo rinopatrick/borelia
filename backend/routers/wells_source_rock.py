@@ -81,24 +81,28 @@ def compute_source_rock(wid: int, data: dict, db: Session = Depends(get_db)):
 
     depth, by_name = _semantic_curves(db, lr)
     n = len(depth)
-    rt = _first_curve(by_name, ["RT", "LLD", "ILD", "RILD", "RESD", "MSFL"])
-    if rt is None:
-        raise HTTPException(400, "A resistivity curve is required (RT/LLD/ILD/RESD/MSFL)")
-    rt = _aligned(rt, n)
-
     method = str(data.get("method", "passey") or "passey").lower()
     porosity_mode = str(data.get("porosity_mode", "sonic") or "sonic").lower()
-    rhob = _first_curve(by_name, ["RHOB", "DEN", "ZDEN"])
+    rhob = _first_curve(by_name, ["RHOB", "RHOZ", "DEN", "ZDEN"])
     rhob_arr = _aligned(rhob, n) if rhob is not None else None
     warnings: list[str] = []
+    if rhob_arr is not None:
+        fin_rhob = rhob_arr[np.isfinite(rhob_arr)]
+        if fin_rhob.size > 0 and float(np.nanmedian(fin_rhob)) > 100.0:
+            rhob_arr = rhob_arr / 1000.0
+            warnings.append("RHOB appeared in kg/m3 and was converted to g/cc")
 
     if method == "schmoker":
         if rhob_arr is None:
-            raise HTTPException(400, "Schmoker TOC requires a density curve (RHOB/DEN/ZDEN)")
+            raise HTTPException(400, "Schmoker TOC requires a density curve (RHOB/RHOZ/DEN/ZDEN)")
         toc = schmoker_toc(rhob_arr)
         baseline = {"method": "schmoker"}
         method = "schmoker"
     elif method == "passey":
+        rt = _first_curve(by_name, ["RT", "LLD", "ILD", "RILD", "RESD", "MSFL"])
+        if rt is None:
+            raise HTTPException(400, "A resistivity curve is required (RT/LLD/ILD/RESD/MSFL)")
+        rt = _aligned(rt, n)
         mode = porosity_mode
         if mode == "density":
             porosity = rhob_arr

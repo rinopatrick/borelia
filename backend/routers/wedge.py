@@ -7,9 +7,9 @@ import numpy as np
 from fastapi import APIRouter, HTTPException
 
 try:
-    from wedge import sweep_frequencies, wedge_gather
+    from wedge import MAX_FREQ_HZ, MAX_SWEEP_FREQS, MIN_FREQ_HZ, MIN_SWEEP_FREQS, sweep_frequencies
 except ImportError:
-    from backend.wedge import sweep_frequencies, wedge_gather
+    from backend.wedge import MAX_FREQ_HZ, MAX_SWEEP_FREQS, MIN_FREQ_HZ, MIN_SWEEP_FREQS, sweep_frequencies
 
 router = APIRouter(prefix="/api/seismic", tags=["seismic"])
 
@@ -34,9 +34,12 @@ def wedge_model(data: dict):
     except (TypeError, AttributeError):
         raise HTTPException(400, "body must be a JSON object")
     freqs = data.get("freqs_hz", [20.0, 30.0, 40.0])
-    if not isinstance(freqs, list) or len(freqs) < 1 or len(freqs) > 9:
-        raise HTTPException(400, "freqs_hz must be a list of 1-9 frequencies")
-    freqs = [_num(f, "freqs_hz[]", 5.0, 120.0) for f in freqs]
+    if not isinstance(freqs, list) or len(freqs) < MIN_SWEEP_FREQS or len(freqs) > MAX_SWEEP_FREQS:
+        raise HTTPException(
+            400,
+            f"freqs_hz must be a list of {MIN_SWEEP_FREQS}-{MAX_SWEEP_FREQS} frequencies",
+        )
+    freqs = [_num(f, "freqs_hz[]", MIN_FREQ_HZ, MAX_FREQ_HZ) for f in freqs]
     thick = data.get("thickness_m")
     if not isinstance(thick, list) or len(thick) < 2 or len(thick) > 201:
         raise HTTPException(400, "thickness_m must be a list of 2-201 values")
@@ -47,8 +50,7 @@ def wedge_model(data: dict):
         raise HTTPException(400, str(exc))
     curves = {}
     tuning = {}
-    for freq, curve in zip(sweep["freqs_hz"], sweep["curves"]):
-        single = wedge_gather(ai_top, ai_res, ai_base, velocity, freq, thick)
+    for freq, single in zip(sweep["freqs_hz"], sweep["gathers"]):
         key = str(freq)
         curves[key] = single
         tuning[key] = single["tuning_thickness_m"]

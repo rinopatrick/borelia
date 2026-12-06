@@ -665,7 +665,7 @@ def production_economics(wid: int, data: dict, db: Session = Depends(get_db)):
             [q for _, q in valid],
             data or {},
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
     return {"well_id": wid, **result}
 
@@ -703,7 +703,7 @@ def production_anomalies(wid: int, data: dict, db: Session = Depends(get_db)):
             threshold_pct=threshold,
             seed=seed,
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
     return {"well_id": wid, **result}
 
@@ -893,8 +893,28 @@ def save_trajectory(wid: int, data: dict, db: Session = Depends(get_db)):
             azi = float(p["azi"])  # degrees
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, f"points[{i}] requires numeric md, inc and azi")
+        if not (np.isfinite(md) and np.isfinite(inc) and np.isfinite(azi)):
+            raise HTTPException(400, f"points[{i}] md, inc and azi must be finite numbers")
 
-        if i > 0:
+        if i == 0 and p.get("tvd") is not None:
+            try:
+                tie_tvd = float(p["tvd"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"points[{i}] tvd must be numeric")
+            if not np.isfinite(tie_tvd):
+                raise HTTPException(400, f"points[{i}] tvd must be finite")
+            tvd_total = tie_tvd
+            if p.get("northing") is not None:
+                try:
+                    north_total = float(p["northing"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"points[{i}] northing must be numeric")
+            if p.get("easting") is not None:
+                try:
+                    east_total = float(p["easting"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"points[{i}] easting must be numeric")
+        elif i > 0 or md > 0.0:
             dmd = md - prev_md
             inc1_rad = np.radians(prev_inc)
             inc2_rad = np.radians(inc)

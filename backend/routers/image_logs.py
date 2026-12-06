@@ -18,6 +18,7 @@ try:
     from http_utils import ensure_within_dir
     from image_logs import extract_dlis_image, fit_dip, png_size, save_png_gray
     from models import DipPick, ImageAsset, LogRun, Well
+    from timeutils import utcnow
     from uploads import read_upload
     from well_state import ARTIFACT_DIR
 except ImportError:
@@ -26,6 +27,7 @@ except ImportError:
     from backend.http_utils import ensure_within_dir
     from backend.image_logs import extract_dlis_image, fit_dip, png_size, save_png_gray
     from backend.models import DipPick, ImageAsset, LogRun, Well
+    from backend.timeutils import utcnow
     from backend.uploads import read_upload
     from backend.well_state import ARTIFACT_DIR
 
@@ -56,6 +58,7 @@ def _dip(row: DipPick) -> dict:
     }
 
 def _asset_dict(row: ImageAsset, include_dips: bool = False) -> dict:
+    meta = json.loads(row.metadata_json or "{}")
     out = {
         "id": row.id, "well_id": row.well_id, "log_run_id": row.log_run_id,
         "image_type": row.image_type, "source": row.source,
@@ -63,7 +66,9 @@ def _asset_dict(row: ImageAsset, include_dips: bool = False) -> dict:
         "depth_top": row.depth_top, "depth_bottom": row.depth_bottom,
         "azimuth_start": row.azimuth_start, "azimuth_end": row.azimuth_end,
         "borehole_radius": row.borehole_radius, "status": row.status,
-        "metadata": json.loads(row.metadata_json or "{}"),
+        "approved_by": str(meta.get("approved_by") or ""),
+        "approved_at": str(meta.get("approved_at") or ""),
+        "metadata": meta,
         "dips": len(row.dips or []),
         "created_at": row.created_at.isoformat() if row.created_at else "",
     }
@@ -199,15 +204,15 @@ def get_asset_file(wid: int, asset_id: int, db: Session = Depends(get_db)):
     return FileResponse(str(path))
 
 @router.put("/{asset_id}")
-def update_asset(wid: int, asset_id: int, data: dict, db: Session = Depends(get_db)):
+def update_asset(wid: int, asset_id: int, data: dict, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     row = _asset(db, wid, asset_id)
+    if row.status == "approved":
+        raise HTTPException(423, "Approved image assets are immutable")
     if "image_type" in data:
         row.image_type = str(data.get("image_type") or row.image_type)
     if "source" in data:
         row.source = str(data.get("source") or "")
-    if "status" in data and data.get("status") in {"draft", "approved"}:
-        row.status = data["status"]
     if "depth_top" in data:
         row.depth_top = float(data["depth_top"])
     if "depth_bottom" in data:
@@ -221,6 +226,16 @@ def update_asset(wid: int, asset_id: int, data: dict, db: Session = Depends(get_
         row.azimuth_start = float(data["azimuth_start"])
     if "azimuth_end" in data:
         row.azimuth_end = float(data["azimuth_end"])
+    if "status" in data:
+        new_status = str(data.get("status") or "").strip().lower()
+        if new_status not in {"draft", "approved"}:
+            raise HTTPException(400, "status must be 'draft' or 'approved'")
+        row.status = new_status
+        if new_status == "approved":
+            meta = json.loads(row.metadata_json or "{}")
+            meta["approved_by"] = request_subject(request) or "local"
+            meta["approved_at"] = utcnow().isoformat() + "Z"
+            row.metadata_json = json.dumps(meta, sort_keys=True)
     db.commit()
     db.refresh(row)
     return _asset_dict(row)
@@ -229,6 +244,8 @@ def update_asset(wid: int, asset_id: int, data: dict, db: Session = Depends(get_
 def delete_asset(wid: int, asset_id: int, db: Session = Depends(get_db)):
     _well(db, wid)
     row = _asset(db, wid, asset_id)
+    if row.status == "approved":
+        raise HTTPException(423, "Approved image assets are immutable")
     raw_path = row.file_path
     db.delete(row)
     db.commit()
@@ -248,6 +265,8 @@ def list_dips(wid: int, asset_id: int, db: Session = Depends(get_db)):
 def create_dip(wid: int, asset_id: int, data: dict, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     asset = _asset(db, wid, asset_id)
+    if asset.status == "approved":
+        raise HTTPException(423, "Cannot add dips to an approved image asset")
     trace = data.get("trace")
     if trace is not None:
         radius = float(data.get("borehole_radius") or asset.borehole_radius or 0.0)
@@ -285,22 +304,36 @@ def create_dip(wid: int, asset_id: int, data: dict, request: Request, db: Sessio
     return _dip(row)
 
 @router.post("/{asset_id}/dips/{dip_id}/approve")
-def approve_dip(wid: int, asset_id: int, dip_id: int, db: Session = Depends(get_db)):
+def approve_dip(wid: int, asset_id: int, dip_id: int, request: Request, db: Session = Depends(get_db)):
     _well(db, wid)
     asset = _asset(db, wid, asset_id)
     row = db.query(DipPick).filter(DipPick.id == dip_id, DipPick.asset_id == asset.id).first()
     if not row:
         raise HTTPException(404, "Dip pick not found")
+    if row.approved:
+        raise HTTPException(409, "Dip pick is already approved")
     row.approved = True
+    actor = request_subject(request) or "local"
+    approved_at = utcnow().isoformat() + "Z"
     db.commit()
-    return {"status": "ok", "id": row.id}
+    return {
+        "status": "ok",
+        "id": row.id,
+        "approved": True,
+        "approved_by": actor,
+        "approved_at": approved_at,
+    }
 
 @router.delete("/{asset_id}/dips/{dip_id}", status_code=204)
 def delete_dip(wid: int, asset_id: int, dip_id: int, db: Session = Depends(get_db)):
     _well(db, wid)
     asset = _asset(db, wid, asset_id)
+    if asset.status == "approved":
+        raise HTTPException(423, "Approved image assets are immutable")
     row = db.query(DipPick).filter(DipPick.id == dip_id, DipPick.asset_id == asset.id).first()
     if not row:
         raise HTTPException(404, "Dip pick not found")
+    if row.approved:
+        raise HTTPException(423, "Approved dip picks are immutable")
     db.delete(row)
     db.commit()

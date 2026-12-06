@@ -7,9 +7,9 @@ environment variables at local copies:
     BORELIA_LIS_SAMPLE=/path/file.lis \
     pytest tests/test_dlis_lis_real_samples.py -q
 
-dlisio's repository publishes samples under ``python/data``. LIS parsing with
-dlisio 1.0.4 needs NumPy < 2 (the project pins 1.26.4); the LIS test skips on
-NumPy 2 because of that upstream issue.
+dlisio's repository publishes samples under ``python/data``. LIS parsing works on both
+NumPy 1.x and NumPy 2.x via the ``_ResizableArray`` buffer fallback in
+``dlis_lis_parser._read_lis_curves``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from __future__ import annotations
 import os
 import pathlib
 
-import numpy as np
 import pytest
 
 from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content, dlis_mod, lis_mod
@@ -40,7 +39,6 @@ def test_real_dlis_file_uses_dlisio():
 
 @pytest.mark.skipif(lis_mod is None, reason="dlisio is not installed")
 @pytest.mark.skipif(not LIS_SAMPLE or not pathlib.Path(LIS_SAMPLE).is_file(), reason="LIS fixture is missing")
-@pytest.mark.skipif(int(np.__version__.split(".")[0]) >= 2, reason="dlisio 1.0.4 LIS curves() needs NumPy < 2")
 def test_real_lis_file_uses_dlisio():
     parsed = parse_lis_content(pathlib.Path(LIS_SAMPLE).read_bytes(), pathlib.Path(LIS_SAMPLE).name)
     assert parsed.warnings == []
@@ -52,7 +50,7 @@ def test_real_lis_file_uses_dlisio():
 
 
 def test_committed_lis_fixture_is_parseable():
-    """The LIS reader must not throw on a real file, even on the fallback path."""
+    """The LIS reader must parse the committed fixture cleanly via dlisio."""
     path = pathlib.Path(LIS_SAMPLE)
     assert path.is_file(), "committed LIS fixture is missing"
     parsed = parse_lis_content(path.read_bytes(), path.name)

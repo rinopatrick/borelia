@@ -36,7 +36,7 @@ try:
         volume_index,
         volume_section,
     )
-    from uploads import read_upload
+    from uploads import CHUNK_SIZE
     from velocity import time_to_depth_ms
     from well_state import ARTIFACT_DIR
 except ImportError:
@@ -64,7 +64,7 @@ except ImportError:
         volume_index,
         volume_section,
     )
-    from backend.uploads import read_upload
+    from backend.uploads import CHUNK_SIZE
     from backend.velocity import time_to_depth_ms
     from backend.well_state import ARTIFACT_DIR
 
@@ -117,17 +117,13 @@ def _fault(row: SeismicFault) -> dict:
 
 
 def _section_from_line(row: SeismicLine) -> dict:
-    with open(row.file_path, "rb") as handle:
-        content = handle.read()
-    return line_section(content, _seismic_index(row), max_traces=600, max_samples=600)
+    return line_section(row.file_path, _seismic_index(row), max_traces=600, max_samples=600)
 
 def _section_for_mode(row: SeismicLine, mode: str, section_value: int | None) -> dict:
     if mode == "line":
         return _section_from_line(row)
-    with open(row.file_path, "rb") as handle:
-        content = handle.read()
     return volume_section(
-        content,
+        row.file_path,
         _seismic_index(row),
         mode,
         int(section_value),
@@ -161,8 +157,7 @@ def _seismic_index(row: SeismicLine) -> dict:
                 return json.load(handle)
         except (OSError, json.JSONDecodeError):
             pass
-    with open(row.file_path, "rb") as handle:
-        return index_segy(handle.read())
+    return index_segy(row.file_path)
 
 def _fault_link(row: SeismicFaultLink) -> dict:
     try:
@@ -272,16 +267,33 @@ async def upload_seismic(
     if not db.query(Project.id).filter(Project.id == pid).first():
         raise HTTPException(404, "Project not found")
     require_project_access(db, request, pid, write=True)
-    content = await read_upload(file, MAX_SEGY_UPLOAD)
-    try:
-        parsed = parse_segy(content)
-        index = index_segy(content)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+    declared = getattr(file, "size", None)
+    if declared is not None and int(declared) > MAX_SEGY_UPLOAD:
+        raise HTTPException(413, f"upload exceeds the {MAX_SEGY_UPLOAD} byte limit")
     os.makedirs(SEISMIC_DIR, exist_ok=True)
     path = os.path.join(SEISMIC_DIR, f"{uuid.uuid4().hex}.sgy")
-    with open(path, "wb") as handle:
-        handle.write(content)
+    total_bytes = 0
+    try:
+        with open(path, "wb") as handle:
+            while True:
+                chunk = await file.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_SEGY_UPLOAD:
+                    raise HTTPException(413, f"upload exceeds the {MAX_SEGY_UPLOAD} byte limit")
+                handle.write(chunk)
+        parsed = parse_segy(path)
+        index = index_segy(path)
+    except HTTPException:
+        unlink_artifact_files([path], ARTIFACT_DIR)
+        raise
+    except ValueError as exc:
+        unlink_artifact_files([path], ARTIFACT_DIR)
+        raise HTTPException(400, str(exc))
+    except OSError:
+        unlink_artifact_files([path], ARTIFACT_DIR)
+        raise
     index_path = os.path.join(SEISMIC_DIR, f"{uuid.uuid4().hex}.index.json")
     with open(index_path, "w", encoding="utf-8") as handle:
         json.dump(index, handle, separators=(",", ":"))
@@ -333,10 +345,8 @@ def get_seismic_section(
     row = _line(db, line_id)
     require_project_access(db, request, row.project_id)
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
         section = line_section(
-            content,
+            row.file_path,
             _seismic_index(row),
             max_traces=max(50, min(int(max_traces), 1500)),
             max_samples=max(50, min(int(max_samples), 1500)),
@@ -371,10 +381,8 @@ def get_seismic_inline_section(
     row = _line(db, line_id)
     require_project_access(db, request, row.project_id)
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
         section = volume_section(
-            content,
+            row.file_path,
             _seismic_index(row),
             "inline",
             inline_value,
@@ -399,10 +407,8 @@ def get_seismic_crossline_section(
     row = _line(db, line_id)
     require_project_access(db, request, row.project_id)
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
         section = volume_section(
-            content,
+            row.file_path,
             _seismic_index(row),
             "crossline",
             crossline_value,
@@ -455,11 +461,9 @@ def link_seismic_faults_3d(line_id: int, data: dict, request: Request, db: Sessi
         if not velocity_model:
             raise HTTPException(404, "Velocity model not found for this project")
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
         index = _seismic_index(row)
         links = link_faults_3d(
-            content,
+            row.file_path,
             index,
             threshold=threshold,
             min_points=min_points,
@@ -561,10 +565,8 @@ def create_seismic_surface(line_id: int, data: dict, request: Request, db: Sessi
         for horizon in horizons
     ]
     try:
-        with open(row.file_path, "rb") as handle:
-            content = handle.read()
         built = surface_from_horizons(
-            content,
+            row.file_path,
             _seismic_index(row),
             payloads,
             max_grid=max_grid,

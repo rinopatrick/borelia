@@ -40,6 +40,27 @@ def _raw_row(path: Path, delimiter: str, index: int) -> list[str]:
     return rows[index].split(sep)
 
 
+def _raw_curve_units(path: Path) -> list[str]:
+    """Read raw ~C unit tokens in positional order before parser unit normalization."""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    in_c = False
+    units: list[str] = []
+    for raw_line in lines:
+        s = raw_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("~"):
+            in_c = len(s) > 1 and s[1].upper() == "C"
+            continue
+        if in_c:
+            m = LASParser.LINE_RE.match(s)
+            if m:
+                mn = (m.group("mnemonic") or "").strip().upper()
+                if mn and mn[0].isalpha():
+                    units.append((m.group("unit") or "").strip().upper())
+    return units
+
+
 def test_phase2_regression_manifest_has_min_three_datasets():
     assert MANIFEST_PATH.exists(), "Missing regression dataset manifest"
     datasets = _manifest().get("datasets", [])
@@ -87,6 +108,7 @@ def test_regression_dataset_columns_are_not_shifted(ds):
         f"{ds['id']}: ~A row has {len(raw)} columns but {len(parsed.curves)} curves were parsed"
     )
 
+    raw_units = _raw_curve_units(path)
     for position, curve in enumerate(parsed.curves):
         expected = float(raw[position])
         got = float(parsed.data[curve.mnemonic][index])
@@ -95,8 +117,10 @@ def test_regression_dataset_columns_are_not_shifted(ds):
                 f"{ds['id']}: {curve.mnemonic} should be null (NaN), got {got}"
             )
             continue
-        if (curve.unit or "").strip().upper() in PERCENT_UNITS and curve.mnemonic in FRACTION_CURVES:
+        raw_unit = raw_units[position] if position < len(raw_units) else (curve.unit or "").strip().upper()
+        if raw_unit in PERCENT_UNITS and curve.mnemonic in FRACTION_CURVES:
             expected /= 100.0
+            assert (curve.unit or "").strip().upper() == "V/V"
         assert got == pytest.approx(expected, rel=1e-9, abs=1e-9), (
             f"{ds['id']}: {curve.mnemonic} read column {position} as {got}, file says {expected}"
         )

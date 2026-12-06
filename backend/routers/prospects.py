@@ -428,16 +428,25 @@ def production_allocation(pid: int, data: dict, request: Request, db: Session = 
         total = float(data.get("total_rate_bpd"))
     except (TypeError, ValueError):
         raise HTTPException(400, "total_rate_bpd is required")
-    compartments = data.get("compartments")
-    if not isinstance(compartments, list) or not compartments:
-        raise HTTPException(400, "compartments must be a non-empty list")
     seed = data.get("seed")
     if seed is not None:
         try:
             seed = int(seed)
         except (TypeError, ValueError):
             raise HTTPException(400, "seed must be an integer")
-    # Optional: pull kh from a stored surface's compartments by key.
+
+    perm_raw = data.get("permeability_md")
+    if perm_raw is not None:
+        try:
+            perm_default = float(perm_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "permeability_md must be a finite non-negative number")
+        if not perm_default >= 0 or perm_default == float("inf"):
+            raise HTTPException(400, "permeability_md must be a finite non-negative number")
+    else:
+        perm_default = 1.0
+
+    compartments = data.get("compartments")
     surface_id = data.get("surface_id")
     if surface_id is not None:
         try:
@@ -452,8 +461,71 @@ def production_allocation(pid: int, data: dict, request: Request, db: Session = 
         )
         if not surface:
             raise HTTPException(404, "Surface not found in this project")
-        if not surface.compartments_json or surface.compartments_json == "{}":
+        try:
+            stored = json.loads(surface.compartments_json or "[]")
+        except (TypeError, ValueError):
+            stored = []
+        stored_list = stored.get("compartments") if isinstance(stored, dict) else stored
+        if not isinstance(stored_list, list) or not stored_list:
             raise HTTPException(400, "surface has no compartments; build them first")
+
+        by_key = {str(sc["key"]): sc for sc in stored_list if isinstance(sc, dict) and sc.get("key") is not None}
+        by_id = {str(sc["id"]): sc for sc in stored_list if isinstance(sc, dict) and sc.get("id") is not None}
+
+        def _merge_surface_comp(sc: dict, ov: dict | None = None) -> dict:
+            ov = ov or {}
+            if ov.get("kh_md_m") is not None:
+                kh_val = ov["kh_md_m"]
+            elif sc.get("kh_md_m") is not None and ov.get("permeability_md") is None:
+                kh_val = sc["kh_md_m"]
+            else:
+                k_src = (
+                    ov["permeability_md"]
+                    if ov.get("permeability_md") is not None
+                    else (sc["permeability_md"] if sc.get("permeability_md") is not None else perm_default)
+                )
+                k_val = float(k_src)
+                if not k_val >= 0 or k_val == float("inf"):
+                    raise ValueError("permeability_md must be non-negative finite")
+                h_src = sc.get("mean_column_m") if sc.get("mean_column_m") is not None else sc.get("grv_m3")
+                h_val = float(h_src) if h_src is not None else 0.0
+                kh_val = k_val * h_val
+            merged = {
+                "id": sc.get("id") if sc.get("id") is not None else ov.get("id"),
+                "key": sc.get("key") if sc.get("key") is not None else ov.get("key"),
+                "grv_m3": sc.get("grv_m3") if sc.get("grv_m3") is not None else ov.get("grv_m3"),
+                "mean_column_m": sc.get("mean_column_m"),
+                "kh_md_m": kh_val,
+            }
+            return merged
+
+        try:
+            if compartments is None:
+                resolved = [_merge_surface_comp(sc) for sc in stored_list if isinstance(sc, dict)]
+            else:
+                if not isinstance(compartments, list) or not compartments:
+                    raise HTTPException(400, "compartments must be a non-empty list")
+                resolved = []
+                for ov in compartments:
+                    if not isinstance(ov, dict):
+                        raise HTTPException(400, "each compartment must be an object")
+                    match = None
+                    if ov.get("key") is not None:
+                        match = by_key.get(str(ov["key"]))
+                    if match is None and ov.get("id") is not None:
+                        match = by_id.get(str(ov["id"]))
+                    if match is None:
+                        ident = ov.get("key", ov.get("id"))
+                        raise HTTPException(400, f"Compartment {ident!r} not found on surface {surface.id}")
+                    resolved.append(_merge_surface_comp(match, ov))
+            result = allocate_production(total, resolved, seed=seed)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, str(exc))
+        result["surface_id"] = surface.id
+        return result
+
+    if not isinstance(compartments, list) or not compartments:
+        raise HTTPException(400, "compartments must be a non-empty list")
     try:
         result = allocate_production(total, compartments, seed=seed)
     except (TypeError, ValueError) as exc:

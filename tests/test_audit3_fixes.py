@@ -20,7 +20,8 @@ def test_cdp_is_drawdown_capacity_not_absolute_stress():
     shmax = np.array([v for v in out["curves"]["SHMAX"] if v is not None], dtype=float)
     shmin = np.array([v for v in out["curves"]["SHMIN"] if v is not None], dtype=float)
     alpha, ucs = 0.9, 3000.0
-    pw_crit = (3.0 * shmax - shmin - alpha * pp - ucs) / 2.0
+    # Unconfined Kirsch hoop shear criterion: base_max - Pw - alpha*Pp = UCS => Pw_crit = 3*SHmax - SHmin - alpha*Pp - UCS.
+    pw_crit = 3.0 * shmax - shmin - alpha * pp - ucs
     assert np.allclose(cdp, np.maximum(pp - pw_crit, 0.0), rtol=1e-6)
     # Drawdown capacity is bounded by reservoir pressure; the old absolute
     # formula returned multi-thousand psi above Pp.

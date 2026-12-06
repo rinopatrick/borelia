@@ -50,6 +50,8 @@ try:
         Well,
         Zone,
     )
+    from petro_deterministic import porosity_blend as _porosity_blend
+    from saturation import saturation as _saturation
     from well_state import (
         ARTIFACT_DIR,
         delete_well_data as _delete_well_data,
@@ -92,6 +94,8 @@ except ImportError:
         Well,
         Zone,
     )
+    from backend.petro_deterministic import porosity_blend as _porosity_blend
+    from backend.saturation import saturation as _saturation
     from backend.well_state import (
         ARTIFACT_DIR,
         delete_well_data as _delete_well_data,
@@ -584,6 +588,100 @@ def batch_petro_params(pid: int, data: dict, request: Request, db: Session = Dep
     )
 
 
+def _well_persisted_net_pay(db: Session, well: Well, zones: list[Zone]) -> float:
+    """Compute true cutoff-filtered net pay thickness across persisted zones (never gross thickness)."""
+    if not zones:
+        return 0.0
+    lr = (
+        db.query(LogRun)
+        .filter(LogRun.well_id == well.id)
+        .order_by(LogRun.num_points.desc(), LogRun.id.desc())
+        .first()
+    )
+    if not lr:
+        return 0.0
+    curves = db.query(CurveData).filter(CurveData.log_run_id == lr.id).all()
+    cmap = {str(c.mnemonic).upper(): c for c in curves if c.data_binary}
+
+    def _arr(names: tuple[str, ...]) -> np.ndarray | None:
+        for mn in names:
+            cd = cmap.get(mn)
+            if cd is not None:
+                return np.frombuffer(cd.data_binary, dtype=np.float64).copy()
+        return None
+
+    depth = _arr(("DEPT", "DEPTH", "MD", "TVD"))
+    if depth is None or len(depth) < 2:
+        return 0.0
+
+    pp = db.query(PetroParams).filter(PetroParams.well_id == well.id).first()
+    vsh_cut = float(pp.vsh_cutoff) if pp and pp.vsh_cutoff is not None else 0.35
+    phie_cut = float(pp.phie_cutoff) if pp and pp.phie_cutoff is not None else 0.10
+    sw_cut = float(pp.sw_cutoff) if pp and pp.sw_cutoff is not None else 0.60
+    a_val = float(pp.a) if pp and pp.a is not None else 1.0
+    m_val = float(pp.m) if pp and pp.m is not None else 2.0
+    n_val = float(pp.n) if pp and pp.n is not None else 2.0
+    rw_val = float(pp.rw) if pp and pp.rw is not None else 0.1
+
+    vsh = _arr(("VSH", "VCL", "VSH_GR", "VSH_LARIONOV"))
+    phie = _arr(("PHIE", "PHID", "PHI_E"))
+    sw = _arr(("SW", "SWE"))
+
+    n_samples = len(depth)
+    if phie is None:
+        rhob = _arr(("RHOB", "RHOZ", "ZDEN", "DEN"))
+        nphi = _arr(("NPHI", "NPHI_LS"))
+        if rhob is not None or nphi is not None:
+            r_in = rhob[:n_samples] if rhob is not None and len(rhob) >= n_samples else np.full(n_samples, np.nan)
+            n_in = nphi[:n_samples] if nphi is not None and len(nphi) >= n_samples else np.full(n_samples, np.nan)
+            v_in = vsh[:n_samples] if vsh is not None and len(vsh) >= n_samples else np.zeros(n_samples)
+            phie = _porosity_blend(n_in, r_in, np.nan_to_num(v_in, nan=0.0))
+
+    if sw is None and phie is not None:
+        rt = _arr(("RT", "RESD", "RILD", "ILD", "RILM", "RMED"))
+        if rt is not None:
+            ln = min(len(rt), len(phie))
+            sw = _saturation("archie", rt[:ln], phie[:ln], 0.0, a=a_val, m=m_val, n=n_val, rw=rw_val)
+
+    if vsh is None or phie is None or sw is None:
+        return 0.0
+
+    ln = min(len(depth), len(vsh), len(phie), len(sw))
+    depth, vsh, phie, sw = depth[:ln], vsh[:ln], phie[:ln], sw[:ln]
+    d_diffs = np.diff(depth)
+    d_diffs = d_diffs[np.isfinite(d_diffs)]
+    global_step = float(np.median(np.abs(d_diffs))) if len(d_diffs) else 0.0
+
+    net_total = 0.0
+    for z in zones:
+        if z.top_depth is None or z.bottom_depth is None:
+            continue
+        top = float(z.top_depth)
+        bottom = float(z.bottom_depth)
+        gross = abs(bottom - top)
+        if gross <= 0.0:
+            continue
+        zmask = np.isfinite(depth) & (depth >= min(top, bottom)) & (depth <= max(top, bottom))
+        if not np.any(zmask):
+            continue
+        dz = np.diff(depth[zmask])
+        dz = dz[np.isfinite(dz)]
+        step = float(np.median(np.abs(dz))) if len(dz) else global_step
+        if step <= 0.0:
+            continue
+        pay_mask = (
+            np.isfinite(vsh[zmask])
+            & np.isfinite(phie[zmask])
+            & np.isfinite(sw[zmask])
+            & (vsh[zmask] < vsh_cut)
+            & (phie[zmask] > phie_cut)
+            & (sw[zmask] < sw_cut)
+        )
+        zone_net = min(float(np.count_nonzero(pay_mask)) * step, gross)
+        net_total += zone_net
+    return float(net_total)
+
+
 @router.get("/{pid}/summary")
 def project_summary(pid: int, request: Request, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == pid).first()
@@ -621,8 +719,7 @@ def project_summary(pid: int, request: Request, db: Session = Depends(get_db)):
             if z.top_depth is not None and z.bottom_depth is not None:
                 gross_ft += abs(float(z.bottom_depth) - float(z.top_depth))
 
-        avg_thickness = (gross_ft / zones_count) if zones_count > 0 else 0.0
-        net_ft = float(zones_count) * avg_thickness
+        net_ft = min(_well_persisted_net_pay(db, w, zones), gross_ft)
 
 
         total_log_runs += log_runs_count
@@ -702,13 +799,21 @@ def crossplot_matrix(pid: int, request: Request, curve_x: str = "GR", curve_y: s
         cd_y = db.query(CurveData).filter(CurveData.log_run_id == lr.id, CurveData.mnemonic == curve_y).first()
         if not cd_x or not cd_y:
             continue
-        x = np.frombuffer(cd_x.data_binary, dtype=np.float64).tolist()
-        y = np.frombuffer(cd_y.data_binary, dtype=np.float64).tolist()
-        n = min(len(x), len(y), 2000)
-        # Decimate if too many points
-        step = max(1, len(x) // 2000)
-        xs = [x[i] for i in range(0, n, step)]
-        ys = [y[i] for i in range(0, n, step)]
+        x_arr = np.frombuffer(cd_x.data_binary, dtype=np.float64)
+        y_arr = np.frombuffer(cd_y.data_binary, dtype=np.float64)
+        n = min(len(x_arr), len(y_arr))
+        x_arr = x_arr[:n]
+        y_arr = y_arr[:n]
+        valid = np.isfinite(x_arr) & np.isfinite(y_arr)
+        x_valid = x_arr[valid]
+        y_valid = y_arr[valid]
+        m = len(x_valid)
+        if m > 2000:
+            idx = np.linspace(0, m - 1, 2000, dtype=int)
+            x_valid = x_valid[idx]
+            y_valid = y_valid[idx]
+        xs = x_valid.tolist()
+        ys = y_valid.tolist()
         series.append({"well_name": w.name, "well_id": w.id, "x": xs, "y": ys, "count": len(xs)})
     return {"curve_x": curve_x, "curve_y": curve_y, "wells": series}
 
