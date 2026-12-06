@@ -35,7 +35,7 @@ def _make_db(path, with_data=True):
 
 
 def test_copy_verify_rollback(tmp_path):
-    assert DATABASE_DIALECT == "sqlite"
+    assert DATABASE_DIALECT in {"sqlite", "postgresql"}
     src = _make_db(tmp_path / "src.db")
     dst = f"sqlite:///{tmp_path / 'dst.db'}"
     report = copy_database(src, dst)

@@ -72,7 +72,7 @@ class LogRun(Base):
     well_id = Column(Integer, ForeignKey("wells.id", ondelete="CASCADE"), nullable=False, index=True)
     run_number = Column(Integer, default=1)
     filename = Column(String(500), nullable=False)
-    las_version = Column(String(10), default="2.0")
+    las_version = Column(String(32), default="2.0")
     start_depth = Column(Float, nullable=True)
     stop_depth = Column(Float, nullable=True)
     step = Column(Float, nullable=True)

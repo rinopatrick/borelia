@@ -6,6 +6,7 @@ Create Date: 2026-12-06 18:00:00
 """
 
 from alembic import op
+import sqlalchemy as sa
 
 revision = "b2c3d4e5f6a7"
 down_revision = "a1b2c3d4e5f6"
@@ -69,6 +70,14 @@ def _rename_pg_audit_function(new_fn: str, old_fn: str) -> None:
 
 
 def upgrade() -> None:
+    with op.batch_alter_table("log_runs", schema=None) as batch_op:
+        batch_op.alter_column(
+            "las_version",
+            existing_type=sa.String(length=10),
+            type_=sa.String(length=32),
+            existing_nullable=True,
+        )
+
     for name, table, cols in _INDEXES:
         op.create_index(name, table, cols, unique=False, if_not_exists=True)
 
@@ -95,3 +104,11 @@ def downgrade() -> None:
 
     for name, table, _cols in reversed(_INDEXES):
         op.drop_index(name, table_name=table, if_exists=True)
+
+    with op.batch_alter_table("log_runs", schema=None) as batch_op:
+        batch_op.alter_column(
+            "las_version",
+            existing_type=sa.String(length=32),
+            type_=sa.String(length=10),
+            existing_nullable=True,
+        )

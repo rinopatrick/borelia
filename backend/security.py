@@ -304,6 +304,8 @@ def try_revoke_jti_atomic(jti: str, subject: str, reason: str, exp: int | float 
 
 def revoke_subject_tokens(subject: str, reason: str = "user_changed") -> None:
     """Invalidate all tokens issued for `subject` prior to now (nanosecond cutoff)."""
+    from sqlalchemy.exc import IntegrityError
+
     clean_sub = (subject or "").strip()
     if not clean_sub:
         return
@@ -315,29 +317,35 @@ def revoke_subject_tokens(subject: str, reason: str = "user_changed") -> None:
         from backend.models import RevokedToken
 
     cutoff_jti = _subject_cutoff_jti(clean_sub)
-    now_ns = time.time_ns()
-    db = SessionLocal()
-    try:
-        row = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
-        if row is None:
-            row = RevokedToken(
-                jti=cutoff_jti,
-                subject=clean_sub[:120],
-                reason=f"cutoff_ns:{now_ns}",
-                expires_at=None,
-            )
-            db.add(row)
-        else:
-            prev_ns = 0
-            if (row.reason or "").startswith("cutoff_ns:"):
-                try:
-                    prev_ns = int(row.reason.split(":", 1)[1].split("|", 1)[0])
-                except ValueError:
-                    prev_ns = 0
-            row.reason = f"cutoff_ns:{max(prev_ns + 1, now_ns)}"
-        db.commit()
-    finally:
-        db.close()
+    for attempt in range(5):
+        now_ns = time.time_ns()
+        db = SessionLocal()
+        try:
+            row = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
+            if row is None:
+                row = RevokedToken(
+                    jti=cutoff_jti,
+                    subject=clean_sub[:120],
+                    reason=f"cutoff_ns:{now_ns}",
+                    expires_at=None,
+                )
+                db.add(row)
+            else:
+                prev_ns = 0
+                if (row.reason or "").startswith("cutoff_ns:"):
+                    try:
+                        prev_ns = int(row.reason.split(":", 1)[1].split("|", 1)[0])
+                    except ValueError:
+                        prev_ns = 0
+                row.reason = f"cutoff_ns:{max(prev_ns + 1, now_ns)}"
+            db.commit()
+            return
+        except IntegrityError:
+            db.rollback()
+            if attempt == 4:
+                raise
+        finally:
+            db.close()
 
 
 def revoke_token(token: str, cfg: AuthConfig, reason: str = "logout") -> Dict[str, Any]:

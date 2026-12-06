@@ -14,10 +14,14 @@ RUN apt-get update \
     && mkdir -p /app/backend/data \
     && chown -R borelia:borelia /app
 
-# Upgrade build tooling (fixes setuptools/_vendor CVEs) and install pinned dependencies
+# Install pinned Python dependencies, then strip build/packaging tooling from runtime image
 COPY --chown=borelia:borelia backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip "setuptools>=80.10.2" "wheel>=0.46.2" \
-    && pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt \
+    && python -m pip uninstall -y pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.11/ensurepip/_bundled \
+              /usr/local/lib/python3.11/site-packages/pip* \
+              /usr/local/lib/python3.11/site-packages/setuptools* \
+              /usr/local/lib/python3.11/site-packages/wheel*
 
 # Copy application files (alembic.ini required at startup for migration verification)
 COPY --chown=borelia:borelia backend/ ./backend/
