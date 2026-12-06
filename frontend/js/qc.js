@@ -66,7 +66,8 @@ class EnvFlagBadges {
     _badge(label, severity = 'low', detail = '') {
         const map = { low: '#3fb950', medium: '#d29922', high: '#f85149' };
         const color = map[severity] || '#8b949e';
-        return `<span style="display:inline-block;padding:4px 8px;border:1px solid ${color};color:${color};border-radius:999px;font-size:12px;margin:2px">${label}${detail ? `: ${detail}` : ''}</span>`;
+        const esc = window.escapeHtml || (v => String(v ?? ''));
+        return `<span style="display:inline-block;padding:4px 8px;border:1px solid ${color};color:${color};border-radius:999px;font-size:12px;margin:2px">${esc(label)}${detail ? `: ${esc(detail)}` : ''}</span>`;
     }
 
     render() {
@@ -118,9 +119,7 @@ class AdvancedQCPanel {
     }
 
     async load(wellId) {
-        const res = await fetch(`${this.apiBase}/wells/${wellId}/advanced-qc`, {
-            headers: window.boreliaAuthHeaders(),
-        });
+        const res = await window.boreliaFetch(`${this.apiBase}/wells/${wellId}/advanced-qc`);
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
         this.render(data);
@@ -140,13 +139,14 @@ class AdvancedQCPanel {
         const missingTable = new MissingIntervalTable(data.missing_intervals || []).render();
         const envBadges = new EnvFlagBadges(data.env_flags || {}).render();
 
+        const esc = window.escapeHtml || (v => String(v ?? ''));
         panel.innerHTML = `
             <div class="petro-summary" style="margin-bottom:12px">
                 <div class="petro-stat"><span>Overall Score:</span> <strong>${Number(summary.overall_score || 0).toFixed(1)}</strong></div>
-                <div class="petro-stat"><span>Overall Rating:</span> <strong>${summary.overall_rating || '-'}</strong></div>
-                <div class="petro-stat"><span>Curves:</span> <strong>${summary.curve_count || 0}</strong></div>
-                <div class="petro-stat"><span>Total Missing Intervals:</span> <strong>${summary.total_missing_intervals || 0}</strong></div>
-                <div class="petro-stat"><span>Total Spike Points:</span> <strong>${summary.total_spike_points || 0}</strong></div>
+                <div class="petro-stat"><span>Overall Rating:</span> <strong>${esc(summary.overall_rating || '-')}</strong></div>
+                <div class="petro-stat"><span>Curves:</span> <strong>${Number(summary.curve_count || 0)}</strong></div>
+                <div class="petro-stat"><span>Total Missing Intervals:</span> <strong>${Number(summary.total_missing_intervals || 0)}</strong></div>
+                <div class="petro-stat"><span>Total Spike Points:</span> <strong>${Number(summary.total_spike_points || 0)}</strong></div>
             </div>
 
             <h4 style="margin:8px 0">Environmental Flags</h4>

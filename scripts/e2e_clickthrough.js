@@ -17,6 +17,7 @@ async function api(base, path, opts = {}) {
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
+  await page.addInitScript(() => localStorage.setItem('borelia_active_role', 'admin'));
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });

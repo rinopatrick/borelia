@@ -90,7 +90,7 @@ Object.assign(BoreliaApp.prototype, {
             const slbToScreenX = (nphi) => margin.left + ((nphi - slbXMin) / (slbXMax - slbXMin)) * plotW;
             const slbToScreenY = (rhob) => margin.top + ((rhob - slbYMin) / (slbYMax - slbYMin)) * plotH;
 
-            // Re-draw points in SLB coordinate space
+            // Draw points in SLB coordinate space
             ctx.fillStyle = '#58a6ff44';
             ctx.strokeStyle = '#58a6ff';
             ctx.lineWidth = 0.8;
@@ -152,7 +152,6 @@ Object.assign(BoreliaApp.prototype, {
             ctx.fillStyle = '#8b949e';
             ctx.textAlign = 'right';
             for (let phi = 0.1; phi <= 0.5; phi += 0.1) {
-                // Limestone reference for porosity label
                 const rhobLime = phi * rhoF + (1 - phi) * 2.71;
                 if (rhobLime < slbYMin || rhobLime > slbYMax) continue;
                 const sy = slbToScreenY(rhobLime);
@@ -193,44 +192,47 @@ Object.assign(BoreliaApp.prototype, {
             ctx.font = 'bold 12px DM Sans';
             ctx.textAlign = 'left';
             ctx.fillText('Neutron-Density Crossplot (Schlumberger)', margin.left, margin.top - 14);
-        }
+        } else {
+            const safeXRange = (xMax - xMin) || 1;
+            const safeYRange = (yMax - yMin) || 1;
 
-        // Points
-        ctx.fillStyle = '#58a6ff33';
-        ctx.strokeStyle = '#58a6ff';
-        ctx.lineWidth = 1;
-        for (const [px, py] of points) {
-            const x = margin.left + ((px - xMin) / (xMax - xMin)) * plotW;
-            const y = margin.top + plotH - ((py - yMin) / (yMax - yMin)) * plotH;
-            ctx.beginPath();
-            ctx.arc(x, y, 2, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-        }
+            // Points
+            ctx.fillStyle = '#58a6ff33';
+            ctx.strokeStyle = '#58a6ff';
+            ctx.lineWidth = 1;
+            for (const [px, py] of points) {
+                const x = margin.left + ((px - xMin) / safeXRange) * plotW;
+                const y = margin.top + plotH - ((py - yMin) / safeYRange) * plotH;
+                ctx.beginPath();
+                ctx.arc(x, y, 2, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+            }
 
-        // Axes labels
-        ctx.fillStyle = '#c9d1d9';
-        ctx.font = '12px DM Sans';
-        ctx.textAlign = 'center';
-        const xLabel = xPack?.mnemonic || curveX;
-        const yLabel = yPack?.mnemonic || curveY;
-        ctx.fillText(xLabel, margin.left + plotW / 2, canvas.height - 10);
-        ctx.save();
-        ctx.translate(15, margin.top + plotH / 2);
-        ctx.rotate(-Math.PI / 2);
-        ctx.fillText(yLabel, 0, 0);
-        ctx.restore();
-
-        // Axis values
-        ctx.font = '10px IBM Plex Mono';
-        ctx.textAlign = 'center';
-        for (let i = 0; i <= 5; i++) {
-            const xVal = xMin + (xMax - xMin) * i / 5;
-            const yVal = yMin + (yMax - yMin) * i / 5;
-            ctx.fillText(xVal.toFixed(2), margin.left + (plotW * i / 5), margin.top + plotH + 18);
-            ctx.textAlign = 'right';
-            ctx.fillText(yVal.toFixed(2), margin.left - 5, margin.top + plotH - (plotH * i / 5) + 4);
+            // Axes labels
+            ctx.fillStyle = '#c9d1d9';
+            ctx.font = '12px DM Sans';
             ctx.textAlign = 'center';
+            const xLabel = xPack?.mnemonic || curveX;
+            const yLabel = yPack?.mnemonic || curveY;
+            ctx.fillText(xLabel, margin.left + plotW / 2, canvas.height - 10);
+            ctx.save();
+            ctx.translate(15, margin.top + plotH / 2);
+            ctx.rotate(-Math.PI / 2);
+            ctx.fillText(yLabel, 0, 0);
+            ctx.restore();
+
+            // Axis values
+            ctx.font = '10px IBM Plex Mono';
+            ctx.textAlign = 'center';
+            for (let i = 0; i <= 5; i++) {
+                const xVal = xMin + (xMax - xMin) * i / 5;
+                const yVal = yMin + (yMax - yMin) * i / 5;
+                ctx.fillText(xVal.toFixed(2), margin.left + (plotW * i / 5), margin.top + plotH + 18);
+                ctx.textAlign = 'right';
+                ctx.fillText(yVal.toFixed(2), margin.left - 5, margin.top + plotH - (plotH * i / 5) + 4);
+                ctx.textAlign = 'center';
+            }
         }
 
         // Point count + confidence
@@ -427,6 +429,9 @@ Object.assign(BoreliaApp.prototype, {
         const n = parseFloat(document.getElementById('archN')?.value || '2');
         const rw = parseFloat(document.getElementById('archRw')?.value || '0.1');
         const rsh = parseFloat(document.getElementById('archRsh')?.value || '4');
+        const qv = parseFloat(document.getElementById('archQv')?.value || '0.3');
+        const rwb = parseFloat(document.getElementById('archRwb')?.value || '0.03');
+        const phiSh = parseFloat(document.getElementById('archPhiSh')?.value || '0.3');
 
         const rtPack = this._getCurveByFamily('RT');
         const nphiPack = this._getCurveByFamily('NPHI');
@@ -477,7 +482,7 @@ Object.assign(BoreliaApp.prototype, {
             const phieVal = Math.max(0, phi * (1 - vshVal));
 
             // Multi-model saturation
-            const swVal = this._computeSaturation(satModel, rtVal, phieVal, vshVal, a, m, n, rw, rsh);
+            const swVal = this._computeSaturation(satModel, rtVal, phieVal, vshVal, a, m, n, rw, rsh, { qv, rwb, phiSh });
 
             sw.push(swVal);
             vsh.push(vshVal);
@@ -557,7 +562,7 @@ Object.assign(BoreliaApp.prototype, {
                 <h4>Saturation Model: ${safeSatModel.charAt(0).toUpperCase() + safeSatModel.slice(1)}</h4>
                 <div class="petro-stat"><span>a:</span> <strong>${Number(a)}</strong></div>
                 <div class="petro-stat"><span>m:</span> <strong>${Number(m)}</strong></div>
-                ${satModel === 'archie' ? '<div class="petro-stat"><span>n:</span> <strong>'+Number(n)+'</strong></div>' : ''}
+                <div class="petro-stat"><span>n:</span> <strong>${Number(n)}</strong></div>
                 <div class="petro-stat"><span>Rw:</span> <strong>${Number(rw)}</strong></div>
             </div>
         `;
@@ -641,7 +646,7 @@ Object.assign(BoreliaApp.prototype, {
 
         const anomalyNotes = [];
         const gapDetails = [];
-        const longGapCurves = rows.filter(r => (r.total - r.valid) > 0 && r.missPct > 10).map(r => r.mn);
+        const longGapCurves = rows.filter(r => (r.total - r.valid) > 0 && r.missPct > 10).map(r => escapeHtml(r.mn));
         if (longGapCurves.length) anomalyNotes.push(`Missing intervals likely on ${longGapCurves.join(', ')}`);
 
         const depth = this.renderer.depthData || [];
@@ -653,13 +658,13 @@ Object.assign(BoreliaApp.prototype, {
                 if (miss && s < 0) s = i;
                 if (!miss && s >= 0) {
                     if (i - s >= 20) {
-                        gapDetails.push(`${mn}: ${depth[s]?.toFixed?.(1) ?? s} - ${depth[i - 1]?.toFixed?.(1) ?? (i - 1)} ft`);
+                        gapDetails.push(`${escapeHtml(mn)}: ${depth[s]?.toFixed?.(1) ?? s} - ${depth[i - 1]?.toFixed?.(1) ?? (i - 1)} ft`);
                     }
                     s = -1;
                 }
             }
             if (s >= 0 && (data.length - s) >= 20) {
-                gapDetails.push(`${mn}: ${depth[s]?.toFixed?.(1) ?? s} - ${depth[data.length - 1]?.toFixed?.(1) ?? (data.length - 1)} ft`);
+                gapDetails.push(`${escapeHtml(mn)}: ${depth[s]?.toFixed?.(1) ?? s} - ${depth[data.length - 1]?.toFixed?.(1) ?? (data.length - 1)} ft`);
             }
         }
 
@@ -688,21 +693,21 @@ Object.assign(BoreliaApp.prototype, {
 
         const htmlRows = rows.map(r => `
             <tr>
-              <td><strong>${r.mn}</strong></td>
-              <td>${r.total}</td>
-              <td>${r.valid}</td>
+              <td><strong>${escapeHtml(r.mn)}</strong></td>
+              <td>${Number(r.total)}</td>
+              <td>${Number(r.valid)}</td>
               <td>${r.missPct.toFixed(2)}%</td>
               <td>${r.outPct.toFixed(2)}%</td>
               <td>${r.mean.toFixed(3)}</td>
               <td>${r.std.toFixed(3)}</td>
-              <td><span style="color:${r.color};font-weight:700">${r.tag}</span></td>
+              <td><span style="color:${safeColor(r.color, '#8b949e')};font-weight:700">${escapeHtml(r.tag)}</span></td>
             </tr>
         `).join('');
 
         const lowCount = rows.filter(r=>r.tag==='LOW').length;
         const medCount = rows.filter(r=>r.tag==='MEDIUM').length;
         const highCount = rows.filter(r=>r.tag==='HIGH').length;
-        const smallSampleCurves = rows.filter(r => r.valid < 30).map(r => r.mn);
+        const smallSampleCurves = rows.filter(r => r.valid < 30).map(r => escapeHtml(r.mn));
         const smallSampleWarn = smallSampleCurves.length
             ? `<div class="petro-stat"><span>Confidence:</span> <strong style="color:#d29922">LOW sample on ${smallSampleCurves.join(', ')} (valid<30)</strong></div>`
             : `<div class="petro-stat"><span>Confidence:</span> <strong style="color:#3fb950">OK sample size</strong></div>`;
@@ -764,9 +769,10 @@ Object.assign(BoreliaApp.prototype, {
                 if (data.length > 2 && std > 0) {
                     skew = data.reduce((s, v) => s + Math.pow((v - mean) / std, 3), 0) / data.length;
                 }
+                const cColor = safeColor(cfg.color, '#58a6ff');
                 html += `<div class="stats-row">
-                    <span style="color:${cfg.color || '#58a6ff'};font-weight:600">${mn}</span>
-                    <span>${cfg.unit || ''}</span>
+                    <span style="color:${cColor};font-weight:600">${escapeHtml(mn)}</span>
+                    <span>${escapeHtml(cfg.unit || '')}</span>
                     <span>${stats.min.toFixed(3)}</span>
                     <span>${stats.max.toFixed(3)}</span>
                     <span>${stats.mean.toFixed(3)}</span>
@@ -776,49 +782,91 @@ Object.assign(BoreliaApp.prototype, {
                     <span>${((stats.null_count / (stats.count + stats.null_count)) * 100).toFixed(1)}%</span>
                     <span>${skew.toFixed(2)}</span>
                 </div>`;
-                if (data.length > 10) histograms.push({ mn, data, color: cfg.color || '#58a6ff', unit: cfg.unit || '' });
+                if (data.length > 10) histograms.push({ mn, data, color: cColor, unit: cfg.unit || '' });
             }
         }
         html += '</div>';
 
         // Histograms
-        if (histograms.length > 0) {
+        const topHistograms = histograms.slice(0, 8);
+        if (topHistograms.length > 0) {
             html += '<h3 style="margin:16px 0 8px;color:#c9d1d9">Frequency Distributions</h3>';
             html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:12px">';
-            for (const h of histograms.slice(0, 8)) {
+            topHistograms.forEach((h, idx) => {
                 html += `<div style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px">
-                    <div style="color:${h.color};font-weight:600;margin-bottom:6px">${h.mn} <span style="color:#8b949e;font-weight:400;font-size:11px">${h.unit}</span></div>
-                    <canvas id="hist_${h.mn}" width="360" height="120"></canvas>
+                    <div style="color:${safeColor(h.color, '#58a6ff')};font-weight:600;margin-bottom:6px">${escapeHtml(h.mn)} <span style="color:#8b949e;font-weight:400;font-size:11px">${escapeHtml(h.unit)}</span></div>
+                    <canvas id="hist_${idx}" width="360" height="120"></canvas>
                 </div>`;
-            }
+            });
             html += '</div>';
         }
         panel.innerHTML = html;
 
         // Draw histograms
-        for (const h of histograms.slice(0, 8)) {
-            this._drawHistogram(`hist_${h.mn}`, h.data, h.color);
-        }
+        topHistograms.forEach((h, idx) => {
+            this._drawHistogram(`hist_${idx}`, h.data, h.color);
+        });
     }
 ,
 
-    _computeSaturation(model, rt, phi, vsh, a, m, n, rw, rsh = 4.0) {
-        if (rt <= 0 || phi < 0.01) return 1.0;
+    _solveMonotoneSaturation(kRhs, coeff, nExp, loBound = 0) {
+        const k = Math.max(Number(kRhs) || 0, 0);
+        const c = Number(coeff) || 0;
+        const loValBound = Math.max(0, Math.min(1, Number(loBound) || 0));
+        if (Math.abs(nExp - 2.0) < 1e-9) {
+            const disc = Math.max(c * c + 4.0 * k, 0);
+            const sol = 0.5 * (-c + Math.sqrt(disc));
+            return Math.max(loValBound, Math.min(1, sol));
+        }
+        let lo = loValBound;
+        let hi = 1.0;
+        const lowEval = Math.pow(Math.max(loValBound, 1e-12), nExp) + c * Math.pow(Math.max(loValBound, 1e-12), nExp - 1.0);
+        if (k <= lowEval) return loValBound;
+        if (k >= 1.0 + c) return 1.0;
+        for (let iter = 0; iter < 32; iter++) {
+            const mid = 0.5 * (lo + hi);
+            const mSafe = Math.max(mid, 1e-12);
+            const val = Math.pow(mSafe, nExp) + c * Math.pow(mSafe, nExp - 1.0);
+            if (val < k) lo = mid; else hi = mid;
+        }
+        return Math.max(loValBound, Math.min(1, 0.5 * (lo + hi)));
+    }
+,
+
+    _computeSaturation(model, rt, phi, vsh, a, m, n, rw, rsh = 4.0, opts = {}) {
+        if (!Number.isFinite(rt) || !Number.isFinite(phi) || rt <= 0 || phi < 0.01) return 1.0;
         const safePhi = Math.max(phi, 1e-6);
         const safeRt = Math.max(rt, 1e-12);
+        const safeVsh = Math.max(0, Math.min(1, Number(vsh) || 0));
         const safeRsh = Math.max(rsh, 1e-6);
+        const safeRw = Math.max(rw, 1e-9);
+        const nExp = Math.max(n, 1e-6);
+        const name = String(model || 'archie').toLowerCase().trim().replace('-', '_');
         let swVal = 1.0;
-        if (model === 'simandoux') {
-            // Simandoux: Sw^n = (a Rw / phi^m) (1/Rt - Vsh/Rsh)
-            const inner = (a * rw / Math.pow(safePhi, m)) * (1 / safeRt - vsh / safeRsh);
-            swVal = Math.pow(Math.max(0, inner), 1 / n);
-        } else if (model === 'indonesian') {
-            // Indonesian: Sw = [1/(sqrt(Rt)(sqrt(phi^m/(aRw)) + sqrt(Vsh/Rsh)))]^(2/n)
-            const denominator = Math.sqrt(Math.pow(safePhi, m) / (a * rw)) + Math.sqrt(vsh / safeRsh);
-            swVal = Math.pow(1 / (Math.sqrt(safeRt) * denominator), 2 / n);
+        if (name === 'simandoux') {
+            const inner = (a * safeRw / Math.pow(safePhi, m)) * (1 / safeRt - safeVsh / safeRsh);
+            swVal = Math.pow(Math.max(0, inner), 1 / nExp);
+        } else if (name === 'indonesian' || name === 'indonesia') {
+            const shaleTerm = Math.pow(safeVsh, 1 - 0.5 * safeVsh) / Math.sqrt(safeRsh);
+            const denominator = Math.sqrt(Math.pow(safePhi, m) / Math.max(a * safeRw, 1e-12)) + shaleTerm;
+            swVal = Math.pow(1 / Math.max(Math.sqrt(safeRt) * denominator, 1e-12), 2 / nExp);
+        } else if (name === 'waxman_smits') {
+            const qv = Math.max(Number(opts.qv ?? 0.3) || 0, 0);
+            const bEq = 3.83 * (1 - 0.83 * Math.exp(-0.5 / Math.max(safeRw, 0.001)));
+            const kRhs = a * safeRw / (Math.pow(safePhi, m) * safeRt);
+            const coeff = safeRw * bEq * qv;
+            swVal = this._solveMonotoneSaturation(kRhs, coeff, nExp, 0);
+        } else if (name === 'dual_water') {
+            const phiSh = Math.max(Number(opts.phiSh ?? 0.30) || 0, 0);
+            const rwb = Math.max(Number(opts.rwb ?? 0.03) || 0.03, 1e-6);
+            const phiT = Math.min(0.60, Math.max(safePhi + safeVsh * phiSh, 1e-6));
+            const swb = Math.max(0, Math.min(1, safeVsh * phiSh / phiT));
+            const kT = a * safeRw / (Math.pow(phiT, m) * safeRt);
+            const coeff = swb * (safeRw / rwb - 1);
+            const swt = this._solveMonotoneSaturation(kT, coeff, nExp, swb);
+            swVal = swb < 1 - 1e-9 ? (swt - swb) / Math.max(1 - swb, 1e-9) : 1.0;
         } else {
-            // Archie: Sw^n = a Rw / (phi^m Rt)
-            swVal = Math.pow(a * rw / (Math.pow(safePhi, m) * safeRt), 1 / n);
+            swVal = Math.pow(a * safeRw / (Math.pow(safePhi, m) * safeRt), 1 / nExp);
         }
         return Math.max(0, Math.min(1, swVal));
     }
@@ -849,7 +897,7 @@ Object.assign(BoreliaApp.prototype, {
             const idx = Math.min(nBins - 1, Math.floor((v - min) / binW));
             bins[idx]++;
         }
-        const maxBin = Math.max(...bins, 1);
+        const maxBin = Math.max(arrayMax(bins, 1), 1);
 
         // Draw bars
         ctx.fillStyle = color + '88';
@@ -1061,8 +1109,7 @@ Object.assign(BoreliaApp.prototype, {
         const plotW = w - pad.left - pad.right;
         const plotH = h - pad.top - pad.bottom;
         const trackW = plotW / tracks.length;
-        const minDepth = Math.min(...depth);
-        const maxDepth = Math.max(...depth);
+        const [minDepth, maxDepth] = arrayMinMax(depth);
         ctx.strokeStyle = '#30363d';
         ctx.strokeRect(pad.left, pad.top, plotW, plotH);
         tracks.forEach((track, trackIndex) => {
@@ -1178,7 +1225,7 @@ Object.assign(BoreliaApp.prototype, {
         const ph = ht - margin.top - margin.bottom;
         const bins = result.histogram_bins;
         const counts = result.histogram_counts;
-        const maxCount = Math.max(...counts, 1);
+        const maxCount = Math.max(arrayMax(counts, 1), 1);
         const barW = pw / counts.length;
 
         ctx.fillStyle = '#58a6ff88';
@@ -1273,16 +1320,22 @@ Object.assign(BoreliaApp.prototype, {
         ctx.fillRect(0, 0, W, H);
 
         const xs = crossplot?.x_phi || [];
-        const ys = crossplot?.y_inv_rt || [];
-        if (!xs.length || !ys.length) {
+        const ys = crossplot?.y_hingle || crossplot?.y_inv_rt || [];
+        const pairs = [];
+        for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
+            if (Number.isFinite(xs[i]) && Number.isFinite(ys[i])) pairs.push([xs[i], ys[i]]);
+        }
+        if (!pairs.length) {
             ctx.fillStyle = '#8b949e';
             ctx.font = '12px DM Sans';
             ctx.fillText('No Hingle crossplot data', 12, 22);
             return;
         }
 
-        const xMin = Math.min(...xs), xMax = Math.max(...xs);
-        const yMin = Math.min(...ys), yMax = Math.max(...ys);
+        const [xMin, xMaxRaw] = arrayMinMax(pairs.map(p => p[0]));
+        const [yMin, yMaxRaw] = arrayMinMax(pairs.map(p => p[1]));
+        const xMax = xMaxRaw === xMin ? xMin + 1 : xMaxRaw;
+        const yMax = yMaxRaw === yMin ? yMin + 1 : yMaxRaw;
         const xr = (xMax - xMin) || 1;
         const yr = (yMax - yMin) || 1;
         const xp = (x) => m.left + ((x - xMin) / xr) * plotW;
@@ -1292,9 +1345,9 @@ Object.assign(BoreliaApp.prototype, {
         ctx.strokeRect(m.left, m.top, plotW, plotH);
 
         ctx.fillStyle = '#58a6ff99';
-        for (let i = 0; i < xs.length; i++) {
+        for (const [xv, yv] of pairs) {
             ctx.beginPath();
-            ctx.arc(xp(xs[i]), yp(ys[i]), 2, 0, Math.PI * 2);
+            ctx.arc(xp(xv), yp(yv), 2, 0, Math.PI * 2);
             ctx.fill();
         }
 
@@ -1388,13 +1441,13 @@ Object.assign(BoreliaApp.prototype, {
             return;
         }
         const q = out.qc_summary || {};
-        sumEl.innerHTML = `Thin beds: <strong>${q.thin_beds_pct ?? 0}%</strong> • Bad hole: <strong>${q.bad_hole_pct ?? 0}%</strong> • Invaded: <strong>${q.invaded_pct ?? 0}%</strong>`;
+        sumEl.innerHTML = `Thin beds: <strong>${escapeHtml(q.thin_beds_pct ?? 0)}%</strong> • Bad hole: <strong>${escapeHtml(q.bad_hole_pct ?? 0)}%</strong> • Invaded: <strong>${escapeHtml(q.invaded_pct ?? 0)}%</strong>`;
 
         const thinRows = (out.thin_beds || []).slice(0, 150).map((b, i) =>
-            `<div style="padding:4px 0;border-bottom:1px solid #21262d"><span style="color:#facc15">Thin #${i + 1}</span> ${b.top} - ${b.bottom} ft <span style="color:#8b949e">(${b.thickness} ft)</span></div>`
+            `<div style="padding:4px 0;border-bottom:1px solid #21262d"><span style="color:#facc15">Thin #${i + 1}</span> ${escapeHtml(b.top)} - ${escapeHtml(b.bottom)} ft <span style="color:#8b949e">(${escapeHtml(b.thickness)} ft)</span></div>`
         ).join('');
         const badRows = (out?.bad_hole?.intervals || []).slice(0, 150).map((b, i) =>
-            `<div style="padding:4px 0;border-bottom:1px solid #21262d"><span style="color:#ef4444">BadHole #${i + 1}</span> ${b.top} - ${b.bottom} ft <span style="color:#8b949e">(${b.thickness} ft)</span></div>`
+            `<div style="padding:4px 0;border-bottom:1px solid #21262d"><span style="color:#ef4444">BadHole #${i + 1}</span> ${escapeHtml(b.top)} - ${escapeHtml(b.bottom)} ft <span style="color:#8b949e">(${escapeHtml(b.thickness)} ft)</span></div>`
         ).join('');
 
         intEl.innerHTML = `<div style="margin-bottom:6px;color:#8b949e">Flagged intervals</div>${thinRows || '<div style="color:#8b949e">No thin beds flagged.</div>'}${badRows || '<div style="color:#8b949e;margin-top:8px">No bad-hole intervals flagged.</div>'}`;
@@ -1443,7 +1496,7 @@ Object.assign(BoreliaApp.prototype, {
 
         this.renderer.depthData = d.slice();
         this.renderer.curveData['PERM'] = k.map(v => (v == null || Number.isNaN(v)) ? NaN : Number(v));
-        this.curveConfig['PERM'] = { track: 4, color: '#ff7b72', scale: [0.01, Math.max(1, ...k.filter(v => Number.isFinite(v)) || [1000])], unit: 'mD', name: `PERM (${chosen.toUpperCase()})`, log: true };
+        this.curveConfig['PERM'] = { track: 4, color: '#ff7b72', scale: [0.01, Math.max(1, arrayMax(k, 1000))], unit: 'mD', name: `PERM (${chosen.toUpperCase()})`, log: true };
         this.renderer.curveConfig = this.curveConfig;
         this.renderer.render();
         GeoToast.success(`PERM (${chosen.toUpperCase()}) overlay added`);
@@ -1461,12 +1514,12 @@ Object.assign(BoreliaApp.prototype, {
         const colors = { coates: '#58a6ff', timur: '#3fb950', sdr: '#d29922' };
 
         const sel = document.getElementById('permApplyModel');
-        if (sel) sel.innerHTML = models.map(m => `<option value="${m}">${m.toUpperCase()}</option>`).join('');
+        if (sel) sel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(String(m).toUpperCase())}</option>`).join('');
 
         let html = '<table class="petro-table"><tr><th>Model</th><th>Points</th><th>Min (mD)</th><th>Mean (mD)</th><th>Max (mD)</th></tr>';
         for (const m of models) {
             const s = data.summary?.[m] || {};
-            html += `<tr><td style="color:${colors[m] || '#c9d1d9'}">${m.toUpperCase()}</td><td>${s.count ?? 0}</td><td>${s.min ?? '—'}</td><td>${s.mean ?? '—'}</td><td>${s.max ?? '—'}</td></tr>`;
+            html += `<tr><td style="color:${colors[m] || '#c9d1d9'}">${escapeHtml(String(m).toUpperCase())}</td><td>${Number(s.count ?? 0)}</td><td>${escapeHtml(s.min ?? '—')}</td><td>${escapeHtml(s.mean ?? '—')}</td><td>${escapeHtml(s.max ?? '—')}</td></tr>`;
         }
         html += '</table>';
         container.innerHTML = html;
@@ -1484,10 +1537,11 @@ Object.assign(BoreliaApp.prototype, {
         const H = 280, pad = { top: 20, right: 20, bottom: 30, left: 55 }, pw = W - pad.left - pad.right, ph = H - pad.top - pad.bottom;
         ctx.fillStyle = '#0a0e14'; ctx.fillRect(0, 0, W, H);
         if (!depth?.length) return;
-        const dMin = Math.min(...depth), dMax = Math.max(...depth);
+        const [dMin, dMax] = arrayMinMax(depth);
         const allK = models.flatMap(m => (kv[m] || []).filter(v => Number.isFinite(v) && v > 0));
         if (!allK.length) return;
-        const kMin = Math.log10(Math.max(1e-4, Math.min(...allK))), kMax = Math.log10(Math.max(...allK));
+        const [rawKMin, rawKMax] = arrayMinMax(allK);
+        const kMin = Math.log10(Math.max(1e-4, rawKMin)), kMax = Math.log10(rawKMax);
         const sx = (k) => pad.left + ((Math.log10(Math.max(1e-4, k)) - kMin) / Math.max(1e-9, (kMax - kMin))) * pw;
         const sy = (d) => pad.top + ((d - dMin) / Math.max(1e-9, (dMax - dMin))) * ph;
         for (const m of models) {
@@ -1514,9 +1568,9 @@ Object.assign(BoreliaApp.prototype, {
         const H = 280, pad = { top: 20, right: 20, bottom: 30, left: 55 }, pw = W - pad.left - pad.right, ph = H - pad.top - pad.bottom;
         ctx.fillStyle = '#0a0e14'; ctx.fillRect(0, 0, W, H);
         if (!cp?.phi?.length) return;
-        const xMin = Math.min(...cp.phi), xMax = Math.max(...cp.phi);
+        const [xMin, xMax] = arrayMinMax(cp.phi);
         const yLog = cp.k.map(v => Math.log10(Math.max(1e-4, v)));
-        const yMin = Math.min(...yLog), yMax = Math.max(...yLog);
+        const [yMin, yMax] = arrayMinMax(yLog);
         const sx = (x) => pad.left + ((x - xMin) / Math.max(1e-9, (xMax - xMin))) * pw;
         const sy = (y) => pad.top + ph - ((y - yMin) / Math.max(1e-9, (yMax - yMin))) * ph;
         ctx.fillStyle = colors[model] || '#58a6ff';
@@ -1539,7 +1593,7 @@ Object.assign(BoreliaApp.prototype, {
         const H = 200, pad = { top: 20, right: 20, bottom: 25, left: 40 }, pw = W - pad.left - pad.right, ph = H - pad.top - pad.bottom;
         ctx.fillStyle = '#0a0e14'; ctx.fillRect(0, 0, W, H);
         if (!hist.length) return;
-        const maxC = Math.max(...hist.map(h => h.count), 1);
+        const maxC = Math.max(arrayMax(hist.map(h => h.count), 1), 1);
         const bw = pw / hist.length;
         ctx.fillStyle = colors[model] || '#d29922';
         hist.forEach((h, i) => {
@@ -1568,17 +1622,17 @@ Object.assign(BoreliaApp.prototype, {
             if (!panel) return;
             const colors = ['#58a6ff', '#3fb950', '#f0883e', '#f85149', '#a371f7', '#f2cc60', '#79c0ff', '#d2a8ff'];
             let html = '<div class="petro-summary"><h4>Electrofacies Classification</h4>';
-            html += '<div class="petro-stat"><span>Algorithm:</span> <strong>K-means (' + result.n_clusters + ')</strong></div>';
-            html += '<div class="petro-stat"><span>Curves:</span> <strong>' + result.curves_used.join(', ') + '</strong></div>';
+            html += '<div class="petro-stat"><span>Algorithm:</span> <strong>K-means (' + Number(result.n_clusters) + ')</strong></div>';
+            html += '<div class="petro-stat"><span>Curves:</span> <strong>' + (result.curves_used || []).map(escapeHtml).join(', ') + '</strong></div>';
             html += '<div class="petro-stat"><span>Points:</span> <strong>' + result.facies_labels.filter(l => l >= 0).length + '</strong></div>';
             html += '<hr><h4>Facies Summary</h4>';
             html += '<div style="overflow:auto"><table class="petro-table"><thead><tr><th>Color</th><th>Facies</th><th>Count</th><th>Pct</th>';
-            for (const k of result.curves_used) html += '<th>' + k + '</th>';
+            for (const k of result.curves_used) html += '<th>' + escapeHtml(k) + '</th>';
             html += '</tr></thead><tbody>';
             for (let i = 0; i < result.summary.length; i++) {
                 const s = result.summary[i];
                 html += '<tr><td style="background:' + colors[i % colors.length] + '"></td>';
-                html += '<td><strong>' + s.facies + '</strong></td><td>' + s.count + '</td><td>' + s.pct + '%</td>';
+                html += '<td><strong>' + escapeHtml(s.facies) + '</strong></td><td>' + Number(s.count) + '</td><td>' + escapeHtml(s.pct) + '%</td>';
                 for (const k of result.curves_used) html += '<td>' + (s.centroid[k]?.toFixed(3) || '-') + '</td>';
                 html += '</tr>';
             }
@@ -1695,42 +1749,45 @@ Object.assign(BoreliaApp.prototype, {
 
     async runProbabilityPlot() {
         if (!this.currentWell) return;
-        const curve = document.getElementById('probCurve').value;
+        const curve = document.getElementById('probCurve')?.value || 'GR';
         try {
             const data = await this._api(`/wells/${this.currentWell.id}/probability-plot`, {
                 method: 'POST', body: JSON.stringify({ curve, n_bins: 20 })
             });
-            this._drawProbabilityPlot(data);
+            this._drawProbabilityPlot(data, curve);
+            const fmt3 = (v) => (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(3) : 'N/A';
             document.getElementById('probResults').innerHTML = `
                 <div class="stat-grid">
-                    <div class="stat-item"><span class="stat-label">N</span><span class="stat-value">${data.n}</span></div>
-                    <div class="stat-item"><span class="stat-label">Mean</span><span class="stat-value">${data.mean.toFixed(3)}</span></div>
-                    <div class="stat-item"><span class="stat-label">Std Dev</span><span class="stat-value">${data.std.toFixed(3)}</span></div>
-                    <div class="stat-item"><span class="stat-label">P10</span><span class="stat-value">${data.p10.toFixed(3)}</span></div>
-                    <div class="stat-item"><span class="stat-label">P50 (Median)</span><span class="stat-value">${data.p50.toFixed(3)}</span></div>
-                    <div class="stat-item"><span class="stat-label">P90</span><span class="stat-value">${data.p90.toFixed(3)}</span></div>
-                    <div class="stat-item"><span class="stat-label">Skewness</span><span class="stat-value">${data.skewness.toFixed(3)}</span></div>
+                    <div class="stat-item"><span class="stat-label">N</span><span class="stat-value">${data.n ?? 0}</span></div>
+                    <div class="stat-item"><span class="stat-label">Mean</span><span class="stat-value">${fmt3(data.mean)}</span></div>
+                    <div class="stat-item"><span class="stat-label">Std Dev</span><span class="stat-value">${fmt3(data.std)}</span></div>
+                    <div class="stat-item"><span class="stat-label">P10</span><span class="stat-value">${fmt3(data.p10)}</span></div>
+                    <div class="stat-item"><span class="stat-label">P50 (Median)</span><span class="stat-value">${fmt3(data.p50)}</span></div>
+                    <div class="stat-item"><span class="stat-label">P90</span><span class="stat-value">${fmt3(data.p90)}</span></div>
+                    <div class="stat-item"><span class="stat-label">Skewness</span><span class="stat-value">${fmt3(data.skewness)}</span></div>
                 </div>`;
         } catch (e) { GeoToast.error(e.message); }
     }
 ,
 
-    _drawProbabilityPlot(data) {
+    _drawProbabilityPlot(data, curve = 'Curve') {
         const canvas = document.getElementById('probabilityCanvas');
+        if (!canvas) return;
         const ctx = canvas.getContext('2d');
-        const W = canvas.parentElement.clientWidth || 800;
-        const H = canvas.parentElement.clientHeight || 500;
+        const W = canvas.parentElement?.clientWidth || 800;
+        const H = canvas.parentElement?.clientHeight || 500;
         canvas.width = W; canvas.height = H;
         const m = {top: 40, bottom: 50, left: 70, right: 40};
         ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
         const plotW = W - m.left - m.right, plotH = H - m.top - m.bottom;
 
-        if (!data.sorted_values.length) {
+        const sorted = (data?.sorted_values || []).filter(Number.isFinite);
+        if (!sorted.length) {
             ctx.fillStyle = '#8b949e'; ctx.fillText('No data', W/2 - 20, H/2); return;
         }
 
-        const n = data.sorted_values.length;
-        const minV = Math.min(...data.sorted_values), maxV = Math.max(...data.sorted_values);
+        const n = sorted.length;
+        const [minV, maxV] = arrayMinMax(sorted);
         const range = maxV - minV || 1;
 
         // Y-axis: probability scale (0.01% to 99.99%)
@@ -1768,7 +1825,7 @@ Object.assign(BoreliaApp.prototype, {
         ctx.beginPath();
         for (let i = 0; i < n; i++) {
             const p = (i + 0.5) / n;
-            const x = m.left + ((data.sorted_values[i] - minV) / range) * plotW;
+            const x = m.left + ((sorted[i] - minV) / range) * plotW;
             const y = probY(p);
             if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
         }
@@ -1777,11 +1834,13 @@ Object.assign(BoreliaApp.prototype, {
         // Mark P10/P50/P90
         const marks = [{v: data.p10, l: 'P10', c: '#f0883e'}, {v: data.p50, l: 'P50', c: '#3fb950'}, {v: data.p90, l: 'P90', c: '#f85149'}];
         for (const mk of marks) {
-            const x = m.left + ((mk.v - minV) / range) * plotW;
+            if (mk.v == null || !Number.isFinite(Number(mk.v))) continue;
+            const mv = Number(mk.v);
+            const x = m.left + ((mv - minV) / range) * plotW;
             ctx.strokeStyle = mk.c; ctx.setLineDash([4,4]); ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(x, m.top); ctx.lineTo(x, m.top + plotH); ctx.stroke();
             ctx.setLineDash([]); ctx.fillStyle = mk.c; ctx.font = 'bold 11px IBM Plex Mono';
-            ctx.fillText(mk.l + ': ' + mk.v.toFixed(2), x, m.top - 5);
+            ctx.fillText(mk.l + ': ' + mv.toFixed(2), x, m.top - 5);
         }
 
         // Axis labels
@@ -1794,20 +1853,34 @@ Object.assign(BoreliaApp.prototype, {
 
     async runMoveableOil() {
         if (!this.currentWell) return;
-        const rtCurve = document.getElementById('moiRt').value;
-        const rxoCurve = document.getElementById('moiRxo').value;
+        const rtCurve = document.getElementById('moiRt')?.value || 'RT';
+        const rxoCurve = document.getElementById('moiRxo')?.value || 'RXO';
+        const avail = new Set(Object.keys(this.renderer?.curveData || {}).map(k => String(k || '').toUpperCase()));
+        const phieCurve = avail.has('PHIE') ? 'PHIE' : (avail.has('NPHI') ? 'NPHI' : 'RHOB');
+        const body = { rt_curve: rtCurve, rxo_curve: rxoCurve, phie_curve: phieCurve };
+        const aVal = parseFloat(document.getElementById('archA')?.value);
+        const mVal = parseFloat(document.getElementById('archM')?.value);
+        const nVal = parseFloat(document.getElementById('archN')?.value);
+        const rwVal = parseFloat(document.getElementById('archRw')?.value);
+        if (Number.isFinite(aVal) && aVal > 0) body.a = aVal;
+        if (Number.isFinite(mVal)) body.m = mVal;
+        if (Number.isFinite(nVal) && nVal > 0) body.n = nVal;
+        if (Number.isFinite(rwVal) && rwVal > 0) body.rw = rwVal;
         try {
             const data = await this._api(`/wells/${this.currentWell.id}/moveable-oil`, {
-                method: 'POST', body: JSON.stringify({ rt_curve: rtCurve, rxo_curve: rxoCurve, phie_curve: 'PHIE' })
+                method: 'POST', body: JSON.stringify(body)
             });
             this._drawMoveableOilPlot(data);
-            const moiAvg = data.moi.filter(v => v != null).reduce((a,b) => a+b, 0) / (data.moi.filter(v=>v!=null).length||1);
+            const validMoi = (data.moi || []).filter(v => v != null && Number.isFinite(Number(v)));
+            const moiAvg = validMoi.length ? validMoi.reduce((acc, b) => acc + Number(b), 0) / validMoi.length : null;
+            const stats = data.stats || {};
             document.getElementById('moiResults').innerHTML = `
                 <div class="stat-grid">
-                    <div class="stat-item"><span class="stat-label">Points</span><span class="stat-value">${data.depths.length}</span></div>
-                    <div class="stat-item"><span class="stat-label">MOI Mean</span><span class="stat-value">${data.stats.mean?.toFixed(4) ?? 'N/A'}</span></div>
-                    <div class="stat-item"><span class="stat-label">MOI Median</span><span class="stat-value">${data.stats.median?.toFixed(4) ?? 'N/A'}</span></div>
-                    <div class="stat-item"><span class="stat-label">Avg MOI</span><span class="stat-value">${moiAvg.toFixed(2)}</span></div>
+                    <div class="stat-item"><span class="stat-label">Points</span><span class="stat-value">${data.depths?.length || 0}</span></div>
+                    <div class="stat-item"><span class="stat-label">Rxo Curve</span><span class="stat-value">${escapeHtml(data.params?.rxo_curve || rxoCurve)}</span></div>
+                    <div class="stat-item"><span class="stat-label">MOI Mean</span><span class="stat-value">${stats.mean != null ? Number(stats.mean).toFixed(4) : 'N/A'}</span></div>
+                    <div class="stat-item"><span class="stat-label">MOI Median</span><span class="stat-value">${stats.median != null ? Number(stats.median).toFixed(4) : 'N/A'}</span></div>
+                    <div class="stat-item"><span class="stat-label">Avg MOI</span><span class="stat-value">${moiAvg != null ? moiAvg.toFixed(2) : 'N/A'}</span></div>
                 </div>`;
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -1815,25 +1888,30 @@ Object.assign(BoreliaApp.prototype, {
 
     _drawMoveableOilPlot(data) {
         const canvas = document.getElementById('moveableCanvas');
+        if (!canvas) return;
         const ctx = canvas.getContext('2d');
-        const W = canvas.parentElement.clientWidth || 800;
-        const H = canvas.parentElement.clientHeight || 500;
+        const W = canvas.parentElement?.clientWidth || 800;
+        const H = canvas.parentElement?.clientHeight || 500;
         canvas.width = W; canvas.height = H;
         const m = {top: 40, bottom: 50, left: 70, right: 40};
         ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
         const plotW = W - m.left - m.right, plotH = H - m.top - m.bottom;
 
-        if (!data.depths.length) {
+        const depths = (data?.depths || []).filter(Number.isFinite);
+        if (!depths.length) {
             ctx.fillStyle = '#8b949e'; ctx.fillText('No data — need RT and RXO curves', W/2 - 60, H/2); return;
         }
 
-        const depMin = Math.min(...data.depths), depMax = Math.max(...data.depths);
+        const [depMin, depMax] = arrayMinMax(depths);
         const depRange = depMax - depMin || 1;
 
         // Get value range for Rwa/Rxo_wa (log scale)
-        const allVals = [...data.rwa, ...data.rxo_wa].filter(v => v != null && v > 0);
-        if (!allVals.length) return;
-        const logMin = Math.log10(Math.min(...allVals)), logMax = Math.log10(Math.max(...allVals));
+        const allVals = [...(data.rwa || []), ...(data.rxo_wa || [])].filter(v => v != null && Number.isFinite(v) && v > 0);
+        if (!allVals.length) {
+            ctx.fillStyle = '#8b949e'; ctx.fillText('No valid positive Rwa/Rxo_wa samples', W/2 - 80, H/2); return;
+        }
+        const [vMin, vMax] = arrayMinMax(allVals);
+        const logMin = Math.log10(vMin), logMax = Math.log10(vMax);
         const logRange = logMax - logMin || 1;
 
         function valToX(v) { return m.left + ((Math.log10(v) - logMin) / logRange) * plotW; }
@@ -1889,8 +1967,8 @@ Object.assign(BoreliaApp.prototype, {
             document.getElementById('dipResults').innerHTML = `
                 <div class="stat-grid">
                     <div class="stat-item"><span class="stat-label">Survey Points</span><span class="stat-value">${data.md.length}</span></div>
-                    <div class="stat-item"><span class="stat-label">Max Inclination</span><span class="stat-value">${Math.max(...data.inc).toFixed(1)}°</span></div>
-                    <div class="stat-item"><span class="stat-label">Max Azimuth</span><span class="stat-value">${Math.max(...data.azi).toFixed(1)}°</span></div>
+                    <div class="stat-item"><span class="stat-label">Max Inclination</span><span class="stat-value">${arrayMax(data.inc, 0).toFixed(1)}°</span></div>
+                    <div class="stat-item"><span class="stat-label">Max Azimuth</span><span class="stat-value">${arrayMax(data.azi, 0).toFixed(1)}°</span></div>
                 </div>`;
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -1910,9 +1988,9 @@ Object.assign(BoreliaApp.prototype, {
             ctx.fillStyle = '#8b949e'; ctx.fillText('No deviation survey data', W/2 - 60, H/2); return;
         }
 
-        const depMin = Math.min(...data.md), depMax = Math.max(...data.md);
+        const [depMin, depMax] = arrayMinMax(data.md);
         const depRange = depMax - depMin || 1;
-        const maxInc = Math.max(...data.inc, 10);
+        const maxInc = Math.max(arrayMax(data.inc, 10), 10);
 
         function depToY(d) { return m.top + ((d - depMin) / depRange) * plotH; }
 
@@ -1986,9 +2064,9 @@ Object.assign(BoreliaApp.prototype, {
         ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
         const plotW = W - m.left - m.right, plotH = H - m.top - m.bottom;
         if (!data.depths.length) { ctx.fillStyle = '#8b949e'; ctx.fillText('No data', W/2 - 20, H/2); return; }
-        const depMin = Math.min(...data.depths), depMax = Math.max(...data.depths);
+        const [depMin, depMax] = arrayMinMax(data.depths);
         const depRange = depMax - depMin || 1;
-        const maxBvw = Math.max(...data.bvw.filter(v => v != null), 0.2);
+        const maxBvw = Math.max(arrayMax(data.bvw.filter(v => v != null), 0.2), 0.2);
         function depToY(d) { return m.top + ((d - depMin) / depRange) * plotH; }
         function bvwToX(b) { return m.left + (b / maxBvw) * plotW; }
         // Cutoff lines
@@ -2030,10 +2108,18 @@ Object.assign(BoreliaApp.prototype, {
                 method: 'POST', body: JSON.stringify({ rt_curve: rt, phie_curve: phie })
             });
             this._drawHinglePlot(data);
+            const rawX = data.x || [];
+            const rawY = data.y || [];
+            let validCount = 0;
+            for (let i = 0; i < Math.min(rawX.length, rawY.length); i++) {
+                if (Number.isFinite(rawX[i]) && Number.isFinite(rawY[i])) validCount++;
+            }
+            const totalPoints = data.stats?.points ?? validCount;
+            const rwEst = data.rw_line?.rw;
             document.getElementById('hingleResults').innerHTML = `
                 <div class="stat-grid">
-                    <div class="stat-item"><span class="stat-label">Points</span><span class="stat-value">${data.x.length}</span></div>
-                    <div class="stat-item"><span class="stat-label">Rw Estimate</span><span class="stat-value">${data.rw_line?.slope ? (1/data.rw_line.slope).toFixed(4) : 'N/A'}</span></div>
+                    <div class="stat-item"><span class="stat-label">Points</span><span class="stat-value">${totalPoints}</span></div>
+                    <div class="stat-item"><span class="stat-label">Rw Estimate</span><span class="stat-value">${rwEst != null && Number.isFinite(Number(rwEst)) ? Number(rwEst).toFixed(4) : 'N/A'}</span></div>
                 </div>`;
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -2043,15 +2129,23 @@ Object.assign(BoreliaApp.prototype, {
         const canvas = document.getElementById('hingleCanvas');
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
-        const W = canvas.parentElement.clientWidth || 800;
-        const H = canvas.parentElement.clientHeight || 500;
+        const W = canvas.parentElement?.clientWidth || 800;
+        const H = canvas.parentElement?.clientHeight || 500;
         canvas.width = W; canvas.height = H;
         const m = {top: 40, bottom: 50, left: 70, right: 40};
         ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
         const plotW = W - m.left - m.right, plotH = H - m.top - m.bottom;
-        if (!data.x.length) { ctx.fillStyle = '#8b949e'; ctx.fillText('No data', W/2 - 20, H/2); return; }
-        const xMin = Math.min(...data.x), xMax = Math.max(...data.x);
-        const yMin = Math.min(...data.y), yMax = Math.max(...data.y);
+        const rawX = data?.x || [];
+        const rawY = data?.y || [];
+        const pairs = [];
+        for (let i = 0; i < Math.min(rawX.length, rawY.length); i++) {
+            if (Number.isFinite(rawX[i]) && Number.isFinite(rawY[i])) pairs.push([rawX[i], rawY[i]]);
+        }
+        if (pairs.length < 2) { ctx.fillStyle = '#8b949e'; ctx.fillText('Insufficient valid Hingle points', W/2 - 70, H/2); return; }
+        const [xMin, xMaxRaw] = arrayMinMax(pairs.map(p => p[0]));
+        const [yMin, yMaxRaw] = arrayMinMax(pairs.map(p => p[1]));
+        const xMax = xMaxRaw === xMin ? xMin + 1 : xMaxRaw;
+        const yMax = yMaxRaw === yMin ? yMin + 1 : yMaxRaw;
         const xRange = xMax - xMin || 1, yRange = yMax - yMin || 1;
         function xToPixel(v) { return m.left + ((v - xMin) / xRange) * plotW; }
         function yToPixel(v) { return m.top + plotH - ((v - yMin) / yRange) * plotH; }
@@ -2062,13 +2156,13 @@ Object.assign(BoreliaApp.prototype, {
             ctx.beginPath(); ctx.moveTo(x, m.top); ctx.lineTo(x, m.top + plotH); ctx.stroke();
         }
         // Plot points
-        for (let i = 0; i < data.x.length; i++) {
-            const px = xToPixel(data.x[i]), py = yToPixel(data.y[i]);
+        for (const [pxVal, pyVal] of pairs) {
+            const px = xToPixel(pxVal), py = yToPixel(pyVal);
             ctx.fillStyle = '#58a6ff88';
             ctx.beginPath(); ctx.arc(px, py, 2.5, 0, Math.PI * 2); ctx.fill();
         }
         // Rw line
-        if (data.rw_line && data.rw_line.slope) {
+        if (data.rw_line && Number.isFinite(data.rw_line.slope) && Number.isFinite(data.rw_line.intercept)) {
             ctx.strokeStyle = '#f85149'; ctx.lineWidth = 1.5; ctx.setLineDash([4,4]);
             ctx.beginPath();
             ctx.moveTo(xToPixel(xMin), yToPixel(data.rw_line.slope * xMin + data.rw_line.intercept));
@@ -2084,14 +2178,14 @@ Object.assign(BoreliaApp.prototype, {
             ctx.fillText(v.toFixed(2), xToPixel(v), m.top + plotH + 15);
         }
         ctx.textAlign = 'right';
-        const yTickStep = Math.pow(10, Math.floor(Math.log10(yRange / 6)));
+        const yTickStep = Math.max(1e-6, Math.pow(10, Math.floor(Math.log10(yRange / 6))));
         for (let v = Math.ceil(yMin / yTickStep) * yTickStep; v <= yMax + yTickStep; v += yTickStep) {
             ctx.fillText(v.toFixed(3), m.left - 5, yToPixel(v) + 3);
         }
         ctx.fillStyle = '#c9d1d9'; ctx.font = '12px DM Sans'; ctx.textAlign = 'center';
         ctx.fillText('Porosity (v/v)', m.left + plotW/2, H - 5);
         ctx.save(); ctx.translate(15, m.top + plotH/2); ctx.rotate(-Math.PI/2);
-        ctx.fillText('1/Rt (1/ohm.m)', 0, 0); ctx.restore();
+        ctx.fillText(data.stats?.mode?.includes('log') ? 'log(Rt^(-1/m))' : 'Rt^(-1/m)', 0, 0); ctx.restore();
     }
 ,
 
@@ -2099,7 +2193,7 @@ Object.assign(BoreliaApp.prototype, {
         if (!this.currentWell) return;
         const expr = document.getElementById('calcExpr')?.value;
         const name = (document.getElementById('calcName')?.value || 'NEW_CURVE').toUpperCase();
-        if (!expr) { GeoToast.warning('Enter an expression'); return; }
+        if (!expr) { GeoToast.warn('Enter an expression'); return; }
         try {
             const data = await this._api(`/wells/${this.currentWell.id}/curve-calc`, {
                 method: 'POST', body: JSON.stringify({ expression: expr, output_name: name })
@@ -2107,8 +2201,8 @@ Object.assign(BoreliaApp.prototype, {
             document.getElementById('calcResults').innerHTML = `
                 <div style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-top:8px">
                     <strong style="color:#3fb950">✓ Curve created</strong><br>
-                    <span style="color:#c9d1d9">${data.curve_name}</span> — ${data.points} points<br>
-                    Min: ${data.min.toFixed(3)} | Max: ${data.max.toFixed(3)} | Mean: ${data.mean.toFixed(3)}
+                    <span style="color:#c9d1d9">${escapeHtml(data.curve_name)}</span> — ${Number(data.points)} points<br>
+                    Min: ${Number(data.min).toFixed(3)} | Max: ${Number(data.max).toFixed(3)} | Mean: ${Number(data.mean).toFixed(3)}
                 </div>`;
             GeoToast.success(`Curve ${data.curve_name} created (${data.points} points)`);
             await this.selectLogRun(this.currentLogRun.id);
@@ -2121,16 +2215,15 @@ Object.assign(BoreliaApp.prototype, {
         const variation = document.getElementById('tornadoVar')?.value || 20;
         GeoLoading.show('Running tornado analysis...');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/tornado`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json', ...this._authHeaders() },
+            const data = await this._api(`/wells/${this.currentWell.id}/tornado`, {
+                method: 'POST',
                 body: JSON.stringify({ variation_pct: parseFloat(variation) })
             });
-            const data = await resp.json();
-            GeoLoading.hide();
             this._renderTornado(data);
         } catch (e) {
+            GeoToast.error('Tornado analysis failed: ' + (e.message || e));
+        } finally {
             GeoLoading.hide();
-            GeoToast.error('Tornado analysis failed: ' + e.message);
         }
     }
 ,
@@ -2138,30 +2231,35 @@ Object.assign(BoreliaApp.prototype, {
     _renderTornado(data) {
         const container = document.getElementById('tornadoResults');
         if (!container) return;
-        const maxImpact = Math.max(...data.tornado.map(t => Math.abs(t.swing_low)), ...data.tornado.map(t => Math.abs(t.swing_high)), 1);
+        const rows = Array.isArray(data?.tornado) ? data.tornado : [];
+        const maxImpact = Math.max(
+            arrayMax(rows, 0, t => Math.abs(t.swing_low)),
+            arrayMax(rows, 0, t => Math.abs(t.swing_high)),
+            1
+        );
 
         let html = `<div style="margin-bottom:16px">
-            <span class="qc-grade qc-grade-a" style="font-size:20px">Base Net Pay: ${data.base_pay} ft</span>
-            <span style="color:var(--text-muted);margin-left:12px">±${data.variation_pct}% variation</span>
+            <span class="qc-grade qc-grade-a" style="font-size:20px">Base Net Pay: ${escapeHtml(data.base_pay)} ft</span>
+            <span style="color:var(--text-muted);margin-left:12px">±${escapeHtml(data.variation_pct)}% variation</span>
         </div>`;
 
         html += '<div style="display:flex;flex-direction:column;gap:8px">';
-        data.tornado.forEach((item, idx) => {
+        rows.forEach((item, idx) => {
             const barLow = Math.abs(item.swing_low) / maxImpact * 100;
             const barHigh = Math.abs(item.swing_high) / maxImpact * 100;
             const color = idx === 0 ? 'var(--danger)' : idx === 1 ? 'var(--warning)' : 'var(--accent)';
             html += `<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--bg-tertiary);border-radius:6px;border-left:3px solid ${color}">
-                <div style="min-width:100px;font-weight:600;font-size:12px;color:var(--text-primary)">${item.parameter}</div>
+                <div style="min-width:100px;font-weight:600;font-size:12px;color:var(--text-primary)">${escapeHtml(item.parameter)}</div>
                 <div style="flex:1;display:flex;align-items:center;gap:4px">
-                    <div style="text-align:right;width:60px;font-family:var(--font-mono);font-size:11px;color:var(--danger)">${item.swing_low > 0 ? '+' : ''}${item.swing_low}</div>
+                    <div style="text-align:right;width:60px;font-family:var(--font-mono);font-size:11px;color:var(--danger)">${item.swing_low > 0 ? '+' : ''}${escapeHtml(item.swing_low)}</div>
                     <div style="flex:1;height:20px;background:var(--bg-primary);border-radius:3px;position:relative;overflow:hidden">
                         <div style="position:absolute;right:50%;width:${barLow/2}%;height:100%;background:rgba(199,90,90,0.4);border-radius:3px 0 0 3px"></div>
                         <div style="position:absolute;left:50%;width:${barHigh/2}%;height:100%;background:rgba(76,175,125,0.4);border-radius:0 3px 3px 0"></div>
                         <div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--text-muted)"></div>
                     </div>
-                    <div style="width:60px;font-family:var(--font-mono);font-size:11px;color:var(--success)">+${item.swing_high}</div>
+                    <div style="width:60px;font-family:var(--font-mono);font-size:11px;color:var(--success)">+${escapeHtml(item.swing_high)}</div>
                 </div>
-                <div style="min-width:50px;text-align:right;font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${item.impact} ft</div>
+                <div style="min-width:50px;text-align:right;font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${escapeHtml(item.impact)} ft</div>
             </div>`;
         });
         html += '</div>';
@@ -2179,16 +2277,15 @@ Object.assign(BoreliaApp.prototype, {
         const grShale = parseFloat(document.getElementById('vclGrShale')?.value || 120);
         GeoLoading.show('Computing Vclay models...');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/vcl-models`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json', ...this._authHeaders() },
+            const data = await this._api(`/wells/${this.currentWell.id}/vcl-models`, {
+                method: 'POST',
                 body: JSON.stringify({ gr_clean: grClean, gr_shale: grShale })
             });
-            const data = await resp.json();
-            GeoLoading.hide();
             this._renderVclModels(data);
         } catch (e) {
+            GeoToast.error('Vcl computation failed: ' + (e.message || e));
+        } finally {
             GeoLoading.hide();
-            GeoToast.error('Vcl computation failed');
         }
     }
 ,
@@ -2200,15 +2297,16 @@ Object.assign(BoreliaApp.prototype, {
         const labels = { igr: 'Linear IGR', larionov_tertiary: 'Larionov (Tertiary)', larionov_old: 'Larionov (Older)', clavier: 'Clavier', steiber: 'Steiber' };
         const colors = ['#5b8fb9', '#d4a853', '#4caf7d', '#c75a5a', '#8b6fb0'];
 
-        let html = `<div style="margin-bottom:16px"><span style="color:var(--text-muted);font-size:12px">GR Clean: ${data.params.gr_clean} | GR Shale: ${data.params.gr_shale}</span></div>`;
+        let html = `<div style="margin-bottom:16px"><span style="color:var(--text-muted);font-size:12px">GR Clean: ${escapeHtml(data.params?.gr_clean)} | GR Shale: ${escapeHtml(data.params?.gr_shale)}</span></div>`;
 
         // Summary table
         html += '<table class="petro-table"><tr><th>Model</th><th>Mean</th><th>Median</th><th>Min</th><th>Max</th></tr>';
         models.forEach((m, idx) => {
-            const s = data.summary[m];
-            html += `<tr><td style="color:${colors[idx]};font-weight:600">${labels[m]}</td>
-                <td>${s.mean?.toFixed(4) || '—'}</td><td>${s.median?.toFixed(4) || '—'}</td>
-                <td>${s.min?.toFixed(4) || '—'}</td><td>${s.max?.toFixed(4) || '—'}</td></tr>`;
+            const s = data.summary?.[m] || {};
+            const fmt = v => (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(4) : '—';
+            html += `<tr><td style="color:${colors[idx]};font-weight:600">${escapeHtml(labels[m])}</td>
+                <td>${fmt(s.mean)}</td><td>${fmt(s.median)}</td>
+                <td>${fmt(s.min)}</td><td>${fmt(s.max)}</td></tr>`;
         });
         html += '</table>';
 
@@ -2241,8 +2339,7 @@ Object.assign(BoreliaApp.prototype, {
         ctx.fillRect(0, 0, W, H);
 
         const depth = data.results.depth;
-        const dMin = Math.min(...depth);
-        const dMax = Math.max(...depth);
+        const [dMin, dMax] = arrayMinMax(depth);
         const models = ['igr', 'larionov_tertiary', 'larionov_old', 'clavier', 'steiber'];
         const labels = ['IGR', 'Larionov (T)', 'Larionov (O)', 'Clavier', 'Steiber'];
 
@@ -2321,16 +2418,15 @@ Object.assign(BoreliaApp.prototype, {
         const curve = document.getElementById('coreCalCurve')?.value || 'NPHI';
         GeoLoading.show('Calibrating...');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/core-calibration`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json', ...this._authHeaders() },
+            const data = await this._api(`/wells/${this.currentWell.id}/core-calibration`, {
+                method: 'POST',
                 body: JSON.stringify({ core_depth: depths, core_phi: phi, core_k: perm, log_curve: curve })
             });
-            const data = await resp.json();
-            GeoLoading.hide();
             this._renderCoreCal(data, curve);
         } catch (e) {
-            GeoLoading.hide();
             GeoToast.error('Calibration failed: ' + (e.message || 'Unknown error'));
+        } finally {
+            GeoLoading.hide();
         }
     }
 ,
@@ -2341,20 +2437,20 @@ Object.assign(BoreliaApp.prototype, {
 
         let html = `<div class="stats-card" style="margin-bottom:16px">
             <h4 style="color:var(--accent)">Calibration Results</h4>
-            <div class="petro-stat"><span>Matched Points</span><strong>${data.n_matched}</strong></div>
-            <div class="petro-stat"><span>Equation</span><strong>${data.equation}</strong></div>
-            <div class="petro-stat"><span>R²</span><strong>${data.r_squared}</strong></div>
-            <div class="petro-stat"><span>RMSE</span><strong>${data.rmse}</strong></div>
-            <div class="petro-stat"><span>Slope</span><strong>${data.slope}</strong></div>
-            <div class="petro-stat"><span>Intercept</span><strong>${data.intercept}</strong></div>
+            <div class="petro-stat"><span>Matched Points</span><strong>${Number(data.n_matched)}</strong></div>
+            <div class="petro-stat"><span>Equation</span><strong>${escapeHtml(data.equation)}</strong></div>
+            <div class="petro-stat"><span>R²</span><strong>${escapeHtml(data.r_squared)}</strong></div>
+            <div class="petro-stat"><span>RMSE</span><strong>${escapeHtml(data.rmse)}</strong></div>
+            <div class="petro-stat"><span>Slope</span><strong>${escapeHtml(data.slope)}</strong></div>
+            <div class="petro-stat"><span>Intercept</span><strong>${escapeHtml(data.intercept)}</strong></div>
         </div>`;
 
         if (data.permeability) {
             html += `<div class="stats-card" style="margin-bottom:16px">
                 <h4 style="color:var(--accent)">Permeability Transform</h4>
-                <div class="petro-stat"><span>Equation</span><strong>${data.permeability.equation}</strong></div>
-                <div class="petro-stat"><span>R²</span><strong>${data.permeability.r_squared}</strong></div>
-                <div class="petro-stat"><span>Points</span><strong>${data.permeability.n_points}</strong></div>
+                <div class="petro-stat"><span>Equation</span><strong>${escapeHtml(data.permeability.equation)}</strong></div>
+                <div class="petro-stat"><span>R²</span><strong>${escapeHtml(data.permeability.r_squared)}</strong></div>
+                <div class="petro-stat"><span>Points</span><strong>${Number(data.permeability.n_points)}</strong></div>
             </div>`;
         }
 
@@ -2382,10 +2478,12 @@ Object.assign(BoreliaApp.prototype, {
             ctx.fillStyle = '#0a0e14';
             ctx.fillRect(0, 0, W, H);
 
-            const xMin = Math.min(...data.matched_log) * 0.9;
-            const xMax = Math.max(...data.matched_log) * 1.1;
-            const yMin = Math.min(...data.matched_core) * 0.9;
-            const yMax = Math.max(...data.matched_core) * 1.1;
+            const [xRangeMin, xRangeMax] = arrayMinMax(data.matched_log);
+            const [yRangeMin, yRangeMax] = arrayMinMax(data.matched_core);
+            const xMin = xRangeMin * 0.9;
+            const xMax = xRangeMax * 1.1;
+            const yMin = yRangeMin * 0.9;
+            const yMax = yRangeMax * 1.1;
 
             // Grid
             ctx.strokeStyle = 'rgba(42,52,70,0.5)';
@@ -2444,16 +2542,15 @@ Object.assign(BoreliaApp.prototype, {
         if (!this.currentWell) { GeoToast.warn('Select a well first'); return; }
         GeoLoading.show('Running enhanced QC...');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/qc-autofix`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json', ...this._authHeaders() },
+            const data = await this._api(`/wells/${this.currentWell.id}/qc-autofix`, {
+                method: 'POST',
                 body: JSON.stringify({})
             });
-            const data = await resp.json();
-            GeoLoading.hide();
             this._renderQcAutofix(data);
         } catch (e) {
+            GeoToast.error('QC failed: ' + (e.message || e));
+        } finally {
             GeoLoading.hide();
-            GeoToast.error('QC failed');
         }
     }
 ,
@@ -2465,10 +2562,10 @@ Object.assign(BoreliaApp.prototype, {
         const gradeClass = data.grade === 'A' ? 'qc-grade-a' : data.grade === 'B' ? 'qc-grade-b' : 'qc-grade-c';
 
         let html = `<div style="display:flex;align-items:center;gap:20px;margin-bottom:20px">
-            <div class="qc-grade ${gradeClass}" style="font-size:48px">${data.grade}</div>
+            <div class="qc-grade ${gradeClass}" style="font-size:48px">${escapeHtml(data.grade)}</div>
             <div>
-                <div style="font-size:24px;font-weight:700;color:var(--text-primary)">${data.score}/100</div>
-                <div style="font-size:12px;color:var(--text-muted)">${data.total_curves} curves analyzed | ${data.critical} critical | ${data.warnings} warnings</div>
+                <div style="font-size:24px;font-weight:700;color:var(--text-primary)">${Number(data.score)}/100</div>
+                <div style="font-size:12px;color:var(--text-muted)">${Number(data.total_curves)} curves analyzed | ${Number(data.critical)} critical | ${Number(data.warnings)} warnings</div>
             </div>
         </div>`;
 
@@ -2479,7 +2576,7 @@ Object.assign(BoreliaApp.prototype, {
             html += '<table class="petro-table"><tr><th>Curve</th><th>Type</th><th>Severity</th><th>Detail</th></tr>';
             data.issues.forEach(i => {
                 const sevColor = i.severity === 'critical' ? 'var(--danger)' : i.severity === 'warning' ? 'var(--warning)' : 'var(--text-muted)';
-                html += `<tr><td>${i.curve}</td><td>${i.type}</td><td style="color:${sevColor};font-weight:600">${i.severity}</td><td>${i.detail}</td></tr>`;
+                html += `<tr><td>${escapeHtml(i.curve)}</td><td>${escapeHtml(i.type)}</td><td style="color:${sevColor};font-weight:600">${escapeHtml(i.severity)}</td><td>${escapeHtml(i.detail)}</td></tr>`;
             });
             html += '</table>';
 
@@ -2487,7 +2584,7 @@ Object.assign(BoreliaApp.prototype, {
                 html += '<h4 style="color:var(--accent);margin:16px 0 10px">Recommended Fixes</h4>';
                 html += '<table class="petro-table"><tr><th>Curve</th><th>Action</th><th>Detail</th></tr>';
                 data.fixes.forEach(f => {
-                    html += `<tr><td>${f.curve}</td><td style="color:var(--accent);font-weight:600">${f.action}</td><td>${f.detail}</td></tr>`;
+                    html += `<tr><td>${escapeHtml(f.curve)}</td><td style="color:var(--accent);font-weight:600">${escapeHtml(f.action)}</td><td>${escapeHtml(f.detail)}</td></tr>`;
                 });
                 html += '</table>';
             }
@@ -2508,32 +2605,50 @@ Object.assign(BoreliaApp.prototype, {
             const m = parseFloat(document.getElementById('archM')?.value || '2');
             const n = parseFloat(document.getElementById('archN')?.value || '2');
             const rw = parseFloat(document.getElementById('archRw')?.value || '0.1');
-            const resp = await this._api(`/wells/${this.currentWell.id}/compute-sw`, {
-                method: 'POST',
-                body: JSON.stringify({ rw, a, m, n })
-            });
+            const rsh = parseFloat(document.getElementById('archRsh')?.value || '4');
+            const qv = parseFloat(document.getElementById('archQv')?.value || '0.3');
+            const rwb = parseFloat(document.getElementById('archRwb')?.value || '0.03');
+            const phi_sh = parseFloat(document.getElementById('archPhiSh')?.value || '0.3');
+            const models = ['archie', 'simandoux', 'indonesian', 'waxman_smits', 'dual_water'];
+            const responses = await Promise.all(models.map(model =>
+                this._api(`/wells/${this.currentWell.id}/compute-sw`, {
+                    method: 'POST',
+                    body: JSON.stringify({ model, rw, a, m, n, rsh, qv, rwb, phi_sh })
+                })
+            ));
             if (result) {
+                const pts = responses[0]?.depth?.length || responses[0]?.stats?.n_points || 0;
                 let html = '<h3 style="color:#58a6ff">Multi-Equation Saturation Results</h3>';
-                html += '<div style="font-size:12px;color:#8b949e;margin:6px 0">' + (resp.depth?.length || 0) + ' points</div>';
-                if (resp.equations_used) html += '<div style="margin:8px 0"><strong>Equations:</strong> ' + resp.equations_used.join(', ') + '</div>';
+                html += '<div style="font-size:12px;color:#8b949e;margin:6px 0">' + Number(pts) + ' points</div>';
+                html += '<div style="margin:8px 0"><strong>Equations:</strong> ' + models.map(x => escapeHtml(x.replace(/_/g, ' ').toUpperCase())).join(', ') + '</div>';
                 html += '<table style="width:100%;font-size:11px;border-collapse:collapse;margin-top:10px">';
                 html += '<tr style="border-bottom:1px solid #30363d"><th style="text-align:left;padding:4px">Model</th><th>Mean Sw</th><th>Median</th><th>Min</th><th>Max</th></tr>';
-                for (const [key, vals] of Object.entries(resp)) {
-                    if (key.startsWith('sw_') && Array.isArray(vals)) {
-                        const valid = vals.filter(v => v != null && !isNaN(v));
-                        if (valid.length > 0) {
-                            const sorted = [...valid].sort((a,b) => a-b);
-                            const mean = valid.reduce((s,v) => s+v, 0) / valid.length;
-                            html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + key.replace('sw_','').toUpperCase() + '</td><td style="text-align:center">' + mean.toFixed(4) + '</td><td style="text-align:center">' + sorted[Math.floor(sorted.length/2)].toFixed(4) + '</td><td style="text-align:center">' + sorted[0].toFixed(4) + '</td><td style="text-align:center">' + sorted[sorted.length-1].toFixed(4) + '</td></tr>';
-                        }
+                responses.forEach((resp, idx) => {
+                    const modelName = resp?.model || models[idx];
+                    const vals = Array.isArray(resp?.sw) ? resp.sw.filter(v => v != null && Number.isFinite(v)) : [];
+                    if (vals.length > 0) {
+                        const sorted = [...vals].sort((x, y) => x - y);
+                        const mean = resp?.stats?.sw_mean ?? (vals.reduce((s, v) => s + v, 0) / vals.length);
+                        const minV = resp?.stats?.sw_min ?? sorted[0];
+                        const maxV = resp?.stats?.sw_max ?? sorted[sorted.length - 1];
+                        const medV = sorted[Math.floor(sorted.length / 2)];
+                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(String(modelName).replace(/_/g, ' ').toUpperCase()) + '</td><td style="text-align:center">' + Number(mean).toFixed(4) + '</td><td style="text-align:center">' + Number(medV).toFixed(4) + '</td><td style="text-align:center">' + Number(minV).toFixed(4) + '</td><td style="text-align:center">' + Number(maxV).toFixed(4) + '</td></tr>';
+                    } else if (resp?.stats?.sw_mean != null) {
+                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(String(modelName).replace(/_/g, ' ').toUpperCase()) + '</td><td style="text-align:center">' + Number(resp.stats.sw_mean).toFixed(4) + '</td><td style="text-align:center">—</td><td style="text-align:center">' + Number(resp.stats.sw_min ?? 0).toFixed(4) + '</td><td style="text-align:center">' + Number(resp.stats.sw_max ?? 0).toFixed(4) + '</td></tr>';
                     }
-                }
+                });
                 html += '</table>';
-                if (resp.gas_detected !== undefined) html += '<div style="margin-top:6px;color:' + (resp.gas_detected ? '#f0883e' : '#8b949e') + '"><strong>Gas:</strong> ' + (resp.gas_detected ? '⚠️ YES' : 'No') + '</div>';
+                const qc = responses[0]?.qc;
+                if (qc) {
+                    html += '<div style="margin-top:8px;font-size:11px;color:#8b949e">PHIE mean: ' + Number(responses[0]?.stats?.phie_mean ?? 0).toFixed(3) + ' · VSH mean: ' + Number(responses[0]?.stats?.vsh_mean ?? 0).toFixed(3) + '</div>';
+                }
                 result.innerHTML = html;
             }
             GeoToast.success('Multi-equation Sw computed');
-        } catch(e) { if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + e.message + '</p>'; GeoToast.error('Sw failed: ' + e.message); }
+        } catch(e) {
+            if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + escapeHtml(String(e.message || e)) + '</p>';
+            GeoToast.error('Sw failed: ' + (e.message || e));
+        }
     }
 ,
 
@@ -2549,22 +2664,33 @@ Object.assign(BoreliaApp.prototype, {
                 let html = '<h3 style="color:#58a6ff">Multimineral Solver</h3>';
                 html += '<table style="width:100%;font-size:11px;border-collapse:collapse;margin-top:10px">';
                 html += '<tr style="border-bottom:1px solid #30363d"><th style="text-align:left;padding:4px">Mineral</th><th>Mean</th><th>Min</th><th>Max</th></tr>';
-                for (const mineral of ['quartz','calcite','dolomite','clay','porosity']) {
-                    if (resp[mineral]) {
-                        const valid = resp[mineral].filter(v => v != null && !isNaN(v));
+                const mineralMap = [
+                    ['Quartz', 'v_quartz'],
+                    ['Calcite', 'v_calcite'],
+                    ['Dolomite', 'v_dolomite'],
+                    ['Clay', 'v_clay'],
+                    ['Porosity (Φe)', 'phi_e'],
+                ];
+                for (const [label, key] of mineralMap) {
+                    const arr = resp?.[key];
+                    if (Array.isArray(arr)) {
+                        const valid = arr.filter(v => v != null && Number.isFinite(v));
                         if (valid.length > 0) {
-                            const mean = valid.reduce((s,v) => s+v, 0) / valid.length;
-                            const sorted = [...valid].sort((a,b) => a-b);
-                            html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + mineral + '</td><td style="text-align:center">' + (mean*100).toFixed(1) + '%</td><td style="text-align:center">' + (sorted[0]*100).toFixed(1) + '%</td><td style="text-align:center">' + (sorted[sorted.length-1]*100).toFixed(1) + '%</td></tr>';
+                            const mean = valid.reduce((s, v) => s + v, 0) / valid.length;
+                            const [lo, hi] = arrayMinMax(valid);
+                            html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(label) + '</td><td style="text-align:center">' + (mean * 100).toFixed(1) + '%</td><td style="text-align:center">' + (lo * 100).toFixed(1) + '%</td><td style="text-align:center">' + (hi * 100).toFixed(1) + '%</td></tr>';
                         }
                     }
                 }
                 html += '</table>';
-                if (resp.rms_error !== undefined) html += '<div style="margin-top:8px"><strong>RMS Error:</strong> ' + resp.rms_error.toFixed(6) + '</div>';
+                if (resp?.depth?.length) html += '<div style="margin-top:8px;font-size:11px;color:#8b949e">Samples: ' + Number(resp.depth.length) + '</div>';
                 result.innerHTML = html;
             }
             GeoToast.success('Multimineral complete');
-        } catch(e) { if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + e.message + '</p>'; GeoToast.error('Multimineral failed: ' + e.message); }
+        } catch(e) {
+            if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + escapeHtml(String(e.message || e)) + '</p>';
+            GeoToast.error('Multimineral failed: ' + (e.message || e));
+        }
     }
 ,
 
@@ -2573,28 +2699,41 @@ Object.assign(BoreliaApp.prototype, {
         const result = document.getElementById('petroResults');
         if (result) result.innerHTML = '<p style="color:#58a6ff">⏳ Computing multi-model permeability...</p>';
         try {
-            const rw = parseFloat(document.getElementById('archRw')?.value || '0.1');
             const resp = await this._api(`/wells/${this.currentWell.id}/permeability-multi`, {
-                method: 'POST', body: JSON.stringify({ rw })
+                method: 'POST', body: JSON.stringify({})
             });
             if (result) {
                 let html = '<h3 style="color:#58a6ff">Multi-Model Permeability</h3>';
                 html += '<table style="width:100%;font-size:11px;border-collapse:collapse;margin-top:10px">';
                 html += '<tr style="border-bottom:1px solid #30363d"><th style="text-align:left;padding:4px">Model</th><th>Mean (mD)</th><th>Median</th><th>Min</th><th>Max</th></tr>';
-                for (const [model, vals] of Object.entries(resp)) {
-                    if (model === 'depth' || model === 'swirr' || !Array.isArray(vals)) continue;
-                    const valid = vals.filter(v => v != null && !isNaN(v) && v > 0);
-                    if (valid.length > 0) {
-                        const sorted = [...valid].sort((a,b) => a-b);
-                        const mean = valid.reduce((s,v) => s+v, 0) / valid.length;
-                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + model.toUpperCase() + '</td><td style="text-align:center">' + mean.toFixed(2) + '</td><td style="text-align:center">' + sorted[Math.floor(sorted.length/2)].toFixed(2) + '</td><td style="text-align:center">' + sorted[0].toFixed(4) + '</td><td style="text-align:center">' + sorted[sorted.length-1].toFixed(1) + '</td></tr>';
+                const modelRows = [
+                    ['Coates', 'coates', 'k_coates'],
+                    ['Timur', 'timur', 'k_timur'],
+                    ['FZI', 'fzi', 'k_fzi'],
+                    ['SDR (NMR)', 'sdr', 'k_sdr'],
+                ];
+                for (const [label, statKey, arrKey] of modelRows) {
+                    const vals = Array.isArray(resp?.[arrKey]) ? resp[arrKey].filter(v => v != null && Number.isFinite(v) && v > 0) : [];
+                    if (vals.length > 0) {
+                        const sorted = [...vals].sort((a, b) => a - b);
+                        const stat = resp?.stats?.[statKey];
+                        const mean = stat?.mean ?? (vals.reduce((s, v) => s + v, 0) / vals.length);
+                        const med = stat?.median ?? sorted[Math.floor(sorted.length / 2)];
+                        const minV = stat?.min ?? sorted[0];
+                        const maxV = stat?.max ?? sorted[sorted.length - 1];
+                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(label) + '</td><td style="text-align:center">' + Number(mean).toFixed(2) + '</td><td style="text-align:center">' + Number(med).toFixed(2) + '</td><td style="text-align:center">' + Number(minV).toFixed(4) + '</td><td style="text-align:center">' + Number(maxV).toFixed(1) + '</td></tr>';
+                    } else if (statKey === 'sdr' && !resp?.sdr_available) {
+                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(label) + '</td><td colspan="4" style="text-align:center;color:#8b949e">N/A (requires NMR T2GM)</td></tr>';
                     }
                 }
                 html += '</table>';
                 result.innerHTML = html;
             }
             GeoToast.success('Multi-permeability computed');
-        } catch(e) { if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + e.message + '</p>'; GeoToast.error('Multi-perm failed: ' + e.message); }
+        } catch(e) {
+            if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + escapeHtml(String(e.message || e)) + '</p>';
+            GeoToast.error('Multi-perm failed: ' + (e.message || e));
+        }
     }
 ,
 
@@ -2608,23 +2747,35 @@ Object.assign(BoreliaApp.prototype, {
             });
             if (result) {
                 let html = '<h3 style="color:#58a6ff">VClay QC (5 Methods)</h3>';
+                if (resp?.params) {
+                    html += '<div style="font-size:11px;color:#8b949e;margin:4px 0">GR Clean: ' + escapeHtml(resp.params.gr_clean) + ' | GR Shale: ' + escapeHtml(resp.params.gr_shale) + '</div>';
+                }
                 html += '<table style="width:100%;font-size:11px;border-collapse:collapse;margin-top:10px">';
                 html += '<tr style="border-bottom:1px solid #30363d"><th style="text-align:left;padding:4px">Method</th><th>Mean</th><th>Median</th><th>Std</th></tr>';
-                for (const [method, vals] of Object.entries(resp)) {
-                    if (method === 'depth' || !Array.isArray(vals)) continue;
-                    const valid = vals.filter(v => v != null && !isNaN(v));
-                    if (valid.length > 0) {
-                        const mean = valid.reduce((s,v) => s+v, 0) / valid.length;
-                        const sorted = [...valid].sort((a,b) => a-b);
-                        const variance = valid.reduce((s,v) => s + (v-mean)**2, 0) / valid.length;
-                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + method.replace('vcl_','').toUpperCase() + '</td><td style="text-align:center">' + mean.toFixed(4) + '</td><td style="text-align:center">' + sorted[Math.floor(sorted.length/2)].toFixed(4) + '</td><td style="text-align:center">' + Math.sqrt(variance).toFixed(4) + '</td></tr>';
+                const methods = [
+                    ['Linear IGR', 'igr'],
+                    ['Larionov (Tertiary)', 'larionov_tertiary'],
+                    ['Larionov (Older)', 'larionov_old'],
+                    ['Steiber', 'steiber'],
+                    ['Clavier', 'clavier'],
+                ];
+                for (const [label, key] of methods) {
+                    const vals = Array.isArray(resp?.[key]) ? resp[key].filter(v => v != null && Number.isFinite(v)) : [];
+                    if (vals.length > 0) {
+                        const mean = resp?.[`${key}_mean`] ?? (vals.reduce((s, v) => s + v, 0) / vals.length);
+                        const sorted = [...vals].sort((a, b) => a - b);
+                        const variance = vals.reduce((s, v) => s + (v - mean) ** 2, 0) / vals.length;
+                        html += '<tr style="border-bottom:1px solid #21262d"><td style="padding:4px">' + escapeHtml(label) + '</td><td style="text-align:center">' + Number(mean).toFixed(4) + '</td><td style="text-align:center">' + sorted[Math.floor(sorted.length / 2)].toFixed(4) + '</td><td style="text-align:center">' + Math.sqrt(variance).toFixed(4) + '</td></tr>';
                     }
                 }
                 html += '</table>';
                 result.innerHTML = html;
             }
             GeoToast.success('VClay QC complete');
-        } catch(e) { if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + e.message + '</p>'; GeoToast.error('VClay QC failed: ' + e.message); }
+        } catch(e) {
+            if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + escapeHtml(String(e.message || e)) + '</p>';
+            GeoToast.error('VClay QC failed: ' + (e.message || e));
+        }
     }
 ,
 
@@ -2632,14 +2783,7 @@ Object.assign(BoreliaApp.prototype, {
         if (!this.currentWell?.id) return GeoToast.warn('Load a well first.');
         try {
             const blob = await this._apiBlob(`/wells/${this.currentWell.id}/report/rock-source.pdf`);
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = `${this.currentWell.name || 'well'}_rock_source_report.pdf`;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            URL.revokeObjectURL(url);
+            downloadBlob(blob, `${this.currentWell.name || 'well'}_rock_source_report.pdf`);
             GeoToast.success('Rock/source report downloaded');
         } catch (e) {
             GeoToast.error('Report failed: ' + e.message);
@@ -2706,7 +2850,10 @@ Object.assign(BoreliaApp.prototype, {
                 result.innerHTML = html;
             }
             GeoToast.success('Dual-Water complete');
-        } catch(e) { if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + e.message + '</p>'; GeoToast.error('Dual-Water failed: ' + e.message); }
+        } catch(e) {
+            if (result) result.innerHTML = '<p style="color:#f85149">Error: ' + escapeHtml(String(e.message || e)) + '</p>';
+            GeoToast.error('Dual-Water failed: ' + (e.message || e));
+        }
     }
 ,
 

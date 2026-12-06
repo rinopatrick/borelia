@@ -19,8 +19,8 @@ class UnitNormalizationPanel {
             <h3 style="margin:0 0 12px;color:#e6edf9;font-size:16px">Unit Normalization</h3>
             <div style="display:flex;gap:8px;margin-bottom:16px">
                 <button id="unitLoadBtn" style="padding:6px 16px;border-radius:4px;border:1px solid #30363d;background:transparent;color:#e6edf9;cursor:pointer;font-size:13px">📊 Load Unit Map</button>
-                <button id="unitNormalizeBtn" class="btn-primary" style="padding:6px 16px;border-radius:4px;border:none;cursor:pointer;background:#238636;color:white;font-size:13px;display:none">⚙️ Normalize Units</button>
-                <button id="unitAliasBtn" style="padding:6px 16px;border-radius:4px;border:1px solid #30363d;background:transparent;color:#d29922;cursor:pointer;font-size:13px;display:none">🔗 Resolve Aliases</button>
+                <button id="unitNormalizeBtn" data-role-required="interpreter,admin" class="btn-primary" style="padding:6px 16px;border-radius:4px;border:none;cursor:pointer;background:#238636;color:white;font-size:13px;display:none">⚙️ Normalize Units</button>
+                <button id="unitAliasBtn" data-role-required="interpreter,admin" style="padding:6px 16px;border-radius:4px;border:1px solid #30363d;background:transparent;color:#d29922;cursor:pointer;font-size:13px;display:none">🔗 Resolve Aliases</button>
             </div>
             <div id="unitTable" style="overflow-x:auto"></div>
             <div id="unitAliasResult" style="margin-top:12px"></div>
@@ -29,6 +29,7 @@ class UnitNormalizationPanel {
         document.getElementById('unitLoadBtn').onclick = () => this._loadUnitMap();
         document.getElementById('unitNormalizeBtn').onclick = () => this._normalizeUnits();
         document.getElementById('unitAliasBtn').onclick = () => this._resolveAliases();
+        window.app?._applyRoleGates?.();
     }
 
     async _loadUnitMap() {
@@ -70,7 +71,7 @@ class UnitNormalizationPanel {
         for (const c of curves) {
             const color = categoryColors[c.category] || categoryColors.unknown;
             const convStr = (c.possible_conversions || []).map(
-                cv => `→ ${cv.to_unit} (×${cv.factor})`
+                cv => `→ ${window.escapeHtml(cv.to_unit)} (×${window.escapeHtml(cv.factor)})`
             ).join(', ') || '—';
             const aliasBadge = c.canonical !== c.mnemonic
                 ? `<span style="background:#d2992230;color:#d29922;padding:1px 5px;border-radius:3px;font-size:10px;margin-left:4px">alias</span>`
@@ -89,24 +90,32 @@ class UnitNormalizationPanel {
 
     async _normalizeUnits() {
         try {
-            const resp = await fetch(`${this.apiBase}/wells/${this.wellId}/normalize-units`, {
+            const resp = await window.boreliaFetch(`${this.apiBase}/wells/${this.wellId}/normalize-units`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...window.boreliaAuthHeaders() },
-                body: JSON.stringify({ target: 'field' }),
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ target: 'field', apply: true }),
             });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const result = await resp.json();
-            if (window.GeoToast) GeoToast.info(`Unit analysis complete — ${result.conversions?.length || 0} conversion(s) available`);
+            if (window.GeoToast) GeoToast.info(`Unit normalization complete — ${result.conversions?.length || 0} conversion(s) processed`);
             // Show conversion details
             if (result.conversions?.length) {
                 const el = document.getElementById('unitTable');
                 let note = '<div style="margin-top:12px;padding:10px;background:#161b22;border:1px solid #30363d;border-radius:6px;font-size:12px">';
-                note += '<strong style="color:#d29922">Available Conversions:</strong><br>';
+                note += '<strong style="color:#d29922">Conversions:</strong><br>';
                 for (const cv of result.conversions) {
-                    note += `<div style="margin-top:4px">${window.escapeHtml(cv.mnemonic)}: ${window.escapeHtml(cv.from_unit)} → ${window.escapeHtml(cv.to_unit)} (factor: ${window.escapeHtml(cv.factor)}) — ${window.escapeHtml(cv.action)}</div>`;
+                    if (cv.from_unit != null || cv.to_unit != null) {
+                        const factorStr = cv.factor != null ? ` (factor: ${cv.factor})` : '';
+                        note += `<div style="margin-top:4px">${window.escapeHtml(cv.mnemonic)}: ${window.escapeHtml(cv.from_unit || '—')} → ${window.escapeHtml(cv.to_unit || '—')}${window.escapeHtml(factorStr)} — ${window.escapeHtml(cv.action || '')}</div>`;
+                    } else {
+                        note += `<div style="margin-top:4px">${window.escapeHtml(cv.mnemonic)}: detected=${window.escapeHtml(cv.detected_unit || '—')} — ${window.escapeHtml(cv.action || '')}</div>`;
+                    }
                 }
                 note += '</div>';
-                el.innerHTML += note;
+                if (el) el.innerHTML += note;
+            }
+            if (window.app?.currentLogRun && result.conversions?.some(c => c.action !== 'skipped')) {
+                await window.app._loadCurveData?.();
             }
         } catch (e) {
             if (window.GeoToast) GeoToast.error('Normalization failed: ' + e.message);
@@ -115,9 +124,9 @@ class UnitNormalizationPanel {
 
     async _resolveAliases() {
         try {
-            const resp = await fetch(`${this.apiBase}/wells/${this.wellId}/resolve-aliases`, {
+            const resp = await window.boreliaFetch(`${this.apiBase}/wells/${this.wellId}/resolve-aliases`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...window.boreliaAuthHeaders() },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ auto: true }),
             });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -130,7 +139,7 @@ class UnitNormalizationPanel {
                 let html = `<div style="padding:10px;background:#161b22;border:1px solid #d29922;border-radius:6px;font-size:12px">
                     <strong style="color:#d29922">Resolved ${aliases.length} alias(es):</strong>`;
                 for (const a of aliases) {
-                    html += `<div style="margin-top:3px">${a.original} → <strong>${a.canonical}</strong></div>`;
+                    html += `<div style="margin-top:3px">${window.escapeHtml(a.original)} → <strong>${window.escapeHtml(a.canonical)}</strong></div>`;
                 }
                 html += '</div>';
                 el.innerHTML = html;

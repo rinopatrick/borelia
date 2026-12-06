@@ -3,12 +3,13 @@
  */
 Object.assign(BoreliaApp.prototype, {
     async renderWellMap() {
-        const projectId = this.currentWell?.project_id || this.projects?.[0]?.id;
+        const projectId = this.getActiveProjectId ? this.getActiveProjectId() : (this.currentWell?.project_id || this.projects?.[0]?.id);
         if (!projectId) {
             GeoToast.warn('Select a project first.');
             return;
         }
         const canvas = document.getElementById('mapCanvas');
+        this._bindMapResizeObserver(canvas);
         try {
             const map = await this._api(`/projects/${projectId}/map`);
             this._projectMap = map;
@@ -17,9 +18,9 @@ Object.assign(BoreliaApp.prototype, {
         } catch (e) {
             GeoToast.error('Map failed: ' + e.message);
             if (canvas) {
-                const ctx = canvas.getContext('2d');
+                const { ctx, width, height } = this._sizeMapCanvas(canvas);
                 ctx.fillStyle = '#0d1117';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillRect(0, 0, width, height);
                 ctx.fillStyle = '#8b949e';
                 ctx.font = '13px sans-serif';
                 ctx.fillText('Map could not be loaded', 18, 30);
@@ -27,21 +28,47 @@ Object.assign(BoreliaApp.prototype, {
         }
     },
 
+    _bindMapResizeObserver(canvas) {
+        const host = canvas?.parentElement;
+        if (!host || host._mapRoBound || !window.ResizeObserver) return;
+        host._mapRoBound = true;
+        new ResizeObserver(() => {
+            if (document.getElementById('mapPanel')?.style.display === 'none') return;
+            if (this._projectMap) this._drawProjectMap();
+        }).observe(host);
+    },
+
+    _sizeMapCanvas(canvas) {
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.parentElement?.getBoundingClientRect();
+        const width = Math.max(320, Math.floor(rect?.width || canvas.clientWidth || 800));
+        const height = Math.max(280, Math.floor(rect?.height || canvas.clientHeight || 420));
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        canvas.style.width = `${width}px`;
+        canvas.style.height = `${height}px`;
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { ctx, width, height };
+    },
+
     _populateMapLines(lines) {
         const select = document.getElementById('mapLineSelect');
         if (!select) return;
+        const prev = select.value;
         select.innerHTML = lines.map(line =>
-            `<option value="${line.id}">${escapeHtml(line.name || `Line ${line.id}`)}</option>`
+            `<option value="${Number(line.id)}">${escapeHtml(line.name || `Line ${line.id}`)}</option>`
         ).join('');
+        if (prev && lines.some(line => String(line.id) === String(prev))) {
+            select.value = prev;
+        }
     },
 
     _drawProjectMap() {
         const canvas = document.getElementById('mapCanvas');
         const map = this._projectMap;
         if (!canvas || !map) return;
-        const ctx = canvas.getContext('2d');
-        const width = canvas.width;
-        const height = canvas.height;
+        const { ctx, width, height } = this._sizeMapCanvas(canvas);
         ctx.fillStyle = '#0d1117';
         ctx.fillRect(0, 0, width, height);
         const mode = document.getElementById('mapMode')?.value || 'wells';
@@ -60,13 +87,13 @@ Object.assign(BoreliaApp.prototype, {
             this._mapMessage(ctx, 'No wells have latitude/longitude. Add coordinates or use Seismic map.');
             return;
         }
-        const pad = { left: 54, right: 20, top: 24, bottom: 38 };
+        const pad = { left: 60, right: 20, top: 24, bottom: 38 };
         const plotW = width - pad.left - pad.right;
         const plotH = height - pad.top - pad.bottom;
-        const minLon = Math.min(...wells.map(well => well.longitude));
-        const maxLon = Math.max(...wells.map(well => well.longitude));
-        const minLat = Math.min(...wells.map(well => well.latitude));
-        const maxLat = Math.max(...wells.map(well => well.latitude));
+        let [minLon, maxLon] = arrayMinMax(wells.map(well => well.longitude));
+        let [minLat, maxLat] = arrayMinMax(wells.map(well => well.latitude));
+        if (maxLon === minLon) { minLon -= 0.01; maxLon += 0.01; }
+        if (maxLat === minLat) { minLat -= 0.01; maxLat += 0.01; }
         const x = value => pad.left + ((value - minLon) / Math.max(1e-9, maxLon - minLon)) * plotW;
         const y = value => pad.top + (1 - (value - minLat) / Math.max(1e-9, maxLat - minLat)) * plotH;
         this._drawMapFrame(ctx, width, height, pad, 'longitude', 'latitude', minLon, maxLon, minLat, maxLat);
@@ -109,11 +136,11 @@ Object.assign(BoreliaApp.prototype, {
             if (Number.isFinite(surface.inline_center)) inlineValues.push(surface.inline_center);
             if (Number.isFinite(surface.crossline_center)) crosslineValues.push(surface.crossline_center);
         }
-        const minInline = Math.min(...inlineValues);
-        const maxInline = Math.max(...inlineValues);
-        const minCrossline = Math.min(...crosslineValues);
-        const maxCrossline = Math.max(...crosslineValues);
-        const pad = { left: 54, right: 20, top: 24, bottom: 38 };
+        let [minInline, maxInline] = inlineValues.length ? arrayMinMax(inlineValues) : [0, 1];
+        let [minCrossline, maxCrossline] = crosslineValues.length ? arrayMinMax(crosslineValues) : [0, 1];
+        if (maxInline === minInline) { minInline -= 1; maxInline += 1; }
+        if (maxCrossline === minCrossline) { minCrossline -= 1; maxCrossline += 1; }
+        const pad = { left: 60, right: 20, top: 24, bottom: 38 };
         const plotW = width - pad.left - pad.right;
         const plotH = height - pad.top - pad.bottom;
         const x = value => pad.left + ((value - minCrossline) / Math.max(1e-9, maxCrossline - minCrossline)) * plotW;
@@ -201,11 +228,16 @@ Object.assign(BoreliaApp.prototype, {
         ctx.strokeRect(pad.left, pad.top, plotW, plotH);
         ctx.fillStyle = '#8b949e';
         ctx.font = '11px sans-serif';
+        const spanX = maxX - minX;
+        const spanY = maxY - minY;
+        const fmt = (val, span) => Math.abs(span) < 5 ? val.toFixed(3) : (Math.abs(span) < 50 ? val.toFixed(1) : String(Math.round(val)));
         for (let index = 0; index <= 4; index += 1) {
             const gx = pad.left + (index / 4) * plotW;
             const gy = pad.top + (index / 4) * plotH;
-            ctx.fillText(String(Math.round(minX + (index / 4) * (maxX - minX))), gx - 10, height - 10);
-            ctx.fillText(String(Math.round(minY + (index / 4) * (maxY - minY))), 4, gy + 4);
+            const valX = minX + (index / 4) * spanX;
+            const valY = maxY - (index / 4) * spanY;
+            ctx.fillText(fmt(valX, spanX), gx - 10, height - 10);
+            ctx.fillText(fmt(valY, spanY), 4, gy + 4);
         }
         ctx.fillText(xLabel, width - 72, height - 10);
         ctx.save();
@@ -225,8 +257,8 @@ Object.assign(BoreliaApp.prototype, {
         const canvas = document.getElementById('mapCanvas');
         if (!canvas || !this._mapHits?.length) return;
         const rect = canvas.getBoundingClientRect();
-        const x = (event.clientX - rect.left) * (canvas.width / rect.width);
-        const y = (event.clientY - rect.top) * (canvas.height / rect.height);
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
         let best = null;
         let bestDistance = 14;
         for (const hit of this._mapHits) {

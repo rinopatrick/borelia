@@ -98,11 +98,14 @@
             </details>
         </nav>
         <div class="topbar-actions">
-            <select id="activeRoleSelect" class="depth-select" style="min-width:120px" data-action="app.setActiveRole" data-args-value="true" title="Active API role">
+            <select id="activeRoleSelect" class="depth-select" style="min-width:120px" data-action="app.setActiveRole" data-on="change" data-args-value="true" title="Active API role" aria-label="Active API role">
                 <option value="viewer">viewer</option>
                 <option value="interpreter">interpreter</option>
                 <option value="admin">admin</option>
             </select>
+            <span id="authStatusBadge" class="toolbar-hint" style="display:none;font-size:11px"></span>
+            <button type="button" id="topbarAuthBtn" class="btn-sm" data-action="app.loginWithToken" title="Sign in with user token">Sign In</button>
+            <button type="button" id="topbarLogoutBtn" class="btn-sm" data-action="app.logout" style="display:none" title="Sign out and revoke tokens">Sign Out</button>
             <div id="collabStatus" style="display:flex;align-items:center;gap:6px;margin-right:8px" title="Collaboration status">
                 <span id="collabStatusDot" style="width:8px;height:8px;border-radius:50%;background:#f85149"></span>
                 <span id="collabPeerList" style="font-size:11px;color:#8b949e"></span>
@@ -116,32 +119,32 @@
             <button class="btn-action" data-action="app.openBulkImportWizard">
                 <i data-lucide="files"></i> Bulk Import
             </button>
-            <button class="btn-action" id="btnExportPNG" title="Export PNG">
+            <button class="btn-action" id="btnExportPNG" title="Export PNG" aria-label="Export PNG">
                 <i data-lucide="image"></i>
             </button>
-            <button class="btn-sm" data-action="app.toggleTheme" title="Toggle Dark/Light Theme">🌓</button>
+            <button class="btn-sm" id="btnThemeToggle" data-action="app.toggleTheme" title="Toggle Dark/Light Theme" aria-label="Toggle Dark/Light Theme" aria-pressed="false">🌓</button>
             <button class="btn-sm" data-action="app.saveSession" title="Save Session (Template lock & settings snapshot)" aria-label="Save Session">💾</button>
             <button class="btn-sm" data-action="app.loadSession" title="Load Session (Correlation/settings preset)" aria-label="Load Session">📂</button>
             <button class="btn-sm" data-action="app.batchExportAll" title="Package Export (Batch export all wells)" aria-label="Package Export">📦</button>
             <button class="btn-sm" data-action="app._exportSVG" title="Report/Plot Export (SVG)" aria-label="Report/Plot Export">📊</button>
-            <button class="btn-action" id="btnExportLAS" title="Export LAS">
+            <button class="btn-action" id="btnExportLAS" title="Export LAS" aria-label="Export LAS">
                 <i data-lucide="download"></i>
             </button>
-            <button class="btn-action" id="btnHelp" title="Keyboard shortcuts (? key)">❓</button>
+            <button class="btn-action" id="btnHelp" title="Keyboard shortcuts (? key)" aria-label="Keyboard shortcuts">❓</button>
         </div>
     </header>
 
     <!-- Hamburger (mobile) -->
-    <button class="hamburger" data-action="toggleSidebar" style="display:none;position:fixed;top:10px;left:10px;z-index:950;background:#1c2128;border:1px solid #30363d;color:#c9d1d9;padding:8px 12px;border-radius:6px;cursor:pointer;font-size:18px">
+    <button type="button" class="hamburger" data-action="toggleSidebar" aria-label="Toggle well sidebar" aria-expanded="false">
         <i data-lucide="menu"></i>
     </button>
-    <div class="sidebar-overlay" data-action="toggleSidebar" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:899"></div>
+    <div class="sidebar-overlay" data-action="toggleSidebar"></div>
 
     <!-- Sidebar -->
     <aside class="sidebar">
         <div class="sidebar-header">
             <h2>WELLS</h2>
-            <button class="btn-icon" data-action="app.createProject" title="New Project">
+            <button class="btn-icon" data-action="app.createProject" title="New Project" aria-label="New Project">
                 <i data-lucide="folder-plus"></i>
             </button>
         </div>
@@ -282,7 +285,7 @@
                     </div>
                     <div class="toolbar-group">
                         <label>Units</label>
-                        <select id="unitToggle" class="depth-select" data-action="app._onUnitChange" style="min-width:90px">
+                        <select id="unitToggle" class="depth-select" data-action="app._onUnitChange" data-on="change" style="min-width:90px">
                             <option value="native">Native</option>
                             <option value="metric">Metric</option>
                             <option value="imperial">Imperial</option>
@@ -325,7 +328,7 @@
                 <div class="toolbar-group"><label>Run B Color</label><input id="overlayColor" type="color" value="#ff3b30" style="height:34px"></div>
                 <div class="toolbar-group"><label>Opacity</label><input id="overlayOpacity" type="range" min="5" max="100" step="5" value="50"><span id="overlayOpacityLabel" class="toolbar-hint">50%</span></div>
                 <div class="toolbar-group"><label><input id="overlayShowDiff" type="checkbox"> Show Difference</label></div>
-                <div class="toolbar-group"><button class="btn-sm" data-action="app.runLogRunDiff"><i data-lucide="git-compare"></i> Run Diff</button></div>
+                <div class="toolbar-group"><button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runLogRunDiff"><i data-lucide="git-compare"></i> Run Diff</button></div>
                 <div class="toolbar-group"><button class="btn-sm" id="overlayClearBtn"><i data-lucide="x"></i> Clear</button></div>
                 <div id="overlayLegend" class="toolbar-hint" style="min-width:220px"></div>
             </div>
@@ -364,7 +367,7 @@
             <div class="panel-toolbar">
                 <div class="toolbar-group">
                     <label>X-Axis</label>
-                    <select id="cpCurveX" class="depth-select" data-action="app._renderCrossPlot">
+                    <select id="cpCurveX" class="depth-select" data-action="app._renderCrossPlot" data-on="change">
                         <option value="RHOB">RHOB</option>
                         <option value="NPHI">NPHI</option>
                         <option value="DT">DT</option>
@@ -376,7 +379,7 @@
                 </div>
                 <div class="toolbar-group">
                     <label>Y-Axis</label>
-                    <select id="cpCurveY" class="depth-select" data-action="app._renderCrossPlot">
+                    <select id="cpCurveY" class="depth-select" data-action="app._renderCrossPlot" data-on="change">
                         <option value="NPHI" selected>NPHI</option>
                         <option value="RHOB">RHOB</option>
                         <option value="DT">DT</option>
@@ -387,12 +390,12 @@
                 </div>
                 <div class="toolbar-group">
                     <label style="display:flex;align-items:center;gap:4px">
-                        <input type="checkbox" id="cpSlbOverlay" data-action="app._renderCrossPlot"> Schlumberger N-D
+                        <input type="checkbox" id="cpSlbOverlay" data-action="app._renderCrossPlot" data-on="change"> Schlumberger N-D
                     </label>
                 </div>
                 <div class="toolbar-group">
                     <label style="display:flex;align-items:center;gap:4px">
-                        <input type="checkbox" id="cpGridLines" checked data-action="app._renderCrossPlot"> Grid
+                        <input type="checkbox" id="cpGridLines" checked data-action="app._renderCrossPlot" data-on="change"> Grid
                     </label>
                 </div>
             </div>
@@ -427,14 +430,12 @@
                 <div class="petro-form">
                     <h3>Saturation Model</h3>
                     <div class="form-row"><label>Model</label>
-                        <select id="satModel" data-action="app._onSatModelChange" style="background:#161b22;color:#c9d1d9;border:1px solid #30363d;padding:6px 8px;border-radius:6px;width:100%">
+                        <select id="satModel" data-action="app._onSatModelChange" data-on="change" style="background:#161b22;color:#c9d1d9;border:1px solid #30363d;padding:6px 8px;border-radius:6px;width:100%">
                             <option value="archie" selected>Archie (1942)</option>
                             <option value="simandoux">Simandoux (1963)</option>
                             <option value="indonesian">Indonesian (1971)</option>
-                            <option value="waxman-smits">Waxman-Smits (1968)</option>
-                            <option value="dual-water">Dual-Water (1977)</option>
-                            <option value="waxman_smits">Waxman-Smits</option>
-                            <option value="dual_water">Dual-Water</option>
+                            <option value="waxman_smits">Waxman-Smits (1968)</option>
+                            <option value="dual_water">Dual-Water (1977)</option>
                         </select>
                     </div>
                     <h3 style="margin-top:10px">Parameters</h3>
@@ -443,6 +444,9 @@
                     <div class="form-row"><label>n (saturation exp)</label><input type="number" id="archN" value="2" step="0.1"></div>
                     <div class="form-row"><label>Rw (ohm·m)</label><input type="number" id="archRw" value="0.1" step="0.01"></div>
                     <div class="form-row"><label>Rsh (ohm·m)</label><input type="number" id="archRsh" value="4" step="0.1"></div>
+                    <div class="form-row"><label>Qv (meq/mL)</label><input type="number" id="archQv" value="0.3" step="0.05" min="0"></div>
+                    <div class="form-row"><label>Rwb (ohm·m)</label><input type="number" id="archRwb" value="0.03" step="0.01" min="0.001"></div>
+                    <div class="form-row"><label>Phi_sh (v/v)</label><input type="number" id="archPhiSh" value="0.30" step="0.02" min="0.01" max="0.6"></div>
                     <h3 style="margin-top:10px">Source Rock / TOC</h3>
                     <div class="form-row"><label>Method</label>
                         <select id="sourceRockMethod" style="background:#161b22;color:#c9d1d9;border:1px solid #30363d;padding:6px 8px;border-radius:6px;width:100%">
@@ -466,17 +470,17 @@
                     <div id="templateLockStatus" style="font-size:12px;color:#8b949e;margin:6px 0 8px 0">Template lock: checking...</div>
                     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
                         <button class="btn-primary" data-action="app._renderPetrophysics"><i data-lucide="play"></i> Calculate</button>
-                        <button class="btn-sm" data-action="app.computeSwMultiEquation"><i data-lucide="flask-conical"></i> Compute Sw (API)</button>
-                        <button class="btn-sm" data-action="app.runDualWater"><i data-lucide="droplets"></i> Dual-Water</button>
-                        <button class="btn-sm" data-action="app.runMultimineral"><i data-lucide="mountain"></i> Multimineral</button>
-                        <button class="btn-sm" data-action="app.runPermeabilityMulti"><i data-lucide="gauge"></i> Permeability Multi</button>
-                        <button class="btn-sm" data-action="app.runVclEnhanced"><i data-lucide="layers-3"></i> Vcl Enhanced</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.computeSwMultiEquation"><i data-lucide="flask-conical"></i> Compute Sw (API)</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runDualWater"><i data-lucide="droplets"></i> Dual-Water</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runMultimineral"><i data-lucide="mountain"></i> Multimineral</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runPermeabilityMulti"><i data-lucide="gauge"></i> Permeability Multi</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runVclEnhanced"><i data-lucide="layers-3"></i> Vcl Enhanced</button>
                         <button class="btn-sm" data-action="app._renderZoneStats"><i data-lucide="bar-chart"></i> Zone Stats</button>
-                        <button class="btn-sm" data-action="app.autoZoneFromTops"><i data-lucide="layers"></i> Auto Zone from Tops</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.autoZoneFromTops"><i data-lucide="layers"></i> Auto Zone from Tops</button>
                         <button class="btn-sm" data-action="app.downloadZonationReport"><i data-lucide="file-down"></i> Full Report</button>
-                        <button class="btn-sm" data-action="app.savePetroParams"><i data-lucide="save"></i> Save Params</button>
+                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.savePetroParams"><i data-lucide="save"></i> Save Params</button>
                         <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.lockTemplateSignature" title="Role required: Interpreter or Admin"><i data-lucide="shield-check"></i> Lock Template Signature</button>
-                        <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.unlockTemplateSignature" title="Role required: Interpreter or Admin"><i data-lucide="shield-off"></i> Unlock Template Signature</button>
+                        <button class="btn-sm" data-role-required="admin" data-action="app.unlockTemplateSignature" title="Role required: Admin"><i data-lucide="shield-off"></i> Unlock Template Signature</button>
                         <button class="btn-sm" data-action="app.exportZonationReport"><i data-lucide="file-text"></i> Zonation CSV</button>
                     </div>
                 </div>
@@ -499,7 +503,7 @@
             <div class="panel-toolbar">
                 <div class="toolbar-group"><label>Reference Well</label><select id="corrWellA" class="depth-select"></select></div>
                 <div class="toolbar-group"><label>Compare Well</label><select id="corrWellB" class="depth-select"></select></div>
-                <div class="toolbar-group"><label>Curve</label><select id="corrCurve" class="depth-select" data-action="app.renderCorrelation"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select><span id="corrActiveCurve" class="toolbar-hint"></span></div>
+                <div class="toolbar-group"><label>Curve</label><select id="corrCurve" class="depth-select" data-action="app.renderCorrelation" data-on="change"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select><span id="corrActiveCurve" class="toolbar-hint"></span></div>
                 <div class="toolbar-group"><label>Depth Shift (ft)</label><input id="corrShift" class="depth-input" type="number" value="0" step="0.5"></div>
                 <div class="toolbar-group"><label>Stretch</label><input id="corrStretch" class="depth-input" type="number" value="1.000" step="0.001"></div>
                 <div class="toolbar-group"><label>Snap to tops</label><input id="corrSnapTops" type="checkbox" checked></div>
@@ -559,10 +563,10 @@
         <div id="comparisonPanel" class="panel" style="display:none">
             <div class="panel-toolbar">
                 <div class="toolbar-group"><label>Cross Section</label><span class="toolbar-hint">Structural well-to-well section with correlated tops</span></div>
-                <div class="toolbar-group"><label>Curve</label><select id="crossSectionCurve" class="depth-select" data-action="app.loadWellComparison"><option value="GR">GR</option><option value="RHOB">RHOB</option><option value="NPHI">NPHI</option><option value="RT">RT</option></select></div>
-                <div class="toolbar-group"><label>Vertical Scale</label><input id="crossSectionVScale" type="number" min="0.2" max="5" step="0.1" value="1" style="width:80px" data-action="app.loadWellComparison"></div>
-                <div class="toolbar-group"><label><input id="crossSectionShowTops" type="checkbox" checked data-action="app.loadWellComparison"> Show Tops</label></div>
-                <div class="toolbar-group"><label><input id="crossSectionShowCorr" type="checkbox" checked data-action="app.loadWellComparison"> Show Correlation</label></div>
+                <div class="toolbar-group"><label>Curve</label><select id="crossSectionCurve" class="depth-select" data-action="app.loadWellComparison" data-on="change"><option value="GR">GR</option><option value="RHOB">RHOB</option><option value="NPHI">NPHI</option><option value="RT">RT</option></select></div>
+                <div class="toolbar-group"><label>Vertical Scale</label><input id="crossSectionVScale" type="number" min="0.2" max="5" step="0.1" value="1" style="width:80px" data-action="app.loadWellComparison" data-on="change"></div>
+                <div class="toolbar-group"><label><input id="crossSectionShowTops" type="checkbox" checked data-action="app.loadWellComparison" data-on="change"> Show Tops</label></div>
+                <div class="toolbar-group"><label><input id="crossSectionShowCorr" type="checkbox" checked data-action="app.loadWellComparison" data-on="change"> Show Correlation</label></div>
                 <button class="btn-sm" data-action="app.loadWellComparison"><i data-lucide="refresh-cw"></i> Render</button>
             </div>
             <div id="comparisonContent" class="stats-container" style="position:relative;overflow:auto;flex:1">
@@ -575,8 +579,8 @@
         <div id="striplogPanel" class="panel" style="display:none">
             <div class="panel-toolbar">
                 <div class="toolbar-group"><label>Multi-well Strip Log</label><span class="toolbar-hint">Side-by-side log strips with correlation lines</span></div>
-                <div class="toolbar-group"><label>Curve</label><select id="stripCurve" class="depth-select" data-action="app.renderStripLog"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select></div>
-                <div class="toolbar-group"><label>Normalize</label><select id="stripRefFormation" class="depth-select" data-action="app.renderStripLog"><option value="">None (MD)</option></select></div>
+                <div class="toolbar-group"><label>Curve</label><select id="stripCurve" class="depth-select" data-action="app.renderStripLog" data-on="change"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select></div>
+                <div class="toolbar-group"><label>Normalize</label><select id="stripRefFormation" class="depth-select" data-action="app.renderStripLog" data-on="change"><option value="">None (MD)</option></select></div>
                 <button class="btn-sm" data-action="app.runStratNormalize"><i data-lucide="axis-3d"></i> Strat Normalize</button>
                 <button class="btn-sm" data-action="app.renderStripLog"><i data-lucide="refresh-cw"></i> Render</button>
             </div>
@@ -596,8 +600,8 @@
                         <label style="display:block;margin-bottom:4px;color:#8b949e">Curves to use:</label>
                         <div id="faciesCurveCheckboxes" style="display:flex;flex-wrap:wrap;gap:8px"></div>
                     </div>
-                    <button class="btn-primary" data-action="app.runElectrofacies"><i data-lucide="play"></i> Classify</button>
-                    <button class="btn-sm" data-action="app.runElectrofaciesAsync"><i data-lucide="timer"></i> Queue</button>
+                    <button class="btn-primary" data-role-required="interpreter,admin" data-action="app.runElectrofacies"><i data-lucide="play"></i> Classify</button>
+                    <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.runElectrofaciesAsync"><i data-lucide="timer"></i> Queue</button>
                 </div>
                 <div id="faciesResults" data-empty="true" class="petro-results">
                     <p style="color:#8b949e">Select curves and run K-means clustering to identify electrofacies.</p>
@@ -635,11 +639,11 @@
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
                     <h4><i data-lucide="move-vertical"></i> Depth Shift Tool</h4>
                     <p style="color:#8b949e;font-size:12px">Apply depth correction to selected log run</p>
-                    <div class="form-row"><label>Run</label><select id="depthShiftRun" class="depth-select" data-action="app.loadDepthShift"></select></div>
+                    <div class="form-row"><label>Run</label><select id="depthShiftRun" class="depth-select" data-action="app.loadDepthShift" data-on="change"></select></div>
                     <div class="form-row"><label>Shift (ft)</label><input type="number" id="depthShiftVal" value="0" step="0.5"></div>
                     <div class="form-row"><label>Stretch</label><input type="number" id="depthStretchVal" value="1.000" step="0.001"></div>
-                    <button class="btn-primary" data-action="app.saveDepthShift"><i data-lucide="save"></i> Apply & Save</button>
-                    <button class="btn-sm" data-action="app.editDepthControlPoints" title="Piecewise MD to corrected-depth mapping">Control Points</button>
+                    <button class="btn-primary" data-role-required="interpreter,admin" data-action="app.saveDepthShift"><i data-lucide="save"></i> Apply & Save</button>
+                    <button class="btn-sm" data-role-required="interpreter,admin" data-action="app.editDepthControlPoints" title="Piecewise MD to corrected-depth mapping">Control Points</button>
                 </div>
 
                 <!-- Rw Estimation -->
@@ -680,7 +684,7 @@
                     <div class="form-row"><label>Source Run B</label><select id="spliceRunB" class="depth-select"></select></div>
                     <div class="form-row"><label>Use B from depth</label><input type="number" id="spliceFrom" value="0" step="10"></div>
                     <div class="form-row"><label>Use B to depth</label><input type="number" id="spliceTo" value="0" step="10"></div>
-                    <button class="btn-primary" data-action="app.runSplice"><i data-lucide="scissors"></i> Splice</button>
+                    <button class="btn-primary" data-role-required="interpreter,admin" data-action="app.runSplice"><i data-lucide="scissors"></i> Splice</button>
                 </div>
 
                 <!-- Annotations -->
@@ -775,7 +779,7 @@
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
                     <h4><i data-lucide="move-vertical"></i> Auto Depth Match</h4>
                     <p style="color:#8b949e;font-size:12px">Cross-correlate two runs to compute optimal depth shift</p>
-                    <button class="btn-primary" data-action="app.runAutoDepthMatch"><i data-lucide="wand-sparkles"></i> Auto Match</button>
+                    <button class="btn-primary" data-role-required="interpreter,admin" data-action="app.runAutoDepthMatch"><i data-lucide="wand-sparkles"></i> Auto Match</button>
                 </div>
 
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
@@ -834,20 +838,19 @@
                     <div class="form-row"><label>Method</label><select id="lqcMethod" class="depth-select"><option value="linear">Linear</option><option value="simandoux">Simandoux</option></select></div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
                         <button class="btn-primary" data-action="app.runLQCShoulderBedCorrection"><i data-lucide="play"></i> Run LQC</button>
-                        <label style="display:flex;align-items:center;gap:6px;color:#c9d1d9;font-size:12px"><input type="checkbox" id="lqcToggleCorrected" data-action="app.toggleLQCCorrected" data-args-checked="true"> Show corrected curve</label>
+                        <label style="display:flex;align-items:center;gap:6px;color:#c9d1d9;font-size:12px"><input type="checkbox" id="lqcToggleCorrected" data-action="app.toggleLQCCorrected" data-on="change" data-args-checked="true"> Show corrected curve</label>
                     </div>
                     <div id="lqcSummary" style="margin-top:10px;font-size:12px;color:#8b949e">Run LQC to see summary.</div>
                     <div id="lqcIntervals" style="margin-top:10px;max-height:220px;overflow-y:auto;font-size:12px;color:#c9d1d9"></div>
-                </div>
                 </div>
 
                 <!-- Log Run Overlay -->
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
                     <h4><i data-lucide="layers"></i> Log Run Overlay</h4>
                     <p style="color:#8b949e;font-size:12px">Overlay two runs for comparison</p>
-                    <div class="form-row"><label>Curve</label><select id="overlayCurve" class="depth-select"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select></div>
-                    <div class="form-row"><label>Run A</label><select id="overlayRunA" class="depth-select"></select></div>
-                    <div class="form-row"><label>Run B</label><select id="overlayRunB" class="depth-select"></select></div>
+                    <div class="form-row"><label>Curve</label><select id="toolsOverlayCurve" class="depth-select"><option value="GR">GR</option><option value="RT">RT</option><option value="NPHI">NPHI</option><option value="RHOB">RHOB</option></select></div>
+                    <div class="form-row"><label>Run A</label><select id="toolsOverlayRunA" class="depth-select"></select></div>
+                    <div class="form-row"><label>Run B</label><select id="toolsOverlayRunB" class="depth-select"></select></div>
                     <button class="btn-primary" data-action="app.renderOverlay"><i data-lucide="eye"></i> Overlay</button>
                     <div style="margin-top:10px"><canvas id="overlayCanvas" width="600" height="400"></canvas></div>
                 </div>
@@ -1017,6 +1020,8 @@
                         <option value="archie">Archie</option>
                         <option value="simandoux">Simandoux</option>
                         <option value="indonesian">Indonesian</option>
+                        <option value="waxman_smits">Waxman-Smits</option>
+                        <option value="dual_water">Dual-Water</option>
                     </select>
                 </div>
                 <div class="form-row"><label>a (tortuosity)</label><input type="number" id="batchA" value="1" step="0.1"></div>
@@ -1044,8 +1049,8 @@
             <div class="panel-toolbar">
                 <div class="toolbar-group"><label>Project Map</label><span class="toolbar-hint">Wells, seismic ties, faults and prospects</span></div>
                 <div class="toolbar-group">
-                    <select id="mapMode"><option value="wells">Wells</option><option value="seismic">Seismic</option></select>
-                    <select id="mapLineSelect" style="min-width:180px"></select>
+                    <select id="mapMode" data-action="app._drawProjectMap" data-on="change" aria-label="Map mode"><option value="wells">Wells</option><option value="seismic">Seismic</option></select>
+                    <select id="mapLineSelect" data-action="app._drawProjectMap" data-on="change" style="min-width:180px" aria-label="Seismic line"></select>
                     <button class="btn-primary" data-action="app.renderWellMap"><i data-lucide="refresh-cw"></i> Refresh</button>
                 </div>
             </div>
@@ -1388,7 +1393,7 @@
                 </div>
                 <div class="toolbar-group">
                     <label>Freq (Hz)</label>
-                    <input type="range" id="seismicFreq" value="30" min="10" max="80" step="1" style="width:140px" data-set-text="seismicFreqVal">
+                    <input type="range" id="seismicFreq" value="30" min="10" max="80" step="1" style="width:140px" data-set-text="seismicFreqVal" data-on="input">
                     <span id="seismicFreqVal" class="toolbar-hint">30</span>
                 </div>
                 <div class="toolbar-group">
@@ -1618,7 +1623,8 @@
                 </div>
                 <div style="display:flex;gap:8px">
                     <button class="btn-sm" data-action="app.loginWithToken"><i data-lucide="key"></i> Set Token / Login</button>
-                    <button class="btn-primary" data-action="app.createUser"><i data-lucide="user-plus"></i> Add User</button>
+                    <button id="btnLogout" class="btn-sm" data-action="app.logout" style="display:none"><i data-lucide="log-out"></i> Sign Out</button>
+                    <button class="btn-primary" data-role-required="admin" data-action="app.createUser"><i data-lucide="user-plus"></i> Add User</button>
                 </div>
             </div>
             <div style="padding:20px">
@@ -1641,14 +1647,64 @@
                 <p style="color:var(--text-muted)">Loading jobs...</p>
             </div>
         </div>
+
+        <!-- Advanced QC Panel -->
+        <div id="advancedqcPanel" class="panel" style="display:none">
+            <div id="advancedQCDashboard"></div>
+        </div>
+
+        <!-- Zonation Panel -->
+        <div id="zonationPanel" class="panel" style="display:none">
+            <div id="zonationDashboard"></div>
+        </div>
+
+        <!-- Unit Normalization Panel -->
+        <div id="unitsPanel" class="panel" style="display:none">
+            <div id="unitsDashboard"></div>
+        </div>
+
+        <!-- Template Workflow Panel -->
+        <div id="templatesPanel" class="panel" style="display:none">
+            <div id="templatesDashboard"></div>
+        </div>
+
+        <!-- Report Builder Panel -->
+        <div id="reportBuilderPanel" class="panel" style="display:none">
+            <div class="panel-toolbar">
+                <div class="toolbar-group"><label>Report Builder</label><span class="toolbar-hint">Choose sections and generate a custom PDF</span></div>
+                <button class="btn-sm" data-action="app.loadReportTemplates"><i data-lucide="refresh-cw"></i> Refresh</button>
+            </div>
+            <div style="padding:12px;display:grid;grid-template-columns:minmax(280px,420px) 1fr;gap:16px">
+                <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:12px">
+                    <div style="display:grid;gap:8px">
+                        <label>Template name<input id="reportTemplateName" placeholder="e.g. Field review" style="width:100%"></label>
+                        <label>Report title<input id="reportTemplateTitle" value="Borelia Well Report" style="width:100%"></label>
+                        <div style="font-size:12px;color:#8b949e">Sections</div>
+                        <label><input type="checkbox" id="rbSectionRock" checked> Rock typing & source rock</label>
+                        <label><input type="checkbox" id="rbSectionZonation" checked> Zonation</label>
+                        <label><input type="checkbox" id="rbSectionProduction" checked> Production</label>
+                        <label><input type="checkbox" id="rbSectionQc" checked> Advanced QC</label>
+                        <label><input type="checkbox" id="rbSectionCurves" checked> Curve inventory</label>
+                        <button class="btn-primary" data-role-required="interpreter,admin" data-action="app.saveReportTemplate"><i data-lucide="save"></i> Save template</button>
+                        <button class="btn-sm" data-action="app.generateCustomReport"><i data-lucide="download"></i> Generate PDF</button>
+                        <div id="reportTemplateStatus" style="font-size:12px;color:#8b949e"></div>
+                    </div>
+                </div>
+                <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:12px">
+                    <div style="font-size:12px;color:#8b949e;margin-bottom:6px">Saved templates</div>
+                    <select id="reportTemplateSelect" data-action="app.applyReportTemplate" data-on="change" data-args-value="true" style="width:100%;min-height:32px"></select>
+                    <div id="reportTemplateList" style="font-size:12px;color:#c9d1d9;margin-top:10px"></div>
+                </div>
+            </div>
+        </div>
     </main>
 
     <!-- Modal Dialog -->
     <div id="modalOverlay" class="modal-overlay" style="display:none">
-        <div class="modal-dialog">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
             <div class="modal-header">
                 <h3 id="modalTitle">Title</h3>
-                <button class="modal-close" data-action="GeoModal.close">&times;</button>
+                <button type="button" class="modal-close" data-action="GeoModal.close" aria-label="Close dialog">&times;</button>
             </div>
             <div class="modal-body" id="modalBody"></div>
             <div class="modal-footer" id="modalFooter"></div>
@@ -1657,17 +1713,17 @@
 
     <!-- Bulk Import Wizard -->
     <div id="bulkImportModal" class="help-modal-overlay" style="display:none" data-action="app.closeBulkImportWizard" data-pass-event="true">
-        <div style="max-width:920px;width:95vw;max-height:90vh;overflow-y:auto;background:var(--bg-secondary);border-radius:12px;border:1px solid var(--border)" data-stop-propagation>
+        <div role="dialog" aria-modal="true" aria-labelledby="bulkImportTitle" style="max-width:920px;width:95vw;max-height:90vh;overflow-y:auto;background:var(--bg-secondary);border-radius:12px;border:1px solid var(--border)" data-stop-propagation>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 20px;border-bottom:1px solid var(--border)">
-                <h3 style="color:var(--accent)"><i data-lucide="files"></i> Bulk LAS Import Wizard</h3>
-                <button class="modal-close" data-action="app.closeBulkImportWizard">&times;</button>
+                <h3 id="bulkImportTitle" style="color:var(--accent)"><i data-lucide="files"></i> Bulk LAS Import Wizard</h3>
+                <button type="button" class="modal-close" data-action="app.closeBulkImportWizard" aria-label="Close dialog">&times;</button>
             </div>
             <div style="padding:16px">
                 <div id="bulkDropZone" style="border:2px dashed #30363d;border-radius:10px;padding:26px;text-align:center;color:#8b949e;cursor:pointer;background:#0d1117">
                     <p style="margin:0 0 6px 0;color:#c9d1d9">Drag & drop LAS files here</p>
                     <p style="margin:0 0 10px 0;font-size:12px">Accepts multiple <code>.las</code> files</p>
                     <input type="file" id="bulkImportFileInput" multiple accept=".las,.LAS" style="display:none">
-                    <button class="btn-primary" data-click="bulkImportFileInput"><i data-lucide="upload"></i> Select Files</button>
+                    <button type="button" class="btn-primary" data-click="bulkImportFileInput"><i data-lucide="upload"></i> Select Files</button>
                 </div>
                 <div id="bulkImportList" style="margin-top:14px"></div>
                 <div id="bulkImportSummary" style="margin-top:12px;color:#8b949e;font-size:13px"></div>
@@ -1679,7 +1735,7 @@
         <div class="help-modal shortcut-help-modal" role="dialog" aria-modal="true" aria-labelledby="shortcutHelpTitle">
             <div class="help-modal-header">
                 <h3 id="shortcutHelpTitle">Keyboard Shortcuts</h3>
-                <button class="modal-close" data-action="app.closeShortcutHelp">&times;</button>
+                <button type="button" class="modal-close" data-action="app.closeShortcutHelp" aria-label="Close dialog">&times;</button>
             </div>
             <div class="help-modal-body">
                 <div class="shortcut-group">
@@ -1736,77 +1792,25 @@
     <div id="toastContainer" class="toast-container"></div>
 
     <!-- Context Menu (hidden by default) -->
-    <div id="contextMenu" class="context-menu" style="display:none"></div>
+    <div id="contextMenu" class="context-menu" role="menu" style="display:none"></div>
 
     <!-- Command Palette (Ctrl+K) -->
     <div id="cmdPaletteOverlay" class="cmd-palette-overlay" style="display:none" data-action="app.closeCmdPalette" data-pass-event="true">
-        <div class="cmd-palette">
-            <input type="text" id="cmdPaletteInput" placeholder="Type a command..." data-action="app.filterCmdPalette" data-args-value="true">
-            <div class="cmd-palette-results" id="cmdPaletteResults"></div>
+        <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="Command palette">
+            <input type="text" id="cmdPaletteInput" placeholder="Type a command..." aria-label="Search commands" data-action="app.filterCmdPalette" data-on="input" data-args-value="true">
+            <div class="cmd-palette-results" id="cmdPaletteResults" role="listbox"></div>
         </div>
     </div>
 
     <!-- Report Preview Modal -->
     <div id="reportModal" class="help-modal-overlay" style="display:none" data-hide-self-if-target>
-        <div style="max-width:860px;width:95vw;max-height:90vh;overflow-y:auto;background:var(--bg-secondary);border-radius:12px;border:1px solid var(--border)">
+        <div role="dialog" aria-modal="true" aria-labelledby="reportModalTitle" style="max-width:860px;width:95vw;max-height:90vh;overflow-y:auto;background:var(--bg-secondary);border-radius:12px;border:1px solid var(--border)">
             <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 20px;border-bottom:1px solid var(--border)">
-                <h3 style="color:var(--accent)">Well Report</h3>
-                <button class="modal-close" data-hide="reportModal">&times;</button>
+                <h3 id="reportModalTitle" style="color:var(--accent)">Well Report</h3>
+                <button type="button" class="modal-close" data-hide="reportModal" aria-label="Close dialog">&times;</button>
             </div>
             <div id="reportContent" style="padding:20px"></div>
         </div>
-    </div>
-
-        <!-- Advanced QC Panel -->
-        <div id="advancedqcPanel" class="panel" style="display:none">
-            <div id="advancedQCDashboard"></div>
-        </div>
-
-        <!-- Zonation Panel -->
-        <div id="zonationPanel" class="panel" style="display:none">
-            <div id="zonationDashboard"></div>
-        </div>
-
-        <!-- Unit Normalization Panel -->
-        <div id="unitsPanel" class="panel" style="display:none">
-            <div id="unitsDashboard"></div>
-        </div>
-
-        <!-- Template Workflow Panel -->
-        <div id="templatesPanel" class="panel" style="display:none">
-            <div id="templatesDashboard"></div>
-        </div>
-
-        <!-- Report Builder Panel -->
-        <div id="reportBuilderPanel" class="panel" style="display:none">
-            <div class="panel-toolbar">
-                <div class="toolbar-group"><label>Report Builder</label><span class="toolbar-hint">Choose sections and generate a custom PDF</span></div>
-                <button class="btn-sm" data-action="app.loadReportTemplates"><i data-lucide="refresh-cw"></i> Refresh</button>
-            </div>
-            <div style="padding:12px;display:grid;grid-template-columns:minmax(280px,420px) 1fr;gap:16px">
-                <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:12px">
-                    <div style="display:grid;gap:8px">
-                        <label>Template name<input id="reportTemplateName" placeholder="e.g. Field review" style="width:100%"></label>
-                        <label>Report title<input id="reportTemplateTitle" value="Borelia Well Report" style="width:100%"></label>
-                        <div style="font-size:12px;color:#8b949e">Sections</div>
-                        <label><input type="checkbox" id="rbSectionRock" checked> Rock typing & source rock</label>
-                        <label><input type="checkbox" id="rbSectionZonation" checked> Zonation</label>
-                        <label><input type="checkbox" id="rbSectionProduction" checked> Production</label>
-                        <label><input type="checkbox" id="rbSectionQc" checked> Advanced QC</label>
-                        <label><input type="checkbox" id="rbSectionCurves" checked> Curve inventory</label>
-                        <button class="btn-primary" data-action="app.saveReportTemplate"><i data-lucide="save"></i> Save template</button>
-                        <button class="btn-sm" data-action="app.generateCustomReport"><i data-lucide="download"></i> Generate PDF</button>
-                        <div id="reportTemplateStatus" style="font-size:12px;color:#8b949e"></div>
-                    </div>
-                </div>
-                <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:12px">
-                    <div style="font-size:12px;color:#8b949e;margin-bottom:6px">Saved templates</div>
-                    <select id="reportTemplateSelect" data-action="app.applyReportTemplate" data-on="change" data-args-value="true" style="width:100%;min-height:32px"></select>
-                    <div id="reportTemplateList" style="font-size:12px;color:#c9d1d9;margin-top:10px"></div>
-                </div>
-            </div>
-        </div>
-
     </div>
 
     <!-- Status Bar -->

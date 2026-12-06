@@ -6,6 +6,13 @@ class BoreliaApp {
         this.curveConfig = {};
         this.wells = [];
         this.projects = [];
+        this.currentProjectId = null;
+        this.currentView = 'viewer';
+        this._wellLoadSeq = 0;
+        this._curveLoadSeq = 0;
+        this._wellAbortController = null;
+        this._curveAbortController = null;
+        this._proKeyboardBound = false;
         this.corrMarkers = [];
         this.corrPickMode = false;
         this.corrLastRender = null;
@@ -25,9 +32,14 @@ class BoreliaApp {
         this.maxPoints = parseInt(localStorage.getItem('borelia_max_points') || '3000', 10);
         this._searchDebounceTimer = null;
         this._jobMonitorTimer = null;
-        this.currentRole = (localStorage.getItem('borelia_active_role') || 'admin').toLowerCase();
+        const rawRole = String(localStorage.getItem('borelia_active_role') || 'viewer').toLowerCase();
+        this.currentRole = ['viewer', 'interpreter', 'admin'].includes(rawRole) ? rawRole : 'viewer';
         this.authToken = localStorage.getItem('borelia_auth_token') || '';
-        this.jobIds = JSON.parse(localStorage.getItem('borelia_job_ids') || '[]');
+        this.refreshToken = localStorage.getItem('borelia_refresh_token') || '';
+        this.authUser = localStorage.getItem('borelia_auth_user') || '';
+        this._refreshPromise = null;
+        const parsedJobs = safeJsonParse(localStorage.getItem('borelia_job_ids'), []);
+        this.jobIds = Array.isArray(parsedJobs) ? parsedJobs : [];
         this.dstData = [];
         this.rftData = [];
         this.rftGradientAnalysis = null;
@@ -208,7 +220,21 @@ class BoreliaApp {
 
     async init() {
         this.renderer = new LogRenderer('logCanvas');
-        this.renderer.onViewChanged = (start, stop) => this._onViewportChanged(start, stop);
+        const savedTheme = localStorage.getItem('borelia_theme') || 'dark';
+        if (typeof this.applyTheme === 'function') this.applyTheme(savedTheme, { notify: false });
+        this.renderer.onViewChanged = (start, stop) => {
+            this._onViewportChanged(start, stop);
+            const topIn = document.getElementById('depthTop');
+            const botIn = document.getElementById('depthBottom');
+            if (topIn && Number.isFinite(start)) topIn.value = start.toFixed(1);
+            if (botIn && Number.isFinite(stop)) botIn.value = stop.toFixed(1);
+            this._updateStatusDepth(start, stop);
+            if (typeof CollabManager !== 'undefined' && Number.isFinite(start) && Number.isFinite(stop)) {
+                CollabManager.sendCursorMove((start + stop) / 2);
+            }
+        };
+        const savedPid = parseInt(localStorage.getItem('borelia_last_project') || '', 10);
+        if (Number.isFinite(savedPid)) this.currentProjectId = savedPid;
         this._bindUI();
         await this.loadCurveConfig();
         await this.loadWorkflowTemplates();
@@ -223,6 +249,7 @@ class BoreliaApp {
         }
         if (typeof lucide !== 'undefined') lucide.createIcons();
         this._restoreUIPreferences();
+        this._updateAuthUI();
         this._applyRoleGates();
         this._showFirstRunWelcome();
         this._bindContextMenu();
@@ -415,7 +442,7 @@ class BoreliaApp {
                     const result = await resp.json();
                     this._applyUploadedLASVersion(result);
                     GeoToast.success(`Uploaded ${result.filename} — ${result.curves.length} curves, ${result.num_points} points`);
-                    await this.loadWells(this.projects[0].id);
+                    await this.loadWells(this.getActiveProjectId());
                 } catch (err) {
                     GeoToast.error('Upload failed: ' + err.message);
                 } finally {
@@ -427,6 +454,8 @@ class BoreliaApp {
 
     // ─── Navigation ──────────────────────────────────────────
     switchView(view) {
+        this.currentView = view;
+        if (view !== 'jobmonitor') this._stopJobMonitorPolling();
         document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         document.querySelector(`.nav-btn[data-view="${view}"]`)?.classList.add('active');
 
@@ -502,11 +531,31 @@ class BoreliaApp {
         if (view === 'production') { this.loadProduction(); this._initProductionCSVUpload(); }
         if (view === 'facies') this._initFaciesPanel();
         if (view === 'striplog') this.renderStripLog();
-        if (view === 'probability') this.runProbabilityPlot();
-        if (view === 'moveable') this.runMoveableOil();
-        if (view === 'dipplot') this.runDipPlot();
-        if (view === 'buckles') this.runBuckles();
-        if (view === 'hingle') this.runHingle();
+        const canInterpret = ['interpreter', 'admin'].includes(String(this.currentRole || 'viewer').toLowerCase());
+        const showRoleHint = (id, label) => {
+            const el = document.getElementById(id);
+            if (el) el.innerHTML = `<p style="color:var(--text-muted)">Interpreter or Admin role required to compute ${escapeHtml(label)}.</p>`;
+        };
+        if (view === 'probability') {
+            if (canInterpret) this.runProbabilityPlot();
+            else showRoleHint('probResults', 'probability plot');
+        }
+        if (view === 'moveable') {
+            if (canInterpret) this.runMoveableOil();
+            else showRoleHint('moiResults', 'moveable oil');
+        }
+        if (view === 'dipplot') {
+            if (canInterpret) this.runDipPlot();
+            else showRoleHint('dipResults', 'dip plot');
+        }
+        if (view === 'buckles') {
+            if (canInterpret) this.runBuckles();
+            else showRoleHint('buckResults', 'Buckles plot');
+        }
+        if (view === 'hingle') {
+            if (canInterpret) this.runHingle();
+            else showRoleHint('hingleResults', 'Hingle plot');
+        }
         if (view === 'calculator') { /* user fills form */ }
         if (view === 'datatable') this.loadDataTable();
         if (view === 'topsmgmt') this._renderTopsManagement();
@@ -575,42 +624,157 @@ class BoreliaApp {
         const roleSelect = document.getElementById('activeRoleSelect');
         if (roleSelect) roleSelect.value = this.currentRole;
 
+        const savedTheme = localStorage.getItem('borelia_theme') || 'dark';
+        if (typeof this.applyTheme === 'function') this.applyTheme(savedTheme, { notify: false });
+
         const lastView = localStorage.getItem('borelia_last_view');
         if (lastView) this.switchView(lastView);
     }
 
-    _applyRoleGates() {
-        const role = String(this.currentRole || 'viewer').toLowerCase();
-        const rank = { viewer: 1, interpreter: 2, admin: 3 };
-        const roleByAction = {
-            // interpreter/admin actions
+    _getActionRoleMap() {
+        return {
+            // admin-only structural / destructive actions
+            createProject: 'admin',
+            deleteProject: 'admin',
+            addWell: 'admin',
+            deleteWell: 'admin',
+            createUser: 'admin',
+            deleteUser: 'admin',
+            rotateUserToken: 'admin',
+            unlockTemplateSignature: 'admin',
+            deleteTop: 'admin',
+            deleteFormationTop: 'admin',
+            deleteAnnotation: 'admin',
+            deleteCompletionComponent: 'admin',
+            // interpreter/admin write & compute actions
+            uploadLAS: 'interpreter,admin',
+            uploadDLIS: 'interpreter,admin',
+            uploadLIS: 'interpreter,admin',
+            openBulkImportWizard: 'interpreter,admin',
+            editCurrentWell: 'interpreter,admin',
+            addFormationTop: 'interpreter,admin',
+            editTop: 'interpreter,admin',
+            editFormationTop: 'interpreter,admin',
+            addZone: 'interpreter,admin',
+            editZone: 'interpreter,admin',
+            removeZone: 'interpreter,admin',
+            moveZoneUp: 'interpreter,admin',
+            moveZoneDown: 'interpreter,admin',
+            splitZone: 'interpreter,admin',
+            mergeZone: 'interpreter,admin',
+            undo: 'interpreter,admin',
+            redo: 'interpreter,admin',
             lockTemplateSignature: 'interpreter,admin',
-            unlockTemplateSignature: 'interpreter,admin',
             saveCorrelationSettings: 'interpreter,admin',
             savePetroParams: 'interpreter,admin',
             applyWorkflowTemplate: 'interpreter,admin',
             runAutoDepthMatch: 'interpreter,admin',
             runSplice: 'interpreter,admin',
             saveDepthShift: 'interpreter,admin',
-            // interpreter-only actions
-            runSensitivity: 'interpreter',
-            runElectrofacies: 'interpreter',
-            runElectrofaciesAsync: 'interpreter',
-            runDualWater: 'interpreter',
-            runMultimineral: 'interpreter',
-            runPermeabilityMulti: 'interpreter',
-            runVclEnhanced: 'interpreter',
-            computeSwMultiEquation: 'interpreter',
+            editDepthControlPoints: 'interpreter,admin',
+            runSensitivity: 'interpreter,admin',
+            runPetroUncertainty: 'interpreter,admin',
+            runPetroCalibration: 'interpreter,admin',
+            runElectrofacies: 'interpreter,admin',
+            runElectrofaciesAsync: 'interpreter,admin',
+            runDualWater: 'interpreter,admin',
+            runMultimineral: 'interpreter,admin',
+            runPermeabilityMulti: 'interpreter,admin',
+            runVclEnhanced: 'interpreter,admin',
+            computeSwMultiEquation: 'interpreter,admin',
+            runSourceRock: 'interpreter,admin',
+            autoZoneFromTops: 'interpreter,admin',
+            addAnnotation: 'interpreter,admin',
+            addDST: 'interpreter,admin',
+            addRFT: 'interpreter,admin',
+            addCompletionComponent: 'interpreter,admin',
+            openMnemonicRemap: 'interpreter,admin',
+            runLogRunDiff: 'interpreter,admin',
+            runCurveFilter: 'interpreter,admin',
+            runCurveOverride: 'interpreter,admin',
+            runAutoPickTops: 'interpreter,admin',
+            _saveAutoPicks: 'interpreter,admin',
+            openTrajectoryEditor: 'interpreter,admin',
+            addProductionRecord: 'interpreter,admin',
+            runCurveCalc: 'interpreter,admin',
+            importTopsCSV: 'interpreter,admin',
+            runBatchPetro: 'interpreter,admin',
+            runBatchPetroAsync: 'interpreter,admin',
+            runTornado: 'interpreter,admin',
+            runVclModels: 'interpreter,admin',
+            showCoreCalModal: 'interpreter,admin',
+            runQcAutofix: 'interpreter,admin',
+            runSeismic: 'interpreter,admin',
+            uploadSeismic: 'interpreter,admin',
+            onSeismicFileSelected: 'interpreter,admin',
+            saveSeismicHorizon: 'interpreter,admin',
+            autoTrackSeismic: 'interpreter,admin',
+            detectSeismicFaults: 'interpreter,admin',
+            linkSeismicFaults3D: 'interpreter,admin',
+            buildSeismicSurface: 'interpreter,admin',
+            saveVelocityModel: 'interpreter,admin',
+            convertSurfaceDepth: 'interpreter,admin',
+            buildCompartments: 'interpreter,admin',
+            createSeismicTie: 'interpreter,admin',
+            createProspect: 'interpreter,admin',
+            run3dMigration: 'interpreter,admin',
+            buildProspectPortfolio: 'interpreter,admin',
+            saveReportTemplate: 'interpreter,admin',
+            runStratNormalize: 'interpreter,admin',
+            runPermeabilityModels: 'interpreter,admin',
+            runLQCShoulderBedCorrection: 'interpreter,admin',
+            runProductionEconomics: 'interpreter,admin',
+            runAnomalyDetection: 'interpreter,admin',
+            runRwEstimation: 'interpreter,admin',
+            applyRecommendedRw: 'interpreter,admin',
+            revertCurveEditHistoryItem: 'interpreter,admin',
+            runWedgeModel: 'interpreter,admin',
+            runAllocation: 'interpreter,admin',
+            runProbabilityPlot: 'interpreter,admin',
+            runMoveableOil: 'interpreter,admin',
+            runDipPlot: 'interpreter,admin',
+            runBuckles: 'interpreter,admin',
+            runHingle: 'interpreter,admin',
         };
+    }
 
-        document.querySelectorAll('button[onclick], [data-role-required]').forEach((el) => {
+    _resolveRequiredRole(el) {
+        if (!el) return '';
+        let requiredSpec = String(el.getAttribute('data-role-required') || '').trim();
+        if (!requiredSpec) {
+            if (el.hasAttribute('data-ann-id')) return 'admin';
+            if (el.hasAttribute('data-template-apply') || el.hasAttribute('data-template-index')) return 'interpreter,admin';
+            const rawAction = String(el.getAttribute('data-action') || '');
+            const m = rawAction.match(/^(?:app\.)?(\w+)$/);
+            const action = m?.[1];
+            const roleByAction = this._getActionRoleMap();
+            if (action && roleByAction[action]) requiredSpec = roleByAction[action];
+        }
+        return requiredSpec;
+    }
+
+    isRoleAllowed(el) {
+        const requiredSpec = this._resolveRequiredRole(el);
+        if (!requiredSpec) return true;
+        const role = String(this.currentRole || 'viewer').toLowerCase();
+        const rank = { viewer: 1, interpreter: 2, admin: 3 };
+        const required = requiredSpec
+            .split(',')
+            .map(s => s.trim().toLowerCase())
+            .filter(Boolean);
+        return required.length === 0 || required.some(r => (rank[role] || 0) >= (rank[r] || 99));
+    }
+
+    _applyRoleGates() {
+        const role = String(this.currentRole || 'viewer').toLowerCase();
+        const roleByAction = this._getActionRoleMap();
+
+        document.querySelectorAll('[data-action], [data-role-required], [data-ann-id], [data-template-apply], [data-template-index]').forEach((el) => {
             let requiredSpec = String(el.getAttribute('data-role-required') || '').trim();
             if (!requiredSpec) {
-                const onclick = String(el.getAttribute('onclick') || '');
-                const m = onclick.match(/app\.(\w+)\s*\(/);
-                const action = m?.[1];
-                if (action && roleByAction[action]) {
-                    requiredSpec = roleByAction[action];
+                const resolved = this._resolveRequiredRole(el);
+                if (resolved) {
+                    requiredSpec = resolved;
                     el.setAttribute('data-role-required', requiredSpec);
                     if (!el.getAttribute('title')) {
                         const pretty = requiredSpec.split(',').map(s => s.trim()).join(' or ');
@@ -620,22 +784,20 @@ class BoreliaApp {
             }
             if (!requiredSpec) return;
 
-            const required = requiredSpec
-                .split(',')
-                .map(s => s.trim().toLowerCase())
-                .filter(Boolean);
-            const allowed = required.length === 0 || required.some(r => (rank[role] || 0) >= (rank[r] || 99));
-            el.disabled = !allowed;
+            const allowed = this.isRoleAllowed(el);
+            if ('disabled' in el) el.disabled = !allowed;
+            el.setAttribute('aria-disabled', allowed ? 'false' : 'true');
             el.style.opacity = allowed ? '' : '0.55';
             el.style.cursor = allowed ? '' : 'not-allowed';
             const baseTitle = el.getAttribute('title') || '';
-            const cleanTitle = baseTitle.replace(/ \(current: .*\)$/,'');
+            const cleanTitle = baseTitle.replace(/ \(current: .*\)$/, '');
             if (!allowed && cleanTitle) {
                 el.setAttribute('title', `${cleanTitle} (current: ${role})`);
             } else if (cleanTitle) {
                 el.setAttribute('title', cleanTitle);
             }
         });
+        void roleByAction;
     }
 
     _authHeaders() {
@@ -653,14 +815,89 @@ class BoreliaApp {
         } else {
             localStorage.removeItem('borelia_auth_token');
         }
+        this._updateAuthUI();
     }
 
-    setActiveRole(role) {
-        const r = String(role || 'viewer').toLowerCase();
+    setRefreshToken(token) {
+        this.refreshToken = (token || '').trim();
+        if (this.refreshToken) {
+            localStorage.setItem('borelia_refresh_token', this.refreshToken);
+        } else {
+            localStorage.removeItem('borelia_refresh_token');
+        }
+        this._updateAuthUI();
+    }
+
+    setAuthUser(username) {
+        this.authUser = (username || '').trim();
+        if (this.authUser) {
+            localStorage.setItem('borelia_auth_user', this.authUser);
+        } else {
+            localStorage.removeItem('borelia_auth_user');
+        }
+        this._updateAuthUI();
+    }
+
+    setAuthSession(session = {}) {
+        const {
+            accessToken = '',
+            access_token = '',
+            refreshToken = '',
+            refresh_token = '',
+            username = '',
+            role = '',
+        } = session || {};
+        this.setAuthToken(accessToken || access_token);
+        this.setRefreshToken(refreshToken || refresh_token);
+        if (username) this.setAuthUser(username);
+        if (role) this.setActiveRole(role, { silent: true });
+        this._updateAuthUI();
+    }
+
+    clearAuthSession() {
+        this.setAuthToken('');
+        this.setRefreshToken('');
+        this.setAuthUser('');
+        this.setActiveRole('viewer', { silent: true });
+        this._updateAuthUI();
+    }
+
+    _updateAuthUI() {
+        const signedIn = Boolean(this.authToken || this.refreshToken);
+        const logoutBtn = document.getElementById('btnLogout');
+        if (logoutBtn) logoutBtn.style.display = signedIn ? '' : 'none';
+        const topLogout = document.getElementById('topbarLogoutBtn');
+        if (topLogout) topLogout.style.display = signedIn ? '' : 'none';
+        const topAuth = document.getElementById('topbarAuthBtn');
+        if (topAuth) topAuth.style.display = signedIn ? 'none' : '';
+        const badge = document.getElementById('authStatusBadge');
+        if (badge) {
+            if (signedIn && this.authUser) {
+                badge.textContent = `${this.authUser} (${this.currentRole})`;
+                badge.style.display = '';
+            } else {
+                badge.textContent = '';
+                badge.style.display = 'none';
+            }
+        }
+        const roleSelect = document.getElementById('activeRoleSelect');
+        if (roleSelect && roleSelect.value !== this.currentRole) {
+            roleSelect.value = this.currentRole;
+        }
+    }
+
+    setActiveRole(role, { silent = false } = {}) {
+        const normalized = String(role || 'viewer').toLowerCase();
+        const r = ['viewer', 'interpreter', 'admin'].includes(normalized) ? normalized : 'viewer';
         this.currentRole = r;
         localStorage.setItem('borelia_active_role', r);
+        const roleSelect = document.getElementById('activeRoleSelect');
+        if (roleSelect && roleSelect.value !== r) roleSelect.value = r;
         this._applyRoleGates();
-        GeoToast.info(`Active role: ${r}`);
+        this._updateAuthUI();
+        if (this.currentView === 'users') this.loadUsers?.();
+        if (this.currentView === 'reportbuilder') this.loadReportTemplates?.();
+        if (!silent) GeoToast.info(`Active role: ${r}`);
     }
 
     _updateWorkflowStrip() {
@@ -711,17 +948,25 @@ class BoreliaApp {
         }
     }
 
+    _stopJobMonitorPolling() {
+        if (this._jobMonitorTimer) {
+            clearInterval(this._jobMonitorTimer);
+            this._jobMonitorTimer = null;
+        }
+    }
+
     async _refreshJobMonitor() {
         try {
             const res = await this._api('/jobs');
             this._renderJobMonitor(res.jobs || []);
-            // Auto-poll every 3s if any job is still running
-            clearInterval(this._jobMonitorTimer);
+            // Auto-poll every 3s if any job is still running and we are viewing jobmonitor
+            this._stopJobMonitorPolling();
             const hasActive = (res.jobs || []).some(j => j.status === 'queued' || j.status === 'running');
-            if (hasActive) {
+            if (hasActive && this.currentView === 'jobmonitor') {
                 this._jobMonitorTimer = setInterval(() => this._refreshJobMonitor(), 3000);
             }
         } catch (e) {
+            this._stopJobMonitorPolling();
             const host = document.getElementById('jobMonitorBody');
             if (host) host.innerHTML = `<p style="color:var(--danger)">Error: ${escapeHtml(String(e.message || e))}</p>`;
         }
@@ -744,12 +989,12 @@ class BoreliaApp {
             const color = statusColors[j.status] || '#8b949e';
             const icon = statusIcons[j.status] || '❓';
             html += `<tr style="border-bottom:1px solid var(--border-light)">`;
-            html += `<td style="padding:8px;color:${color};font-weight:600">${icon} ${j.status}</td>`;
-            html += `<td style="padding:8px">${j.type || '-'}</td>`;
-            html += `<td style="padding:8px;font-family:var(--font-mono);font-size:11px">${j.id}</td>`;
-            html += `<td style="padding:8px">${j.created_at ? new Date(j.created_at).toLocaleTimeString() : '-'}</td>`;
-            html += `<td style="padding:8px">${j.finished_at ? new Date(j.finished_at).toLocaleTimeString() : '-'}</td>`;
-            html += `<td style="padding:8px;color:var(--danger);max-width:200px;overflow:hidden;text-overflow:ellipsis">${j.error || ''}</td>`;
+            html += `<td style="padding:8px;color:${color};font-weight:600">${icon} ${escapeHtml(j.status)}</td>`;
+            html += `<td style="padding:8px">${escapeHtml(j.type || '-')}</td>`;
+            html += `<td style="padding:8px;font-family:var(--font-mono);font-size:11px">${escapeHtml(j.id)}</td>`;
+            html += `<td style="padding:8px">${j.created_at ? escapeHtml(new Date(j.created_at).toLocaleTimeString()) : '-'}</td>`;
+            html += `<td style="padding:8px">${j.finished_at ? escapeHtml(new Date(j.finished_at).toLocaleTimeString()) : '-'}</td>`;
+            html += `<td style="padding:8px;color:var(--danger);max-width:200px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(j.error || '')}</td>`;
             html += '</tr>';
         }
         html += '</tbody></table>';
@@ -769,35 +1014,91 @@ class BoreliaApp {
         } catch { this.curveConfig = {}; }
     }
 
+    getActiveProjectId() {
+        if (this.currentProjectId && (this.projects || []).some(p => Number(p.id) === Number(this.currentProjectId))) {
+            return Number(this.currentProjectId);
+        }
+        return this.currentWell?.project_id ?? this.projects?.[0]?.id ?? null;
+    }
+
+    async selectProject(projectId) {
+        const pid = Number(projectId);
+        if (!Number.isFinite(pid)) return;
+        this.currentProjectId = pid;
+        localStorage.setItem('borelia_last_project', String(pid));
+        this._renderProjectTree();
+        await this.loadWells(pid);
+        if (this.currentView === 'map') this.renderWellMap();
+        else if (this.currentView === 'dashboard') this.loadDashboard();
+        else if (this.currentView === 'formation') this.loadFormationMatrix();
+        else if (this.currentView === 'matrix') this.loadCrossPlotMatrix();
+        else if (this.currentView === 'audit') this._renderAuditPanel();
+        else if (this.currentView === 'striplog') this.renderStripLog();
+        else if (this.currentView === 'comparison') this.loadWellComparison();
+    }
+
     async loadProjects() {
         try {
             this.projects = await this._api('/projects/');
+            if (!this.projects.some(p => Number(p.id) === Number(this.currentProjectId))) {
+                this.currentProjectId = this.projects[0]?.id ?? null;
+            }
             this._renderProjectTree();
-            if (this.projects.length > 0) {
-                await this.loadWells(this.projects[0].id);
+            const activePid = this.getActiveProjectId();
+            if (activePid) {
+                await this.loadWells(activePid);
+            } else {
+                this.wells = [];
+                this._renderWellList();
             }
         } catch (e) { console.error('Failed to load projects:', e); }
     }
 
     async loadWells(projectId) {
         try {
+            this.currentProjectId = Number(projectId);
             this.wells = await this._api(`/wells/?project_id=${projectId}`);
+            this._renderProjectTree();
             this._renderWellList();
             this._populateCorrelationWellSelectors();
+            const stripSel = document.getElementById('stripRefFormation');
+            if (stripSel) stripSel.innerHTML = '<option value="">None (MD)</option>';
+            const multiSel = document.getElementById('multiWellSelector');
+            if (multiSel && typeof MultiWellView !== 'undefined' && this.currentView === 'multiwell') {
+                MultiWellView.load();
+            } else if (multiSel && this.wells.length < 2) {
+                multiSel.innerHTML = '';
+            }
             if (this.wells.length > 0) {
                 await this.selectWell(this.wells[0].id);
+            } else {
+                this.currentWell = null;
+                this.currentLogRun = null;
+                this._populateLogRunSelector([], null);
+                this._populateCurveSelectors([]);
+                this._populateEditCurveSelector([]);
+                this.renderer?.setData([], {}, [], this.curveConfig);
             }
         } catch (e) { console.error('Failed to load wells:', e); }
     }
 
     async selectWell(wellId) {
+        this._wellAbortController?.abort();
+        this._curveAbortController?.abort();
+        const seq = ++this._wellLoadSeq;
+        const controller = new AbortController();
+        this._wellAbortController = controller;
+        const { signal } = controller;
         try {
             GeoLoading.show('Loading well data...');
-            const well = await this._api(`/wells/${wellId}`);
+            const well = await this._api(`/wells/${wellId}`, { signal });
+            if (seq !== this._wellLoadSeq || signal.aborted) return;
             this.currentWell = well;
+            this.currentProjectId = well.project_id ?? this.currentProjectId;
             this.overlayRunCache.clear();
             this.overlayState.runAId = null;
             this.overlayState.runBId = null;
+            this._coreDataWellId = null;
 
             // Highlight in sidebar
             document.querySelectorAll('.well-item').forEach(el => el.classList.remove('active'));
@@ -807,6 +1108,8 @@ class BoreliaApp {
             this.renderTemplateCards();
             this._initBulkUpload();
             this._initCSVUpload();
+            await this._populateToolRunSelectors();
+            if (seq !== this._wellLoadSeq || signal.aborted) return;
             if (well.log_runs && well.log_runs.length > 0) {
                 this.currentLogRun = this._normalizeLogRunVersion(well.log_runs[0]);
                 this._populateLogRunSelector(well.log_runs, this.currentLogRun.id);
@@ -816,38 +1119,43 @@ class BoreliaApp {
                 if (topIn && this.currentLogRun.start_depth != null) topIn.value = this.currentLogRun.start_depth;
                 if (botIn && this.currentLogRun.stop_depth != null) botIn.value = this.currentLogRun.stop_depth;
                 await this._loadCurveData();
+                if (seq !== this._wellLoadSeq || signal.aborted) return;
                 await this._loadFormationTops();
                 await this._loadZones();
             } else {
                 this.currentLogRun = null;
                 this._populateLogRunSelector([], null);
+                this._populateCurveSelectors([]);
+                this._populateEditCurveSelector([]);
+                this.renderer?.setData([], {}, [], this.curveConfig);
             }
+            if (seq !== this._wellLoadSeq || signal.aborted) return;
 
             this._renderWellHeader(well);
             localStorage.setItem('borelia_last_well', wellId);
             this._updateWorkflowStrip();
+            this._updateStatusBar(this.currentView || 'viewer');
 
             // Connect collaboration WebSocket
             if (typeof CollabManager !== 'undefined') {
                 CollabManager.connect(wellId, null, 'User');
-                // Send cursor position on view change
-                if (this.renderer) {
-                    const origOnViewChanged = this.renderer.onViewChanged;
-                    this.renderer.onViewChanged = (start, stop) => {
-                        if (origOnViewChanged) origOnViewChanged(start, stop);
-                        const mid = (start + stop) / 2;
-                        CollabManager.sendCursorMove(mid);
-                    };
-                }
             }
-        } catch (e) { console.error('Failed to select well:', e); }
-            finally { GeoLoading.hide(); }
+        } catch (e) {
+            if (e?.name === 'AbortError') return;
+            console.error('Failed to select well:', e);
+        } finally {
+            if (seq === this._wellLoadSeq) GeoLoading.hide();
+        }
     }
 
     async selectLogRun(logRunId) {
         if (!this.currentWell?.id) return;
+        const wellId = this.currentWell.id;
+        this._curveAbortController?.abort();
+        const seq = this._wellLoadSeq;
         try {
-            const well = await this._api(`/wells/${this.currentWell.id}`);
+            const well = await this._api(`/wells/${wellId}`);
+            if (seq !== this._wellLoadSeq || this.currentWell?.id !== wellId) return;
             this.currentWell = well;
             const chosen = (well.log_runs || []).find(r => r.id === logRunId);
             if (!chosen) return;
@@ -862,12 +1170,16 @@ class BoreliaApp {
             if (topInput && chosen.start_depth != null) topInput.value = chosen.start_depth;
             if (bottomInput && chosen.stop_depth != null) bottomInput.value = chosen.stop_depth;
             await this._loadCurveData();
+            if (seq !== this._wellLoadSeq) return;
             await this._loadFormationTops();
             await this._loadZones();
             this._renderWellHeader(well);
             if (this.currentLogRun) localStorage.setItem('borelia_last_run', logRunId);
             this._refreshPetrophysicsView();
-        } catch (e) { console.error('Failed to select log run:', e); }
+        } catch (e) {
+            if (e?.name === 'AbortError') return;
+            console.error('Failed to select log run:', e);
+        }
     }
 
     _refreshPetrophysicsView() {
@@ -890,7 +1202,7 @@ class BoreliaApp {
             const pts = r.num_points ?? 0;
             const versionLabel = this._formatRunVersion(r.version || r.las_version, file);
             const versionText = versionLabel ? ` • ${versionLabel}` : '';
-            return `<option value="${r.id}">Run ${runNo} • ${file} • ${pts} pts${versionText}</option>`;
+            return `<option value="${escapeHtml(r.id)}">Run ${escapeHtml(runNo)} • ${escapeHtml(file)} • ${escapeHtml(pts)} pts${escapeHtml(versionText)}</option>`;
         }).join('');
         const chosen = selectedId || logRuns[0].id;
         sel.value = String(chosen);
@@ -945,7 +1257,7 @@ class BoreliaApp {
         };
     }
 
-    async _fetchCurveRange(curves, start, stop, { decimated = false } = {}) {
+    async _fetchCurveRange(curves, start, stop, { decimated = false, signal = null } = {}) {
         const mode = decimated ? `decimated-${this.maxPoints}` : 'full';
         const key = this._curveRangeKey(start, stop, mode);
         if (this.curveRangeCache.has(key)) return this.curveRangeCache.get(key);
@@ -953,12 +1265,18 @@ class BoreliaApp {
         const mnemonics = curves.map(c => c.mnemonic);
         let data;
         if (decimated) {
-            const dec = await this._api(`/log-runs/${this.currentLogRun.id}/data-decimated?max_points=${this.maxPoints}&start_depth=${encodeURIComponent(start)}&stop_depth=${encodeURIComponent(stop)}`);
-            data = { ...(dec?.curves || {}) };
+            const dec = await this._api(`/log-runs/${this.currentLogRun.id}/data-decimated?max_points=${this.maxPoints}&start_depth=${encodeURIComponent(start)}&stop_depth=${encodeURIComponent(stop)}`, signal ? { signal } : {});
+            data = {
+                ...(dec?.curves || {}),
+                ...(dec?.DEPTH ? { DEPTH: dec.DEPTH } : {}),
+                ...(dec?.TVD ? { TVD: dec.TVD } : {}),
+                ...(dec?.semantics ? { semantics: dec.semantics } : {}),
+            };
         } else {
             data = await this._api(`/log-runs/${this.currentLogRun.id}/data`, {
                 method: 'POST',
                 body: JSON.stringify({ curve_mnemonics: mnemonics, start_depth: start, stop_depth: stop }),
+                ...(signal ? { signal } : {}),
             });
         }
         if (data.DEPT && !data.DEPTH) data.DEPTH = data.DEPT;
@@ -1010,9 +1328,16 @@ class BoreliaApp {
 
     async _loadCurveData({ viewportStart = null, viewportStop = null, preserveInputs = false } = {}) {
         if (!this.currentLogRun) return;
+        const runId = this.currentLogRun.id;
+        this._curveAbortController?.abort();
+        const cSeq = ++this._curveLoadSeq;
+        const controller = new AbortController();
+        this._curveAbortController = controller;
+        const { signal } = controller;
 
         try {
-            const curves = await this._api(`/log-runs/${this.currentLogRun.id}/curves`);
+            const curves = await this._api(`/log-runs/${runId}/curves`, { signal });
+            if (cSeq !== this._curveLoadSeq || signal.aborted || this.currentLogRun?.id !== runId) return;
             const topInput = document.getElementById('depthTop');
             const bottomInput = document.getElementById('depthBottom');
             const inputStart = topInput ? parseFloat(topInput.value) : Number(this.currentLogRun.start_depth);
@@ -1022,23 +1347,29 @@ class BoreliaApp {
             const { start, stop, viewStart, viewStop } = this._normalizeWindow(visibleStart, visibleStop);
 
             if (this.performanceMode) {
-                const quick = await this._fetchCurveRange(curves, start, stop, { decimated: true });
+                const quick = await this._fetchCurveRange(curves, start, stop, { decimated: true, signal });
+                if (cSeq !== this._curveLoadSeq || signal.aborted || this.currentLogRun?.id !== runId) return;
                 this._applyCurveDataToRenderer(quick, curves);
                 const points = quick.DEPTH?.length || quick.DEPT?.length || 0;
                 GeoToast.info(`Performance mode ON: ${points} pts`);
-                this._fetchCurveRange(curves, start, stop, { decimated: false })
+                this._fetchCurveRange(curves, start, stop, { decimated: false, signal })
                     .then(full => {
+                        if (cSeq !== this._curveLoadSeq || signal.aborted || this.currentLogRun?.id !== runId) return;
                         this._applyCurveDataToRenderer(full, curves);
                         this._suppressViewportLoad = true;
                         this.renderer.setView(viewStart, viewStop);
                         this._suppressViewportLoad = false;
                     })
-                    .catch((e) => console.warn('Background full-resolution load failed:', e?.message || e));
+                    .catch((e) => {
+                        if (e?.name !== 'AbortError') console.warn('Background full-resolution load failed:', e?.message || e);
+                    });
             } else {
-                const data = await this._fetchCurveRange(curves, start, stop, { decimated: false });
+                const data = await this._fetchCurveRange(curves, start, stop, { decimated: false, signal });
+                if (cSeq !== this._curveLoadSeq || signal.aborted || this.currentLogRun?.id !== runId) return;
                 this._applyCurveDataToRenderer(data, curves);
             }
             if (this._showLithTrack) await this.toggleLithTrack(true);
+            if (cSeq !== this._curveLoadSeq || signal.aborted) return;
 
             this._suppressViewportLoad = true;
             this.renderer.setView(viewStart, viewStop);
@@ -1047,7 +1378,10 @@ class BoreliaApp {
                 if (topInput) topInput.value = viewStart?.toFixed(1) || '';
                 if (bottomInput) bottomInput.value = viewStop?.toFixed(1) || '';
             }
-        } catch (e) { console.error('Failed to load curve data:', e); }
+        } catch (e) {
+            if (e?.name === 'AbortError') return;
+            console.error('Failed to load curve data:', e);
+        }
     }
 
     async _loadFormationTops() {
@@ -1122,28 +1456,32 @@ class BoreliaApp {
     _renderProjectTree() {
         const container = document.getElementById('projectTree');
         if (!container) return;
+        const activePid = this.getActiveProjectId();
         container.innerHTML = this.projects.map(p => `
-            <div class="project-group">
-                <div class="project-header">
+            <div class="project-group ${Number(p.id) === Number(activePid) ? 'active' : ''}" data-project-id="${Number(p.id)}">
+                <div class="project-header" data-action="app.selectProject" data-args='[${Number(p.id)}]' role="button" tabindex="0">
                     <span class="project-name">${escapeHtml(p.name)}</span>
                     <span class="project-meta">${escapeHtml(p.operator || '')} • ${escapeHtml(p.country || '')}</span>
-                    <button class="btn-icon-sm" data-action="app.deleteProject" data-args='[${p.id}]' title="Delete">
+                    <button class="btn-icon-sm" data-stop-propagation="true" data-role-required="admin" data-action="app.deleteProject" data-args='[${Number(p.id)}]' title="Delete">
                         <i data-lucide="trash-2"></i>
                     </button>
                 </div>
-                <div class="well-list" id="wells-${p.id}"></div>
+                <div class="well-list" id="wells-${Number(p.id)}"></div>
             </div>
         `).join('');
         if (typeof lucide !== 'undefined') lucide.createIcons();
+        this._applyRoleGates?.();
     }
 
     _renderWellList() {
-        const container = document.querySelector('.well-list');
+        document.querySelectorAll('.well-list').forEach(el => { el.innerHTML = ''; });
+        const activePid = this.getActiveProjectId();
+        const container = (activePid && document.getElementById(`wells-${activePid}`)) || document.querySelector('.well-list');
         if (!container) return;
         container.innerHTML = this.wells.map(w => `
-            <div class="well-item" data-id="${w.id}" data-action="app.selectWell" data-args='[${w.id}]'>
+            <div class="well-item ${Number(w.id) === Number(this.currentWell?.id) ? 'active' : ''}" data-id="${Number(w.id)}" data-well-id="${Number(w.id)}" data-action="app.selectWell" data-args='[${Number(w.id)}]' role="button" tabindex="0">
                 <div class="well-name">${escapeHtml(w.name)}</div>
-                <div class="well-meta">${escapeHtml(w.uwi || '—')} • ${w.log_run_count || 0} logs</div>
+                <div class="well-meta">${escapeHtml(w.uwi || '—')} • ${Number(w.log_run_count) || 0} logs</div>
             </div>
         `).join('');
     }
@@ -1174,9 +1512,14 @@ class BoreliaApp {
         if (!cpX || !cpY || !corr) return;
 
         const uniqueMnemonics = [...new Set(curves.map(c => (c.mnemonic || '').toUpperCase()).filter(Boolean))];
-        if (!uniqueMnemonics.length) return;
+        if (!uniqueMnemonics.length) {
+            cpX.innerHTML = '';
+            cpY.innerHTML = '';
+            corr.innerHTML = '';
+            return;
+        }
 
-        const toOpt = (mn) => `<option value="${mn}">${mn} (${this._curveFamilyLabel(mn)})</option>`;
+        const toOpt = (mn) => `<option value="${escapeHtml(mn)}">${escapeHtml(mn)} (${escapeHtml(this._curveFamilyLabel(mn))})</option>`;
         const options = uniqueMnemonics.map(toOpt).join('');
 
         const keepX = cpX.value;
@@ -1195,7 +1538,7 @@ class BoreliaApp {
         const sel = document.getElementById('editCurveSelect');
         if (!sel) return;
         const mns = [...new Set(curves.map(c => (c.mnemonic || '').toUpperCase()).filter(m => m && m !== 'DEPT' && m !== 'DEPTH'))];
-        sel.innerHTML = mns.map(m => `<option value="${m}">${m}</option>`).join('');
+        sel.innerHTML = mns.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
         if (!this.curveEditState.mnemonic || !mns.includes(this.curveEditState.mnemonic)) {
             this.curveEditState.mnemonic = mns[0] || null;
         }
@@ -1246,7 +1589,7 @@ class BoreliaApp {
         const showDiff = document.getElementById('overlayShowDiff');
 
         if (runASelect) {
-            runASelect.innerHTML = runs.map(r => `<option value="${r.id}">Run ${r.run_number || r.id} • ${r.filename || 'log'}</option>`).join('');
+            runASelect.innerHTML = runs.map(r => `<option value="${escapeHtml(r.id)}">Run ${escapeHtml(r.run_number || r.id)} • ${escapeHtml(r.filename || 'log')}</option>`).join('');
             runASelect.value = String(this.overlayState.runAId || '');
         }
 
@@ -1255,13 +1598,13 @@ class BoreliaApp {
             this.overlayState.runBId = runBOptions[0]?.id || null;
         }
         if (runBSelect) {
-            runBSelect.innerHTML = `<option value="">Select run...</option>` + runBOptions.map(r => `<option value="${r.id}">Run ${r.run_number || r.id} • ${r.filename || 'log'}</option>`).join('');
+            runBSelect.innerHTML = `<option value="">Select run...</option>` + runBOptions.map(r => `<option value="${escapeHtml(r.id)}">Run ${escapeHtml(r.run_number || r.id)} • ${escapeHtml(r.filename || 'log')}</option>`).join('');
             runBSelect.value = this.overlayState.runBId ? String(this.overlayState.runBId) : '';
         }
 
         const mns = curves || [...new Set(Object.keys(this.renderer?.curveData || {}).map(m => m.toUpperCase()).filter(m => m && m !== 'DEPT' && m !== 'DEPTH'))];
         if (curveSelect && mns.length) {
-            curveSelect.innerHTML = mns.map(m => `<option value="${m}">${m}</option>`).join('');
+            curveSelect.innerHTML = mns.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
             if (!mns.includes(this.overlayState.curve)) this.overlayState.curve = mns.includes('GR') ? 'GR' : mns[0];
             curveSelect.value = this.overlayState.curve;
         }
@@ -1365,7 +1708,7 @@ class BoreliaApp {
         }
         const aName = `Run ${runA.run_number || runA.id}`;
         const bName = `Run ${runB.run_number || runB.id}`;
-        el.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;height:3px;background:#58a6ff;display:inline-block"></span>${aName}</span> <span style="margin:0 8px">vs</span> <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;height:3px;background:${this.overlayState.color};display:inline-block"></span>${bName}</span>`;
+        el.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;height:3px;background:#58a6ff;display:inline-block"></span>${escapeHtml(aName)}</span> <span style="margin:0 8px">vs</span> <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;height:3px;background:${safeColor(this.overlayState.color, '#f97316')};display:inline-block"></span>${escapeHtml(bName)}</span>`;
     }
 
     _activeLogRunForWell(well) {
@@ -1505,13 +1848,8 @@ class BoreliaApp {
     async downloadZonationReport() {
         if (!this.currentWell) return GeoToast.warn('No well selected');
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/zonation-report`, { headers: this._authHeaders() });
-            if (!resp.ok) throw new Error(await resp.text());
-            const blob = await resp.blob();
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `${this.currentWell.name || 'well'}_zonation_report.csv`;
-            a.click();
+            const blob = await this._apiBlob(`/wells/${this.currentWell.id}/zonation-report`);
+            downloadBlob(blob, `${this.currentWell.name || 'well'}_zonation_report.csv`);
             GeoToast.success('Zonation report downloaded');
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -1542,19 +1880,22 @@ class BoreliaApp {
             });
         }
         const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `${this.currentWell.name || 'well'}_zonation_report.csv`;
-        a.click();
+        downloadBlob(blob, `${this.currentWell.name || 'well'}_zonation_report.csv`);
         GeoToast.success('Zonation report exported');
     }
 
     // ─── Saturation Model Selector ───────────────────────────
     _onSatModelChange() {
-        const model = document.getElementById('satModel')?.value || 'archie';
-        // Show/hide n parameter for non-Archie models
-        const nRow = document.getElementById('archN')?.closest('.form-row');
-        if (nRow) nRow.style.display = model === 'archie' ? '' : 'none';
+        const model = String(document.getElementById('satModel')?.value || 'archie').toLowerCase().trim().replace('-', '_');
+        const setRow = (id, show) => {
+            const row = document.getElementById(id)?.closest('.form-row');
+            if (row) row.style.display = show ? '' : 'none';
+        };
+        setRow('archN', true);
+        setRow('archRsh', model === 'simandoux' || model === 'indonesian' || model === 'indonesia');
+        setRow('archQv', model === 'waxman_smits');
+        setRow('archRwb', model === 'dual_water');
+        setRow('archPhiSh', model === 'dual_water');
     }
 
     // ─── Workflow Templates ───────────────────────────────────
@@ -1585,7 +1926,7 @@ class BoreliaApp {
                     <button class="btn-sm" data-action="app.previewTemplate" data-args='[${idx}]'>Preview</button>
                 </div>
                 <div style="font-size:12px;color:#8b949e;margin:4px 0">${escapeHtml(t.description || '')}</div>
-                <div style="font-size:12px;color:#c9d1d9">a=${p.a}, m=${p.m}, n=${p.n}, Vcl≤${c.vsh_cutoff}, PHIE≥${c.phie_cutoff}, Sw≤${c.sw_cutoff}</div>
+                <div style="font-size:12px;color:#c9d1d9">a=${escapeHtml(p.a)}, m=${escapeHtml(p.m)}, n=${escapeHtml(p.n)}, Vcl≤${escapeHtml(c.vsh_cutoff)}, PHIE≥${escapeHtml(c.phie_cutoff)}, Sw≤${escapeHtml(c.sw_cutoff)}</div>
                 <div style="margin-top:6px"><button class="btn-primary" data-template-index="${idx}">Apply Template</button></div>
             </div>`;
         }).join('');
@@ -1597,7 +1938,7 @@ class BoreliaApp {
         if (!el || !t) return;
         const p = t.params || {};
         const c = t.recommended_cutoffs || {};
-        el.innerHTML = `Preview: <strong>${escapeHtml(t.name)}</strong> → model=${escapeHtml(p.saturation_model || 'archie')}, a=${p.a}, m=${p.m}, n=${p.n}, Rw=${t.suggested_rw ?? p.rw}, Vcl≤${c.vsh_cutoff}, PHIE≥${c.phie_cutoff}, Sw≤${c.sw_cutoff}, GR range ${c.gr_min}-${c.gr_max}.`;
+        el.innerHTML = `Preview: <strong>${escapeHtml(t.name)}</strong> → model=${escapeHtml(p.saturation_model || 'archie')}, a=${escapeHtml(p.a)}, m=${escapeHtml(p.m)}, n=${escapeHtml(p.n)}, Rw=${escapeHtml(t.suggested_rw ?? p.rw)}, Vcl≤${escapeHtml(c.vsh_cutoff)}, PHIE≥${escapeHtml(c.phie_cutoff)}, Sw≤${escapeHtml(c.sw_cutoff)}, GR range ${escapeHtml(c.gr_min)}-${escapeHtml(c.gr_max)}.`;
     }
 
     async applyWorkflowTemplate(templateName) {
@@ -1653,9 +1994,9 @@ class BoreliaApp {
             this.templateLockStatus = st || null;
             if (st?.locked) {
                 const ok = st.signature_matches === true ? 'match' : (st.signature_matches === false ? 'MISMATCH' : 'n/a');
-                el.innerHTML = `Template lock: <strong style="color:#f85149">LOCKED</strong> by ${escapeHtml(st.locked_by || 'n/a')} | template=${escapeHtml(st.signed_template || 'custom')} | sig=${escapeHtml(String(st.signature || '').slice(0,12))} | state=${ok}`;
+                el.innerHTML = `Template lock: <strong style="color:#f85149">LOCKED</strong> by ${escapeHtml(st.locked_by || 'n/a')} | template=${escapeHtml(st.signed_template || 'custom')} | sig=${escapeHtml(String(st.signature || '').slice(0,12))} | state=${escapeHtml(ok)}`;
             } else {
-                el.innerHTML = `Template lock: <strong style="color:#3fb950">UNLOCKED</strong> | current sig=${String(st?.current_signature || '').slice(0,12)}`;
+                el.innerHTML = `Template lock: <strong style="color:#3fb950">UNLOCKED</strong> | current sig=${escapeHtml(String(st?.current_signature || '').slice(0,12))}`;
             }
         } catch (e) {
             el.innerHTML = 'Template lock: unavailable';
@@ -1669,7 +2010,6 @@ class BoreliaApp {
         try {
             const out = await this._api(`/wells/${this.currentWell.id}/template-lock`, {
                 method: 'POST',
-                headers: { 'X-User-Role': 'admin' },
                 body: JSON.stringify({ actor, reason }),
             });
             GeoToast.success(`Template locked: ${String(out?.signature || '').slice(0,12)}`);
@@ -1685,7 +2025,6 @@ class BoreliaApp {
         try {
             await this._api(`/wells/${this.currentWell.id}/template-unlock`, {
                 method: 'POST',
-                headers: { 'X-User-Role': 'admin' },
                 body: JSON.stringify({ actor }),
             });
             GeoToast.success('Template unlocked');
@@ -1713,7 +2052,12 @@ class BoreliaApp {
     _onUnitChange() {
         const mode = document.getElementById('unitToggle')?.value || 'native';
         this._unitMode = mode;
-        if (this.renderer) this.renderer.render();
+        this._updateStatusBar(this.currentView || 'viewer');
+        if (this.renderer?.setUnitMode) {
+            this.renderer.setUnitMode(mode, this.currentWell?.depth_unit || 'FT');
+        } else if (this.renderer) {
+            this.renderer.render();
+        }
         GeoToast.info('Unit mode: ' + mode);
     }
 
@@ -1757,8 +2101,8 @@ class BoreliaApp {
 
     // ─── Cross Section (repurposed Comparison view) ─────────
     async loadWellComparison() {
-        if (!this.projects || !this.projects.length) return GeoToast.warn('No project loaded');
-        const pid = this.projects[0].id;
+        const pid = this.getActiveProjectId();
+        if (!pid) return GeoToast.warn('No project loaded');
         const curve = document.getElementById('crossSectionCurve')?.value || 'GR';
         const vScale = Math.max(0.2, parseFloat(document.getElementById('crossSectionVScale')?.value || '1'));
         const showTops = !!document.getElementById('crossSectionShowTops')?.checked;
@@ -1784,13 +2128,15 @@ class BoreliaApp {
             let dMin = Infinity, dMax = -Infinity, vMin = Infinity, vMax = -Infinity;
             for (const w of wells) {
                 if (w.depth?.length) {
-                    dMin = Math.min(dMin, ...w.depth);
-                    dMax = Math.max(dMax, ...w.depth);
+                    const [wdMin, wdMax] = arrayMinMax(w.depth);
+                    if (Number.isFinite(wdMin) && wdMin < dMin) dMin = wdMin;
+                    if (Number.isFinite(wdMax) && wdMax > dMax) dMax = wdMax;
                 }
-                const valid = (w.values || []).filter(v => v !== null && !isNaN(v));
+                const valid = (w.values || []).filter(v => v !== null && Number.isFinite(v));
                 if (valid.length) {
-                    vMin = Math.min(vMin, ...valid);
-                    vMax = Math.max(vMax, ...valid);
+                    const [wvMin, wvMax] = arrayMinMax(valid);
+                    if (Number.isFinite(wvMin) && wvMin < vMin) vMin = wvMin;
+                    if (Number.isFinite(wvMax) && wvMax > vMax) vMax = wvMax;
                 }
             }
             if (!isFinite(dMin) || !isFinite(dMax)) return;
@@ -1805,7 +2151,7 @@ class BoreliaApp {
             ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, canvas.width, canvas.height);
 
             const xs = wells.map(w => Number(w.x || 0));
-            const xMin = Math.min(...xs), xMax = Math.max(...xs);
+            const [xMin, xMax] = arrayMinMax(xs);
             const sx = x => margin.left + ((x - xMin) / ((xMax - xMin) || 1)) * plotW;
             const sy = d => margin.top + ((d - dMin) / ((dMax - dMin) || 1)) * plotH;
             const trackW = Math.max(28, Math.min(80, plotW / Math.max(2, wells.length * 3)));
@@ -1982,16 +2328,22 @@ class BoreliaApp {
         if (!this.currentWell) return;
         try {
             const runs = await this._api(`/wells/${this.currentWell.id}/log-runs`);
-            const selectors = ['depthShiftRun', 'spliceRunA', 'spliceRunB', 'overlayRunA', 'overlayRunB'];
+            const selectors = ['depthShiftRun', 'spliceRunA', 'spliceRunB', 'toolsOverlayRunA', 'toolsOverlayRunB'];
             for (const id of selectors) {
                 const el = document.getElementById(id);
                 if (!el) continue;
-                el.innerHTML = runs.map(r => '<option value="' + r.id + '">Run ' + r.run_number + ' - ' + r.filename + ' (' + r.num_points + ' pts)</option>').join('');
+                el.innerHTML = runs.map(r => `<option value="${escapeHtml(r.id)}">Run ${escapeHtml(r.run_number)} - ${escapeHtml(r.filename)} (${escapeHtml(r.num_points)} pts)</option>`).join('');
+            }
+            const curves = Object.keys(this.renderer?.curveData || {}).filter(c => c && c !== 'DEPT' && c !== 'DEPTH');
+            const toolsOverlayCurve = document.getElementById('toolsOverlayCurve');
+            if (toolsOverlayCurve && curves.length) {
+                const keep = toolsOverlayCurve.value;
+                toolsOverlayCurve.innerHTML = curves.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+                toolsOverlayCurve.value = curves.includes(keep) ? keep : (curves.includes('GR') ? 'GR' : curves[0]);
             }
             const lqcCurveSel = document.getElementById('lqcCurveSelect');
             if (lqcCurveSel) {
-                const curves = Object.keys(this.renderer?.curveData || {}).filter(c => c && c !== 'DEPT' && c !== 'DEPTH');
-                lqcCurveSel.innerHTML = curves.map(c => `<option value="${c}">${c}</option>`).join('');
+                lqcCurveSel.innerHTML = curves.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
                 if (curves.includes('RT')) lqcCurveSel.value = 'RT';
                 else if (curves.includes('GR')) lqcCurveSel.value = 'GR';
             }
@@ -2031,7 +2383,10 @@ class BoreliaApp {
         const dropZone = document.getElementById('bulkDropZone');
         if (dropZone && !dropZone._bound) {
             dropZone._bound = true;
-            dropZone.addEventListener('click', () => wizInput?.click());
+            dropZone.addEventListener('click', (e) => {
+                if (e.target === wizInput || e.target.closest('button')) return;
+                wizInput?.click();
+            });
             dropZone.addEventListener('dragover', (e) => {
                 e.preventDefault();
                 dropZone.style.borderColor = '#58a6ff';
@@ -2101,12 +2456,12 @@ class BoreliaApp {
             const alias = r['alias_' + mn];
             if (alias && alias !== mn) newAliases.push({ original: mn, alias });
         }
-        if (newAliases.length) {
+        if (newAliases.length || existing.length) {
             await this._api('/wells/' + this.currentWell.id + '/aliases', {
                 method: 'POST',
-                body: JSON.stringify(newAliases),
+                body: JSON.stringify({ aliases: newAliases }),
             });
-            GeoToast.success(newAliases.length + ' remaps saved. Reload well to apply.');
+            GeoToast.success(newAliases.length ? `${newAliases.length} remaps saved. Reload well to apply.` : 'Curve aliases cleared.');
         } else {
             GeoToast.info('No remaps configured');
         }
@@ -2115,9 +2470,9 @@ class BoreliaApp {
     // ─── Log Run Overlay ─────────────────────────────────────
     async renderOverlay() {
         if (!this.currentWell) return;
-        const curve = document.getElementById('overlayCurve')?.value || 'GR';
-        const runA = parseInt(document.getElementById('overlayRunA')?.value || '0');
-        const runB = parseInt(document.getElementById('overlayRunB')?.value || '0');
+        const curve = document.getElementById('toolsOverlayCurve')?.value || 'GR';
+        const runA = parseInt(document.getElementById('toolsOverlayRunA')?.value || '0', 10);
+        const runB = parseInt(document.getElementById('toolsOverlayRunB')?.value || '0', 10);
         if (!runA || !runB) return GeoToast.warn('Select two runs');
 
         GeoLoading.show('Loading overlay data...');
@@ -2142,12 +2497,16 @@ class BoreliaApp {
             ctx.fillRect(0, 0, w, ht);
 
             // Find common depth range
-            const allDepths = [...dataA.depth, ...dataB.depth].filter(v => !isNaN(v));
-            const dMin = Math.min(...allDepths);
-            const dMax = Math.max(...allDepths);
-            const allVals = [...dataA.values, ...dataB.values].filter(v => !isNaN(v) && v !== null);
-            const vMin = Math.min(...allVals);
-            const vMax = Math.max(...allVals);
+            const allDepths = [...dataA.depth, ...dataB.depth].filter(Number.isFinite);
+            const allVals = [...dataA.values, ...dataB.values].filter(v => v !== null && Number.isFinite(v));
+            if (!allDepths.length || !allVals.length) {
+                GeoToast.warn('No overlapping numeric samples to plot');
+                return;
+            }
+            const [dMin, dMaxRaw] = arrayMinMax(allDepths);
+            const [vMin, vMaxRaw] = arrayMinMax(allVals);
+            const dMax = dMaxRaw === dMin ? dMin + 1 : dMaxRaw;
+            const vMax = vMaxRaw === vMin ? vMin + 1 : vMaxRaw;
 
             const sxD = d => margin.left + ((d - dMin) / (dMax - dMin)) * pw;
             const syV = v => margin.top + ph - ((v - vMin) / (vMax - vMin)) * ph;
@@ -2204,15 +2563,87 @@ class BoreliaApp {
     async _loadRunCurveData(runId, mnemonic) {
         try {
             const curves = await this._api('/log-runs/' + runId + '/curves');
-            const deptCurve = curves.find(c => ['DEPT', 'DEPTH'].includes(c.mnemonic));
-            const targetCurve = curves.find(c => c.mnemonic === mnemonic);
+            const deptCurve = curves.find(c => ['DEPT', 'DEPTH'].includes(String(c.mnemonic || '').toUpperCase()));
+            const targetCurve = curves.find(c => String(c.mnemonic || '').toUpperCase() === String(mnemonic || '').toUpperCase());
             if (!deptCurve || !targetCurve) return null;
+            const body = { curve_mnemonics: [deptCurve.mnemonic, targetCurve.mnemonic] };
+            if (Number.isFinite(deptCurve.min_value)) body.start_depth = deptCurve.min_value;
+            if (Number.isFinite(deptCurve.max_value)) body.stop_depth = deptCurve.max_value;
             const data = await this._api('/log-runs/' + runId + '/data', {
                 method: 'POST',
-                body: JSON.stringify({ start: deptCurve.min_value, stop: deptCurve.max_value, curves: [deptCurve.mnemonic, mnemonic] }),
+                body: JSON.stringify(body),
             });
-            return { depth: data[deptCurve.mnemonic] || [], values: data[mnemonic] || [] };
+            return {
+                depth: data[deptCurve.mnemonic] || data.DEPTH || data.DEPT || [],
+                values: data[targetCurve.mnemonic] || data[mnemonic] || [],
+            };
         } catch { return null; }
+    }
+
+    async runLogRunDiff() {
+        const runs = this.currentWell?.log_runs || [];
+        if (runs.length < 2) return GeoToast.warn('Need at least 2 log runs in the current well to compare');
+        const defaultA = this.currentLogRun?.id || runs[0].id;
+        const defaultB = (runs.find(r => r.id !== defaultA) || runs[1]).id;
+        const opts = runs.map((r, i) => ({
+            value: String(r.id),
+            label: `Run ${r.run_number ?? (i + 1)} • ${r.filename || 'log'} (${r.num_points ?? 0} pts)`,
+        }));
+        const picked = await GeoModal.show({
+            title: 'Compare Log Runs',
+            fields: [
+                { id: 'runA', label: 'Run A (baseline)', type: 'select', options: opts, value: String(defaultA) },
+                { id: 'runB', label: 'Run B (target)', type: 'select', options: opts, value: String(defaultB) },
+            ],
+        });
+        if (!picked) return;
+        const runAId = parseInt(picked.runA, 10);
+        const runBId = parseInt(picked.runB, 10);
+        if (!runAId || !runBId) return GeoToast.warn('Select valid log runs');
+        GeoLoading.show('Comparing log runs...');
+        try {
+            const diff = await this._api('/log-runs/diff', {
+                method: 'POST',
+                body: JSON.stringify({ log_run_a_id: runAId, log_run_b_id: runBId }),
+            });
+            const meta = diff.metadata_differences || {};
+            const ra = meta.run_a || {};
+            const rb = meta.run_b || {};
+            const onlyA = (diff.only_in_a || []).join(', ') || 'None';
+            const onlyB = (diff.only_in_b || []).join(', ') || 'None';
+            const rows = (diff.shared_curve_statistics || []).map(c => {
+                const ma = c.stats_a?.mean != null ? Number(c.stats_a.mean).toFixed(3) : '—';
+                const mb = c.stats_b?.mean != null ? Number(c.stats_b.mean).toFixed(3) : '—';
+                const md = c.stats_diff?.mean != null ? Number(c.stats_diff.mean).toFixed(3) : '—';
+                return `<tr>
+                    <td style="padding:4px 8px;font-weight:600">${escapeHtml(c.mnemonic)}</td>
+                    <td style="padding:4px 8px">${escapeHtml(c.unit_a || '—')} / ${escapeHtml(c.unit_b || '—')}</td>
+                    <td style="padding:4px 8px;text-align:right">${ma}</td>
+                    <td style="padding:4px 8px;text-align:right">${mb}</td>
+                    <td style="padding:4px 8px;text-align:right">${md}</td>
+                </tr>`;
+            }).join('');
+            const html = `<div style="padding:16px;max-height:70vh;overflow-y:auto;min-width:460px">
+                <h3 style="margin:0 0 10px;color:#58a6ff;font-size:15px">Log Run Diff</h3>
+                <div style="font-size:12px;color:#8b949e;margin-bottom:10px">
+                    <div><strong>Run A:</strong> ${escapeHtml(ra.filename || `#${runAId}`)} (${escapeHtml(ra.num_points ?? 0)} pts)</div>
+                    <div><strong>Run B:</strong> ${escapeHtml(rb.filename || `#${runBId}`)} (${escapeHtml(rb.num_points ?? 0)} pts)</div>
+                    <div><strong>Only in A:</strong> ${escapeHtml(onlyA)}</div>
+                    <div><strong>Only in B:</strong> ${escapeHtml(onlyB)}</div>
+                </div>
+                <table style="width:100%;border-collapse:collapse;font-size:12px">
+                    <thead><tr style="border-bottom:1px solid #30363d;color:#8b949e;text-align:left">
+                        <th style="padding:4px 8px">Curve</th><th>Units A/B</th><th style="text-align:right">Mean A</th><th style="text-align:right">Mean B</th><th style="text-align:right">Diff</th>
+                    </tr></thead>
+                    <tbody>${rows || '<tr><td colspan="5" style="padding:8px;color:#8b949e">No shared curves.</td></tr>'}</tbody>
+                </table>
+            </div>`;
+            GeoModal.showHtml(html);
+        } catch (e) {
+            GeoToast.error('Run diff failed: ' + (e.message || e));
+        } finally {
+            GeoLoading.hide();
+        }
     }
 
 
@@ -2232,7 +2663,7 @@ class BoreliaApp {
         const curves = Object.keys(this.renderer.curveData || {}).filter(k => k !== 'DEPT');
         container.innerHTML = curves.map(mn =>
             '<label style="display:flex;align-items:center;gap:4px;font-size:12px;color:#c9d1d9;background:#161b22;padding:4px 8px;border-radius:4px;border:1px solid #30363d">' +
-            '<input type="checkbox" value="' + mn + '" ' + (['GR','RHOB','NPHI','RT'].includes(mn) ? 'checked' : '') + '> ' + mn + '</label>'
+            '<input type="checkbox" value="' + escapeHtml(mn) + '" ' + (['GR','RHOB','NPHI','RT'].includes(mn) ? 'checked' : '') + '> ' + escapeHtml(mn) + '</label>'
         ).join('');
     }
 
@@ -2292,7 +2723,7 @@ class BoreliaApp {
             { id: 'end', label: 'End depth', type: 'number', step: '0.1' },
             { id: 'value', label: 'Override value', type: 'number', step: '0.01' },
         ]});
-        if (!r?.mnemonic || isNaN(parseFloat(r.start)) || isNaN(parseFloat(r.end))) return;
+        if (!r?.mnemonic || isNaN(parseFloat(r.start)) || isNaN(parseFloat(r.end)) || isNaN(parseFloat(r.value))) return;
         try {
             await this._api('/log-runs/' + this.currentLogRun.id + '/curve-override', {
                 method: 'POST', body: JSON.stringify({ mnemonic: r.mnemonic, start: parseFloat(r.start), end: parseFloat(r.end), value: parseFloat(r.value) }),
@@ -2478,10 +2909,10 @@ class BoreliaApp {
     }
     // --- Multi-well Strip Log ---
     async renderStripLog() {
-        if (!this.projects?.length) return;
+        const pid = this.getActiveProjectId();
+        if (!pid) return;
         const curve = document.getElementById('stripCurve')?.value || 'GR';
         const refFormation = document.getElementById('stripRefFormation')?.value || '';
-        const pid = this.projects[0].id;
         GeoLoading.show('Loading strip log data...');
         try {
             const data = await this._api('/projects/' + pid + '/strip-log-data?curve=' + curve);
@@ -2628,11 +3059,11 @@ class BoreliaApp {
             if (!panel) return;
             if (!result.picks?.length) { panel.innerHTML = '<p>No picks found. Try lower sensitivity.</p>'; return; }
 
-            panel.innerHTML = '<p><strong>' + result.picks.length + ' picks found:</strong></p>' +
+            panel.innerHTML = '<p><strong>' + Number(result.picks.length) + ' picks found:</strong></p>' +
                 result.picks.map(p =>
                     '<div style="display:flex;align-items:center;gap:6px;padding:2px 0">' +
-                    '<span style="background:' + p.color + ';width:10px;height:10px;border-radius:50%"></span>' +
-                    '<span>' + p.formation_name + ' @ ' + p.depth + ' ft (z=' + p.z_score + ')</span>' +
+                    '<span style="background:' + safeColor(p.color, '#58a6ff') + ';width:10px;height:10px;border-radius:50%"></span>' +
+                    '<span>' + escapeHtml(p.formation_name) + ' @ ' + escapeHtml(p.depth) + ' ft (z=' + escapeHtml(p.z_score) + ')</span>' +
                     '</div>'
                 ).join('') +
                 '<button class="btn-sm" data-action="app._saveAutoPicks" style="margin-top:8px">Save All Picks</button>';
@@ -2666,18 +3097,17 @@ class BoreliaApp {
             const formData = new FormData();
             formData.append('file', file);
             try {
-                const resp = await fetch('/api/wells/' + this.currentWell.id + '/upload-csv', {
+                const resp = await window.boreliaFetch('/api/wells/' + this.currentWell.id + '/upload-csv', {
                     method: 'POST',
                     body: formData,
-                    headers: this._authHeaders(),
                 });
-                const result = await resp.json();
+                const result = await resp.json().catch(() => ({}));
                 if (resp.ok) {
                     if (status) status.textContent = 'OK: ' + result.curves.length + ' curves, ' + result.points + ' points';
                     GeoToast.success('CSV imported: ' + result.curves.join(', '));
                     await this.selectWell(this.currentWell.id);
                 } else {
-                    if (status) status.textContent = 'Error: ' + (result.detail || 'Unknown');
+                    if (status) status.textContent = 'Error: ' + (result.detail || `HTTP ${resp.status}`);
                 }
             } catch (e) { if (status) status.textContent = 'Error: ' + e.message; }
             input.value = '';
@@ -2727,13 +3157,19 @@ class BoreliaApp {
 
     openShortcutHelp() {
         const modal = document.getElementById('shortcutModal');
-        if (modal) modal.style.display = 'flex';
+        if (!modal) return;
+        modal.style.display = 'flex';
+        const dialog = modal.querySelector('.help-modal, .modal') || modal;
+        GeoFocusTrap.activate(dialog, 'button, [tabindex]');
     }
 
     closeShortcutHelp(event = null) {
-        if (event && event.target && event.target.id !== 'shortcutModal') return;
         const modal = document.getElementById('shortcutModal');
-        if (modal) modal.style.display = 'none';
+        if (!modal) return;
+        if (event && event.target && event.target !== modal) return;
+        modal.style.display = 'none';
+        const dialog = modal.querySelector('.help-modal, .modal') || modal;
+        GeoFocusTrap.deactivate(dialog);
     }
 
     _toggleDetailsPanels() {
@@ -2769,13 +3205,18 @@ class BoreliaApp {
     }
 
     async _saveCurrentAnnotations() {
-        if (this.currentView === 'correlation') {
-            await this._saveCorrelationMarkers();
-            GeoToast.success('Correlation markers saved');
-            return;
+        try {
+            if (this.currentView === 'correlation') {
+                await this._saveCorrelationMarkers();
+                GeoToast.success('Correlation markers saved');
+                return;
+            }
+            if (!this.currentWell) { GeoToast.warn('Select a well first'); return; }
+            await this._saveZones();
+            GeoToast.success('Picks/annotations saved');
+        } catch (e) {
+            GeoToast.error('Save failed: ' + (e.message || e));
         }
-        await this._saveZones();
-        GeoToast.success('Picks/annotations saved');
     }
 
 
@@ -2792,20 +3233,23 @@ class BoreliaApp {
                 audit: 'Audit Trail' };
             el.textContent = names[view] || view;
         }
-        if (this.currentWell) {
-            const w = this.wells.find(w => w.id === this.currentWell);
-            const el2 = document.getElementById('statusWell');
-            if (el2 && w) el2.textContent = w.name;
+        const el2 = document.getElementById('statusWell');
+        if (el2) {
+            const wid = this.currentWell?.id ?? (typeof this.currentWell === 'number' ? this.currentWell : null);
+            const w = wid != null ? (this.wells.find(x => x.id === wid) || this.currentWell) : null;
+            el2.textContent = w?.name || 'No well';
         }
         if (this.renderer) {
             const el3 = document.getElementById('statusDepth');
-            if (el3) el3.textContent = `${this.renderer.viewStart?.toFixed(1) || '—'} – ${this.renderer.viewStop?.toFixed(1) || '—'} ft`;
+            const unit = this.renderer.unitMode === 'si' ? 'm' : String(this.currentWell?.depth_unit || 'ft').toLowerCase();
+            if (el3) el3.textContent = `${this.renderer.viewStart?.toFixed(1) || '—'} – ${this.renderer.viewStop?.toFixed(1) || '—'} ${unit}`;
         }
     }
 
     _updateStatusDepth(start, stop) {
         const el = document.getElementById('statusDepth');
-        if (el) el.textContent = `${start.toFixed(1)} – ${stop.toFixed(1)} ft`;
+        const unit = this.renderer?.unitMode === 'si' ? 'm' : String(this.currentWell?.depth_unit || 'ft').toLowerCase();
+        if (el) el.textContent = `${start.toFixed(1)} – ${stop.toFixed(1)} ${unit}`;
     }
 
     _updateStatusPoints(count) {
@@ -2818,8 +3262,8 @@ class BoreliaApp {
         const cm = document.getElementById('contextMenu');
         cm.innerHTML = items.map((item, index) => {
             if (item.separator) return '<div class="context-menu-sep"></div>';
-            return `<div class="context-menu-item ${item.danger ? 'danger' : ''}" data-context-index="${index}">
-                <i data-lucide="${item.icon || 'circle'}"></i> ${escapeHtml(item.label)}
+            return `<div class="context-menu-item ${item.danger ? 'danger' : ''}" role="menuitem" tabindex="0" data-context-index="${index}">
+                <i data-lucide="${escapeHtml(item.icon || 'circle')}"></i> ${escapeHtml(item.label)}
             </div>`;
         }).join('');
         cm.querySelectorAll('[data-context-index]').forEach(el => {
@@ -2838,20 +3282,51 @@ class BoreliaApp {
     // ─── Sprint 26: Command Palette ─────────────────────────────
     openCmdPalette() {
         const overlay = document.getElementById('cmdPaletteOverlay');
+        if (!overlay) return;
         overlay.style.display = 'flex';
         const input = document.getElementById('cmdPaletteInput');
-        input.value = '';
-        input.focus();
+        if (input) input.value = '';
+        this._cmdSelectedIndex = 0;
         this._renderCmdResults('');
+        const dialog = overlay.querySelector('.cmd-palette') || overlay;
+        GeoFocusTrap.activate(dialog, '#cmdPaletteInput, [role="option"]');
+        input?.focus();
     }
 
     closeCmdPalette(event) {
-        if (event && event.target !== event.currentTarget) return;
-        document.getElementById('cmdPaletteOverlay').style.display = 'none';
+        const overlay = document.getElementById('cmdPaletteOverlay');
+        if (!overlay) return;
+        if (event && event.target !== overlay) return;
+        overlay.style.display = 'none';
+        const dialog = overlay.querySelector('.cmd-palette') || overlay;
+        GeoFocusTrap.deactivate(dialog);
     }
 
     filterCmdPalette(query) {
+        this._cmdSelectedIndex = 0;
         this._renderCmdResults(query);
+    }
+
+    _moveCmdSelection(delta) {
+        const list = this._cmdFiltered || [];
+        if (!list.length) return;
+        this._cmdSelectedIndex = ((this._cmdSelectedIndex || 0) + delta + list.length) % list.length;
+        const container = document.getElementById('cmdPaletteResults');
+        const els = container?.querySelectorAll('[data-command-index]') || [];
+        els.forEach((el, idx) => {
+            const active = idx === this._cmdSelectedIndex;
+            el.classList.toggle('active', active);
+            el.setAttribute('aria-selected', active ? 'true' : 'false');
+            if (active) el.scrollIntoView({ block: 'nearest' });
+        });
+    }
+
+    _executeSelectedCmd() {
+        const list = this._cmdFiltered || [];
+        const cmd = list[this._cmdSelectedIndex || 0];
+        if (!cmd) return;
+        this.closeCmdPalette();
+        cmd.run?.();
     }
 
     _renderCmdResults(query) {
@@ -2874,18 +3349,21 @@ class BoreliaApp {
             { label: 'Upload DLIS', icon: 'file-up', run: () => this.uploadDLIS() },
             { label: 'Upload LIS', icon: 'file-up', run: () => this.uploadLIS() },
             { label: 'Export Report', icon: 'file-down', run: () => this.exportReport() },
-            { label: 'Export PNG', icon: 'image', run: () => this._exportPNG() },
+            { label: 'Export PNG', icon: 'image', run: () => this.renderer?.exportPNG() },
             { label: 'Keyboard Shortcuts', icon: 'keyboard', run: () => this.openShortcutHelp(), shortcut: '?' },
         ];
         const q = query.toLowerCase();
         const filtered = q ? commands.filter(c => c.label.toLowerCase().includes(q)) : commands;
+        this._cmdFiltered = filtered;
+        if ((this._cmdSelectedIndex || 0) >= filtered.length) this._cmdSelectedIndex = 0;
         const container = document.getElementById('cmdPaletteResults');
-        container.innerHTML = filtered.map((c, index) =>
-            `<div class="cmd-palette-item" data-command-index="${index}">
+        container.innerHTML = filtered.map((c, index) => {
+            const active = index === (this._cmdSelectedIndex || 0);
+            return `<div class="cmd-palette-item ${active ? 'active' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-command-index="${index}">
                 <i data-lucide="${escapeHtml(c.icon)}"></i> ${escapeHtml(c.label)}
                 ${c.shortcut ? `<span class="shortcut">${escapeHtml(c.shortcut)}</span>` : ''}
-            </div>`
-        ).join('');
+            </div>`;
+        }).join('');
         container.querySelectorAll('[data-command-index]').forEach(el => {
             el.addEventListener('click', () => {
                 const command = filtered[Number(el.dataset.commandIndex)];
@@ -2920,7 +3398,7 @@ class BoreliaApp {
                     { label: 'Upload LAS', icon: 'upload', run: () => this.uploadLASForWell(wid) },
                     { label: 'Upload DLIS', icon: 'file-up', run: () => this.uploadDLISForWell(wid) },
                     { label: 'Upload LIS', icon: 'file-up', run: () => this.uploadLISForWell(wid) },
-                    { label: 'Export Report', icon: 'file-down', run: () => { this.currentWell = wid; this.exportReport(); } },
+                    { label: 'Export Report', icon: 'file-down', run: () => this.exportReport(wid) },
                     { label: 'Export Package', icon: 'package', run: () => this._exportPackage(wid) },
                     { separator: true },
                     { label: 'Delete Well', icon: 'trash-2', run: () => this.deleteWell(wid), danger: true },
@@ -2931,13 +3409,9 @@ class BoreliaApp {
 
     async _exportPackage(wid) {
         try {
-            const resp = await fetch(`/api/wells/${wid}/export-package`, { headers: this._authHeaders() });
-            const data = await resp.json();
+            const data = await this._api(`/wells/${wid}/export-package`);
             const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `well_${wid}_package.json`;
-            a.click();
+            downloadBlob(blob, `well_${wid}_package.json`);
             GeoToast.success('Package exported');
         } catch { GeoToast.error('Export failed'); }
     }
@@ -3066,9 +3540,9 @@ class BoreliaApp {
             </div>
             <div class="stats-card" style="flex:1">
                 <h4 style="color:var(--accent)">Wavelet</h4>
-                <div class="petro-stat"><span>Frequency</span><strong>${data.params.wavelet_freq} Hz</strong></div>
-                <div class="petro-stat"><span>Polarity</span><strong>${data.params.polarity}</strong></div>
-                <div class="petro-stat"><span>Phase</span><strong>${data.params.phase}°</strong></div>
+                <div class="petro-stat"><span>Frequency</span><strong>${escapeHtml(data.params.wavelet_freq)} Hz</strong></div>
+                <div class="petro-stat"><span>Polarity</span><strong>${escapeHtml(data.params.polarity)}</strong></div>
+                <div class="petro-stat"><span>Phase</span><strong>${escapeHtml(data.params.phase)}°</strong></div>
                 <div class="petro-stat"><span>Type</span><strong>Ricker</strong></div>
             </div>
             <div class="stats-card" style="flex:1">
@@ -3101,10 +3575,11 @@ class BoreliaApp {
             ctx.fillStyle = '#0a0e14';
             ctx.fillRect(0, 0, W, H);
 
-            const depth = data.depth;
+            const depth = data.depth || [];
             const twt = data.twt || [];
-            const dMin = Math.min(...depth);
-            const dMax = Math.max(...depth);
+            if (!depth.length) return;
+            const [dMin, dMaxRaw] = arrayMinMax(depth);
+            const dMax = dMaxRaw === dMin ? dMin + 1 : dMaxRaw;
 
             // Grid
             ctx.strokeStyle = 'rgba(42,52,70,0.5)';
@@ -3136,7 +3611,7 @@ class BoreliaApp {
             const synthW = pw * 0.35;
             const synthLeft = pad.left + aiW + 12;
             const synthCenter = synthLeft + synthW / 2;
-            const synthMax = Math.max(...data.synthetic.map(Math.abs)) || 1;
+            const synthMax = arrayMax((data.synthetic || []).map(Math.abs), 1) || 1;
 
             // Variable density background
             for (let i = 1; i < depth.length; i++) {
@@ -3176,8 +3651,7 @@ class BoreliaApp {
             // TWT-depth curve (right-mid)
             const twtW = pw * 0.2;
             const twtX0 = synthLeft + synthW + 14;
-            const twtMin = twt.length ? Math.min(...twt) : 0;
-            const twtMax = twt.length ? Math.max(...twt) : 1;
+            const [twtMin, twtMax] = twt.length ? arrayMinMax(twt) : [0, 1];
             ctx.strokeStyle = '#79c0ff';
             ctx.lineWidth = 1.4;
             ctx.beginPath();
@@ -3194,7 +3668,7 @@ class BoreliaApp {
             const wlt = data.wavelet?.amplitude || [];
             const wltT = data.wavelet?.time || [];
             const wltCenterX = wltX0 + wltW / 2;
-            const wltMax = Math.max(...wlt.map(Math.abs), 1e-9);
+            const wltMax = Math.max(arrayMax(wlt.map(Math.abs), 0), 1e-9);
             const wltTop = pad.top + 40;
             const wltH = ph - 80;
             ctx.strokeStyle = '#ff7b72';
@@ -3222,11 +3696,12 @@ class BoreliaApp {
             ctx.fillText('Wavelet', wltCenterX, pad.top - 5);
 
             if (wltT.length) {
+                const [wltTMin, wltTMax] = arrayMinMax(wltT);
                 ctx.textAlign = 'left';
                 ctx.font = '10px JetBrains Mono';
                 ctx.fillStyle = '#6b7a8d';
-                ctx.fillText(`${(Math.min(...wltT) * 1000).toFixed(1)} ms`, wltX0, wltTop + wltH + 14);
-                ctx.fillText(`${(Math.max(...wltT) * 1000).toFixed(1)} ms`, wltX0 + wltW - 46, wltTop + wltH + 14);
+                ctx.fillText(`${(wltTMin * 1000).toFixed(1)} ms`, wltX0, wltTop + wltH + 14);
+                ctx.fillText(`${(wltTMax * 1000).toFixed(1)} ms`, wltX0 + wltW - 46, wltTop + wltH + 14);
             }
 
             const baseImage = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -3247,15 +3722,13 @@ class BoreliaApp {
         if (!this.currentWell || !this.projects.length) { GeoToast.warn('Select a well first'); return; }
         GeoLoading.show('Finding analog wells...');
         try {
-            const pid = this.projects[0]?.id;
-            const resp = await fetch(`/api/projects/${pid}/well-analogs?reference_well_id=${this.currentWell.id}`, { headers: this._authHeaders() });
-            const data = await resp.json();
-            GeoLoading.hide();
-            if (data.detail) { GeoToast.error(data.detail); return; }
+            const pid = this.getActiveProjectId ? this.getActiveProjectId() : (this.currentProjectId ?? this.projects[0]?.id);
+            const data = await this._api(`/projects/${pid}/well-analogs?reference_well_id=${this.currentWell.id}`);
             this._renderAnalogs(data);
         } catch (e) {
+            GeoToast.error('Analog search failed: ' + (e.message || 'error'));
+        } finally {
             GeoLoading.hide();
-            GeoToast.error('Analog search failed');
         }
     }
 
@@ -3263,7 +3736,7 @@ class BoreliaApp {
         const container = document.getElementById('analogsResults');
         if (!container) return;
 
-        let html = `<div style="margin-bottom:16px"><span style="color:var(--accent);font-weight:600">Reference: ${data.reference_well}</span></div>`;
+        let html = `<div style="margin-bottom:16px"><span style="color:var(--accent);font-weight:600">Reference: ${escapeHtml(data.reference_well)}</span></div>`;
 
         if (!data.analogs.length) {
             html += '<div style="color:var(--text-muted);padding:20px;text-align:center">No other wells with matching curves found</div>';
@@ -3273,9 +3746,9 @@ class BoreliaApp {
                 const sim = (a.similarity * 100).toFixed(1);
                 const simColor = a.similarity > 0.8 ? 'var(--success)' : a.similarity > 0.5 ? 'var(--warning)' : 'var(--text-muted)';
                 html += `<tr>
-                    <td style="font-weight:600">${a.well_name}</td>
+                    <td style="font-weight:600">${escapeHtml(a.well_name)}</td>
                     <td style="color:${simColor};font-weight:600">${sim}%</td>
-                    <td>${a.matching_curves}</td>
+                    <td>${escapeHtml(a.matching_curves)}</td>
                     <td>${a.stats.GR?.mean?.toFixed(1) || '—'}</td>
                     <td>${a.stats.RT?.mean?.toFixed(1) || '—'}</td>
                     <td>${a.stats.NPHI?.mean?.toFixed(3) || '—'}</td>
@@ -3311,100 +3784,125 @@ class BoreliaApp {
     
     // Feature 4: Keyboard Navigation Pro
     _initProKeyboard() {
+        if (this._proKeyboardBound) return;
+        this._proKeyboardBound = true;
+        const views = ['viewer', 'crossplot', 'pickett', 'petrophysics', 'qc', 'statistics', 'correlation', 'sensitivity', 'facies'];
+
         document.addEventListener('keydown', (e) => {
-            const isTyping = ['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName);
-            if (isTyping) return;
-            const key = e.key.toLowerCase();
+            const target = e.target;
+            const targetTag = target?.tagName;
+            const isTyping = targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT' || !!target?.isContentEditable;
+            const cmdOpen = document.getElementById('cmdPaletteOverlay')?.style.display === 'flex';
+            const shortcutOpen = document.getElementById('shortcutModal')?.style.display === 'flex';
+            const modalOpen = document.getElementById('modalOverlay')?.style.display === 'flex';
+            const pxModalOpen = document.getElementById('pxModal') && !document.getElementById('pxModal').hidden;
+
+            if (cmdOpen) {
+                if (e.key === 'ArrowDown') { e.preventDefault(); this._moveCmdSelection(1); return; }
+                if (e.key === 'ArrowUp') { e.preventDefault(); this._moveCmdSelection(-1); return; }
+                if (e.key === 'Enter') { e.preventDefault(); this._executeSelectedCmd(); return; }
+                if (e.key === 'Escape') { e.preventDefault(); this.closeCmdPalette(); return; }
+                return;
+            }
+
+            if (e.key === 'Escape') {
+                if (GeoModal._resolve || modalOpen) GeoModal.close();
+                if (shortcutOpen) this.closeShortcutHelp();
+                if (pxModalOpen && window.PxModal) window.PxModal.close();
+                this._closeAllNavGroups();
+                return;
+            }
+
+            if (shortcutOpen || modalOpen || pxModalOpen) return;
+
+            if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+                const lk = e.key.toLowerCase();
+                if (lk === 'k' && !isTyping) { e.preventDefault(); this.openCmdPalette(); return; }
+                if (lk === 'z' && !isTyping) { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
+                if (lk === 'y' && !isTyping) { e.preventDefault(); this.redo(); return; }
+                if (lk === 's' && !isTyping) { e.preventDefault(); this._saveCurrentAnnotations(); return; }
+                if (lk === 'e' && !isTyping) { e.preventDefault(); this._exportLAS(); return; }
+                if (lk === 'u' && !isTyping) { e.preventDefault(); this.uploadLAS(); return; }
+            }
+
+            if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+
+            if (e.key >= '1' && e.key <= '9') {
+                const v = views[parseInt(e.key, 10) - 1];
+                if (v) { e.preventDefault(); this.switchView(v); }
+                return;
+            }
+
             const range = this.renderer ? (this.renderer.viewStop - this.renderer.viewStart) : 100;
-            const step = range * 0.1;
+            const shift = range * 0.25;
             const pageStep = range * 0.8;
-            
-            switch(key) {
-                case 'g': this._toggleCurveTrack('GR'); e.preventDefault(); break;
-                case 'r': if (!e.ctrlKey) { this._toggleCurveTrack('RT'); e.preventDefault(); } break;
-                case 'p': this._toggleCurveTrack('NPHI'); e.preventDefault(); break;
-                case 'arrowdown':
+
+            switch (e.key) {
+                case '?': e.preventDefault(); this.openShortcutHelp(); break;
+                case 'ArrowUp':
+                    if (this.renderer) { e.preventDefault(); this.renderer.setView(this.renderer.viewStart - shift, this.renderer.viewStop - shift); }
+                    break;
+                case 'ArrowDown':
+                    if (this.renderer) { e.preventDefault(); this.renderer.setView(this.renderer.viewStart + shift, this.renderer.viewStop + shift); }
+                    break;
+                case 'PageUp':
+                    if (this.renderer) { e.preventDefault(); this.renderer.setView(this.renderer.viewStart - pageStep, this.renderer.viewStop - pageStep); }
+                    break;
+                case 'PageDown':
+                    if (this.renderer) { e.preventDefault(); this.renderer.setView(this.renderer.viewStart + pageStep, this.renderer.viewStop + pageStep); }
+                    break;
+                case '+': case '=':
                     if (this.renderer) {
-                        this.renderer.viewStart += step;
-                        this.renderer.viewStop += step;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
-                case 'arrowup':
-                    if (this.renderer) {
-                        this.renderer.viewStart -= step;
-                        this.renderer.viewStop -= step;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
-                case 'pagedown':
-                    if (this.renderer) {
-                        this.renderer.viewStart += pageStep;
-                        this.renderer.viewStop += pageStep;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
-                case 'pageup':
-                    if (this.renderer) {
-                        this.renderer.viewStart -= pageStep;
-                        this.renderer.viewStop -= pageStep;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
-                case '=': case '+':
-                    if (this.renderer) {
+                        e.preventDefault();
                         const mid = (this.renderer.viewStart + this.renderer.viewStop) / 2;
-                        const newRange = range * 0.7;
-                        this.renderer.viewStart = mid - newRange/2;
-                        this.renderer.viewStop = mid + newRange/2;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
+                        const nr = range * 0.75;
+                        this.renderer.setView(mid - nr / 2, mid + nr / 2);
                     }
-                    e.preventDefault(); break;
+                    break;
                 case '-':
                     if (this.renderer) {
+                        e.preventDefault();
                         const mid = (this.renderer.viewStart + this.renderer.viewStop) / 2;
-                        const newRange = range * 1.4;
-                        this.renderer.viewStart = mid - newRange/2;
-                        this.renderer.viewStop = mid + newRange/2;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
+                        const nr = range * 1.33;
+                        this.renderer.setView(mid - nr / 2, mid + nr / 2);
                     }
-                    e.preventDefault(); break;
-                case 'home':
-                    if (this.renderer && this.renderer.depthData?.length) {
-                        this.renderer.viewStart = this.renderer.depthData[0];
-                        this.renderer.viewStop = this.renderer.viewStart + range;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
-                case 'end':
-                    if (this.renderer && this.renderer.depthData?.length) {
-                        this.renderer.viewStop = this.renderer.depthData[this.renderer.depthData.length-1];
-                        this.renderer.viewStart = this.renderer.viewStop - range;
-                        this.renderer.requestRender();
-                        this.renderer._updateDepthInputs();
-                    }
-                    e.preventDefault(); break;
+                    break;
+                case 'Home': e.preventDefault(); this._jumpToWellBoundary(false); break;
+                case 'End': e.preventDefault(); this._jumpToWellBoundary(true); break;
+                case 'f': case 'F': e.preventDefault(); this._toggleFullscreenViewer(); break;
+                case 'l': case 'L': e.preventDefault(); this.toggleLithTrack(); break;
+                case 'd': case 'D': e.preventDefault(); this._toggleDetailsPanels(); break;
+                case 'a': case 'A': e.preventDefault(); this._autoScale(); break;
+                case 'v': case 'V': e.preventDefault(); this._toggleAutoLithology(); break;
+                case 'c': case 'C': e.preventDefault(); this._toggleCoreOverlay(); break;
+                case 't': case 'T': e.preventDefault(); this._toggleDepthRulerPick(); break;
+                case 'r': case 'R':
+                    e.preventDefault();
+                    if (this.renderer) this.renderer.render();
+                    GeoToast.info('Refreshed');
+                    break;
+                case 'g': case 'G': e.preventDefault(); this._showCurveLegend(); break;
+                case 'b': case 'B': e.preventDefault(); this._toggleFormationLines(); break;
+                case 'e': case 'E': e.preventDefault(); this._showRenderMetrics(); break;
+                case 'p': case 'P': e.preventDefault(); this._toggleCurveTrack('NPHI'); break;
             }
         });
     }
-    
+
     _toggleCurveTrack(curve) {
-        // Toggle visibility of a curve type in the viewer
-        const cfg = this.renderer?.curveConfig;
+        if (!this.renderer) return;
+        if (typeof this.renderer.toggleCurve === 'function') {
+            this.renderer.toggleCurve(curve);
+            return;
+        }
+        const cfg = this.renderer.curveConfig;
         if (!cfg) return;
         for (const [mnem, c] of Object.entries(cfg)) {
             if (mnem === curve || mnem.startsWith(curve)) {
                 c.hidden = !c.hidden;
             }
         }
-        this.renderer?.requestRender();
+        this.renderer.render();
     }
 
     // Feature 5: Session Save/Restore
@@ -3443,11 +3941,12 @@ class BoreliaApp {
             const runs = await this._api(`/wells/${wellId}/log-runs`);
             if (!runs.length) return;
             const run = runs[runs.length-1];
-            const resp = await fetch(`/api/log-runs/${run.id}/data-decimated?max_points=200&curve_mnemonics=GR`, { headers: this._authHeaders() });
+            const resp = await window.boreliaFetch(`/api/log-runs/${run.id}/data-decimated?max_points=200&curve_mnemonics=GR`);
             if (!resp.ok) return;
             const data = await resp.json();
-            const gr = data.GR || data.data?.GR || [];
-            if (gr.length < 2) return;
+            const gr = data.curves?.GR || data.GR || data.data?.GR || [];
+            const validGr = gr.filter(v => v != null && Number.isFinite(v));
+            if (validGr.length < 2) return;
             
             const canvas = this._thumbCanvas;
             const ctx = canvas.getContext('2d');
@@ -3456,8 +3955,7 @@ class BoreliaApp {
             ctx.fillRect(0, 0, 200, 120);
             
             // Draw mini GR curve
-            const min = Math.min(...gr.filter(v => v != null));
-            const max = Math.max(...gr.filter(v => v != null));
+            const [min, max] = arrayMinMax(validGr);
             ctx.strokeStyle = '#2ea043';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
@@ -3482,8 +3980,10 @@ class BoreliaApp {
 
     // Feature 11: Recent Wells & Favorites
     _initFavorites() {
-        this._favorites = JSON.parse(localStorage.getItem('borelia_favorites') || '[]');
-        this._recentWells = JSON.parse(localStorage.getItem('borelia_recent') || '[]');
+        const favs = safeJsonParse(localStorage.getItem('borelia_favorites'), []);
+        const recents = safeJsonParse(localStorage.getItem('borelia_recent'), []);
+        this._favorites = Array.isArray(favs) ? favs : [];
+        this._recentWells = Array.isArray(recents) ? recents : [];
     }
     
     toggleFavorite(wellId) {
@@ -3518,13 +4018,13 @@ class BoreliaApp {
         if (favWells.length > 0) {
             html += '<div style="font-size:10px;color:#8b949e;margin-bottom:4px">⭐ Favorites</div>';
             for (const w of favWells) {
-                html += '<span style="cursor:pointer;color:#f0883e;font-size:11px;margin-right:8px" data-action="app.selectWell" data-args="[' + w.id + ']">' + escapeHtml(w.name) + '</span>';
+                html += '<span style="cursor:pointer;color:#f0883e;font-size:11px;margin-right:8px" data-action="app.selectWell" data-args="[' + Number(w.id) + ']">' + escapeHtml(w.name) + '</span>';
             }
         }
         if (recent.length > 0) {
             html += '<div style="font-size:10px;color:#8b949e;margin-top:4px">🕐 Recent</div>';
             for (const r of recent) {
-                html += '<span style="cursor:pointer;color:#58a6ff;font-size:11px;margin-right:8px" data-action="app.selectWell" data-args="[' + r.id + ']">' + escapeHtml(r.name) + '</span>';
+                html += '<span style="cursor:pointer;color:#58a6ff;font-size:11px;margin-right:8px" data-action="app.selectWell" data-args="[' + Number(r.id) + ']">' + escapeHtml(r.name) + '</span>';
             }
         }
         favSection.innerHTML = html;
@@ -3534,14 +4034,15 @@ class BoreliaApp {
     _initDoubleClickTop() {
         if (this.renderer) {
             this.renderer.onDoubleClick = async (depth) => {
+                if (!this.currentWell) return GeoToast.warn('Select a well first');
                 const name = prompt('Formation name at ' + depth.toFixed(1) + ':');
                 if (!name) return;
                 try {
                     await this._api(`/wells/${this.currentWell.id}/tops`, {
                         method: 'POST', body: JSON.stringify({formation_name: name, depth: depth})
                     });
-                    await this._loadTops();
-                    this.renderer.requestRender();
+                    await this._loadFormationTops();
+                    this.renderer.render();
                     GeoToast.success('Top added: ' + name + ' @ ' + depth.toFixed(1));
                 } catch(e) {
                     GeoToast.error('Failed: ' + e.message);
@@ -3607,7 +4108,7 @@ class BoreliaApp {
 
             const html = `
                 <div style="padding:16px;min-width:280px">
-                    <h3 style="margin:0 0 12px;color:#58a6ff;font-size:14px">Edit Scale: ${mnemonic}</h3>
+                    <h3 style="margin:0 0 12px;color:#58a6ff;font-size:14px">Edit Scale: ${escapeHtml(mnemonic)}</h3>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
                         <label style="color:#8b949e;font-size:11px">Min
                             <input type="number" id="scaleMinInput" value="${isReverse ? scale[1] : scale[0]}" step="any" style="width:100%;background:#161b22;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:6px;margin-top:2px">
@@ -3630,7 +4131,7 @@ class BoreliaApp {
                     </div>
                 </div>`;
 
-            GeoModal.show(html);
+            GeoModal.showHtml(html);
             document.getElementById('scaleApplyBtn')?.addEventListener('click', () => {
                 const minVal = parseFloat(document.getElementById('scaleMinInput').value);
                 const maxVal = parseFloat(document.getElementById('scaleMaxInput').value);
@@ -3681,19 +4182,29 @@ class BoreliaApp {
 
     // ─── Feature 7: Core Data Overlay Toggle ──────────────
     _showCoreOverlay = false;
+    _coreDataWellId = null;
 
     async _toggleCoreOverlay() {
         if (!this.renderer || !this.currentWell) return;
         this._showCoreOverlay = !this._showCoreOverlay;
         this.renderer._showCoreOverlay = this._showCoreOverlay;
-        if (this._showCoreOverlay && !this._coreDataLoaded) {
+        if (this._showCoreOverlay && this._coreDataWellId !== this.currentWell.id) {
             try {
-                const data = await this._api(`/wells/${this.currentWell.id}/core-data`);
-                this.renderer.setCoreData(data?.points || data || []);
-                this._coreDataLoaded = true;
+                const raw = await this._api(`/wells/${this.currentWell.id}/core/plugs`);
+                const list = Array.isArray(raw) ? raw : (raw?.points || []);
+                const points = list
+                    .map(p => ({
+                        ...p,
+                        depth: p.matched_log_md ?? p.depth_md ?? p.depth,
+                        porosity: p.porosity,
+                        permeability: p.perm_klin ?? p.perm_air ?? p.permeability,
+                    }))
+                    .filter(p => Number.isFinite(Number(p.depth)));
+                this.renderer.setCoreData(points);
+                this._coreDataWellId = this.currentWell.id;
             } catch {
                 this.renderer.setCoreData([]);
-                this._coreDataLoaded = true;
+                this._coreDataWellId = this.currentWell.id;
             }
         }
         this.renderer.render();
@@ -3749,14 +4260,14 @@ class BoreliaApp {
     _showRenderMetrics() {
         if (!this.renderer) return;
         const m = this.renderer.getRenderMetrics();
-        GeoModal.show(`
+        GeoModal.showHtml(`
             <div style="padding:16px;min-width:300px">
                 <h3 style="margin:0 0 12px;color:#58a6ff;font-size:14px">Render Metrics</h3>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px">
-                    <div style="color:#8b949e">Total samples</div><div style="color:#c9d1d9;text-align:right">${m.total_samples.toLocaleString()}</div>
-                    <div style="color:#8b949e">Visible samples</div><div style="color:#c9d1d9;text-align:right">${m.visible_samples.toLocaleString()}</div>
-                    <div style="color:#8b949e">Rendered (stride ${m.stride})</div><div style="color:#c9d1d9;text-align:right">${m.rendered_samples.toLocaleString()}</div>
-                    <div style="color:#8b949e">Zoom window</div><div style="color:#c9d1d9;text-align:right">${m.zoom_ft} ft</div>
+                    <div style="color:#8b949e">Total samples</div><div style="color:#c9d1d9;text-align:right">${escapeHtml(m.total_samples.toLocaleString())}</div>
+                    <div style="color:#8b949e">Visible samples</div><div style="color:#c9d1d9;text-align:right">${escapeHtml(m.visible_samples.toLocaleString())}</div>
+                    <div style="color:#8b949e">Rendered (stride ${escapeHtml(m.stride)})</div><div style="color:#c9d1d9;text-align:right">${escapeHtml(m.rendered_samples.toLocaleString())}</div>
+                    <div style="color:#8b949e">Zoom window</div><div style="color:#c9d1d9;text-align:right">${escapeHtml(m.zoom_ft)} ft</div>
                     <div style="color:#8b949e">View start</div><div style="color:#c9d1d9;text-align:right">${m.view_start.toFixed(1)} ft</div>
                     <div style="color:#8b949e">View stop</div><div style="color:#c9d1d9;text-align:right">${m.view_stop.toFixed(1)} ft</div>
                 </div>
@@ -3783,16 +4294,16 @@ class BoreliaApp {
         for (const c of legend) {
             const scaleStr = c.log ? `[${c.scale[0]}, ${c.scale[1]}] log` : `[${c.scale[0]}, ${c.scale[1]}]`;
             html += `<tr style="border-bottom:1px solid #21262d">
-                <td style="padding:4px"><span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:${c.color}"></span></td>
+                <td style="padding:4px"><span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:${safeColor(c.color, '#58a6ff')}"></span></td>
                 <td style="padding:4px;color:#c9d1d9;font-weight:bold">${escapeHtml(c.mnemonic)}</td>
-                <td style="padding:4px;color:#8b949e">${c.track}</td>
-                <td style="padding:4px;color:#8b949e;text-align:right">${scaleStr}</td>
-                <td style="padding:4px;color:#8b949e;text-align:right">${c.samples.toLocaleString()}</td>
+                <td style="padding:4px;color:#8b949e">${escapeHtml(c.track)}</td>
+                <td style="padding:4px;color:#8b949e;text-align:right">${escapeHtml(scaleStr)}</td>
+                <td style="padding:4px;color:#8b949e;text-align:right">${Number(c.samples).toLocaleString()}</td>
                 <td style="padding:4px;color:#c9d1d9;text-align:right">${c.mean != null ? c.mean.toFixed(2) : '-'}</td>
             </tr>`;
         }
         html += '</table></div>';
-        GeoModal.show(html);
+        GeoModal.showHtml(html);
     }
 
     // ─── Feature 18: Client Handoff Bundle ─────────────────
@@ -3817,6 +4328,10 @@ class BoreliaApp {
         };
         this.renderer.onDepthHover = (depth) => {
             this._publishDepthSync(depth, 'viewer');
+        };
+        this.renderer.onZoneBoundaryEdit = () => {
+            this._saveZones?.().catch(() => {});
+            this._renderZonesList?.();
         };
     }
 }

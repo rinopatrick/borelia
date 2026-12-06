@@ -22,13 +22,21 @@
       add(this._opts.cancelLabel || 'Cancel', 'px-secondary', () => this.close());
       if (this._opts.secondaryLabel) add(this._opts.secondaryLabel, 'px-secondary', () => this._opts.onSecondary?.());
       if (this._opts.primaryLabel) add(this._opts.primaryLabel, 'px-primary', () => this._opts.onPrimary?.());
-      $('pxModal').hidden = false;
-      const focus = $('pxModalBody').querySelector('textarea, input, button');
-      (focus || foot.querySelector('button'))?.focus();
+      const modal = $('pxModal');
+      if (modal) modal.hidden = false;
+      const dialog = modal?.querySelector('.px-modal-dialog, .px-modal-card, .modal') || modal;
+      if (window.GeoFocusTrap && dialog) {
+        window.GeoFocusTrap.activate(dialog, 'textarea, input, select, button');
+      } else {
+        const focus = $('pxModalBody')?.querySelector('textarea, input, button');
+        (focus || foot.querySelector('button'))?.focus();
+      }
     },
     close() {
       const modal = $('pxModal');
       if (!modal) return;
+      const dialog = modal.querySelector('.px-modal-dialog, .px-modal-card, .modal') || modal;
+      if (window.GeoFocusTrap && dialog) window.GeoFocusTrap.deactivate(dialog);
       modal.hidden = true;
       $('pxModalBody').innerHTML = '';
       $('pxModalFoot').innerHTML = '';

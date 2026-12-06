@@ -62,6 +62,10 @@ class LogRenderer {
 
         // Run overlay state (same-track run comparison)
         this.overlayData = null;
+        this._hiddenTracks = new Set();
+        this._hiddenCurves = new Set();
+        this.unitMode = 'native';
+        this.sourceDepthUnit = 'FT';
 
         // Colors
         this.colors = {
@@ -105,6 +109,11 @@ class LogRenderer {
         this.canvas.addEventListener('mousedown', (e) => this._onMouseDown(e));
         this.canvas.addEventListener('dblclick', (e) => this._onDoubleClick(e));
         this.canvas.addEventListener('mouseup', (e) => this._onMouseUp(e));
+        window.addEventListener('mouseup', (e) => {
+            if (this._zoneEditState || this._resizeState || this._dragCurve || this._dragStart) {
+                this._onMouseUp(e);
+            }
+        });
 
         window.addEventListener('resize', () => {
             this._setupCanvas();
@@ -159,6 +168,89 @@ class LogRenderer {
         this.render();
     }
 
+    setUnitMode(mode = 'native', sourceDepthUnit = null) {
+        this.unitMode = (mode === 'metric' || mode === 'si') ? 'si' : 'native';
+        if (sourceDepthUnit) {
+            this.sourceDepthUnit = String(sourceDepthUnit).trim().toUpperCase().startsWith('M') ? 'M' : 'FT';
+        }
+        this.requestRender();
+    }
+
+    _displayDepthUnit() {
+        if (this.unitMode === 'si') return 'M';
+        return this.sourceDepthUnit === 'M' ? 'M' : 'FT';
+    }
+
+    _toDisplayDepth(depth) {
+        const d = Number(depth);
+        if (!Number.isFinite(d)) return d;
+        if (this.unitMode === 'si' && this.sourceDepthUnit !== 'M') return d * 0.3048;
+        return d;
+    }
+
+    _convertCurveValue(val, mnemonic) {
+        const v = Number(val);
+        if (!Number.isFinite(v) || this.unitMode !== 'si') return val;
+        const cfg = this.curveConfig?.[mnemonic] || {};
+        const unit = String(cfg.unit || '').trim().toLowerCase();
+        const m = String(mnemonic || '').toUpperCase();
+        if (['DEPT', 'DEPTH', 'MD', 'TVD'].includes(m)) {
+            return (unit === 'm' || this.sourceDepthUnit === 'M') ? v : v * 0.3048;
+        }
+        if (['DT', 'DTC', 'DTP', 'DTS'].includes(m)) {
+            return unit.includes('/m') ? v : v / 0.3048;
+        }
+        if (['RHOB', 'RHOZ'].includes(m)) {
+            return (unit.includes('kg') || unit.includes('g/l')) ? v : v * 1000;
+        }
+        return v;
+    }
+
+    _isTrackHidden(track, trackIdx = null) {
+        if (!track) return false;
+        return !!(this._hiddenTracks?.has(track.name) || (trackIdx != null && this._hiddenTracks?.has(trackIdx)));
+    }
+
+    _isCurveHidden(mnemonic) {
+        return !!(this._hiddenCurves?.has(mnemonic) || this.curveConfig?.[mnemonic]?.hidden);
+    }
+
+    _visibleTracks() {
+        return (this.tracks || []).filter((t, idx) => !this._isTrackHidden(t, idx));
+    }
+
+    _visibleTrackEntries() {
+        const out = [];
+        for (let i = 0; i < (this.tracks || []).length; i++) {
+            if (!this._isTrackHidden(this.tracks[i], i)) out.push({ track: this.tracks[i], index: i });
+        }
+        return out;
+    }
+
+    toggleTrack(nameOrIdx) {
+        if (!this._hiddenTracks) this._hiddenTracks = new Set();
+        if (this._hiddenTracks.has(nameOrIdx)) this._hiddenTracks.delete(nameOrIdx);
+        else this._hiddenTracks.add(nameOrIdx);
+        this.render();
+    }
+
+    toggleCurve(mnemonic) {
+        if (!this._hiddenCurves) this._hiddenCurves = new Set();
+        if (this._hiddenCurves.has(mnemonic)) {
+            this._hiddenCurves.delete(mnemonic);
+            if (this.curveConfig?.[mnemonic]) this.curveConfig[mnemonic].hidden = false;
+        } else {
+            this._hiddenCurves.add(mnemonic);
+            if (this.curveConfig?.[mnemonic]) this.curveConfig[mnemonic].hidden = true;
+        }
+        this.render();
+    }
+
+    _getTrackStartX() {
+        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
+        return this.margin.left + this.depthTrackWidth + lithTrackWidth;
+    }
+
     _autoFitView() {
         if (this.depthData.length > 0) {
             this.viewStart = this.depthData[0];
@@ -196,11 +288,17 @@ class LogRenderer {
 
         // Feature 16: Zone boundary drag
         if (this._zoneEditState) {
-            const depth = this._yToDepth(this.mouseY);
-            if (depth > 0) {
-                const zone = this.zones[this._zoneEditState.zoneIdx];
-                if (this._zoneEditState.boundary === 'top') zone.top = depth;
-                else zone.bottom = depth;
+            const rawDepth = this._yToDepth(this.mouseY);
+            const zone = this.zones[this._zoneEditState.zoneIdx];
+            if (zone && rawDepth > 0) {
+                const dataMin = this.depthData?.length ? this.depthData[0] : 0;
+                const dataMax = this.depthData?.length ? this.depthData[this.depthData.length - 1] : Math.max(this.viewStop, rawDepth);
+                const clamped = Math.max(dataMin, Math.min(dataMax, rawDepth));
+                if (this._zoneEditState.boundary === 'top') {
+                    zone.top = Math.min(clamped, zone.bottom - 0.5);
+                } else {
+                    zone.bottom = Math.max(clamped, zone.top + 0.5);
+                }
                 this.render();
             }
             return;
@@ -231,7 +329,7 @@ class LogRenderer {
         const zoneBound = this._getZoneBoundaryAt(this.mouseY);
         if (borderIdx >= 0 && this.mouseY < this.margin.top - 15) {
             this.canvas.style.cursor = 'col-resize';
-        } else if (zoneBound && this.mouseX > this.margin.left + this.depthTrackWidth) {
+        } else if (zoneBound && this.mouseX > this._getTrackStartX()) {
             this.canvas.style.cursor = 'ns-resize';
         } else if (this._getCurveLabelAtPos(this.mouseX, this.mouseY)) {
             this.canvas.style.cursor = 'grab';
@@ -282,7 +380,7 @@ class LogRenderer {
 
         // Feature 16: Zone boundary editing - check if near zone line
         const zoneBound = this._getZoneBoundaryAt(y);
-        if (zoneBound && x > this.margin.left + this.depthTrackWidth) {
+        if (zoneBound && x > this._getTrackStartX()) {
             this._zoneEditState = { ...zoneBound, startY: e.clientY };
             e.preventDefault();
             return;
@@ -302,11 +400,12 @@ class LogRenderer {
     _onMouseUp(e) {
         // Feature 16: Zone boundary edit end
         if (this._zoneEditState) {
-            const zone = this.zones[this._zoneEditState.zoneIdx];
+            const { zoneIdx } = this._zoneEditState;
+            const zone = this.zones[zoneIdx];
             this._zoneEditState = null;
             this.canvas.style.cursor = 'default';
             if (typeof this.onZoneBoundaryEdit === 'function') {
-                this.onZoneBoundaryEdit(this._zoneEditState?.zoneIdx ?? -1, zone);
+                this.onZoneBoundaryEdit(zoneIdx ?? -1, zone);
             }
             return;
         }
@@ -380,20 +479,17 @@ class LogRenderer {
             }
         }
         // Check if click is in the track area
-        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
-        const startX = this.margin.left + this.depthTrackWidth + lithTrackWidth;
+        const startX = this._getTrackStartX();
         if (x >= startX && typeof this.onDoubleClick === 'function') {
             this.onDoubleClick(depth, x, y);
         }
     }
 
     _getCurveAtHeaderPos(x, y) {
-        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
-        let trackX = this.margin.left + this.depthTrackWidth + lithTrackWidth;
-        for (let t = 0; t < this.tracks.length; t++) {
-            const track = this.tracks[t];
+        let trackX = this._getTrackStartX();
+        for (const { track, index: t } of this._visibleTrackEntries()) {
             if (x >= trackX && x <= trackX + track.width) {
-                const activeCurves = track.curves.filter(m => this.curveData[m] && this.curveData[m].length > 0);
+                const activeCurves = track.curves.filter(m => !this._isCurveHidden(m) && this.curveData[m] && this.curveData[m].length > 0);
                 let cy = 33;
                 for (const mnemonic of activeCurves) {
                     if (y >= cy - 8 && y <= cy + 4) {
@@ -412,10 +508,9 @@ class LogRenderer {
     _resizeState = null;
 
     _getTrackBorderX(x) {
-        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
-        let trackX = this.margin.left + this.depthTrackWidth + lithTrackWidth;
-        for (let t = 0; t < this.tracks.length; t++) {
-            trackX += this.tracks[t].width;
+        let trackX = this._getTrackStartX();
+        for (const { track, index: t } of this._visibleTrackEntries()) {
+            trackX += track.width;
             if (Math.abs(x - trackX) < 6) return t;
         }
         return -1;
@@ -431,11 +526,10 @@ class LogRenderer {
     }
 
     _getTrackAtX(x) {
-        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
-        let trackX = this.margin.left + this.depthTrackWidth + lithTrackWidth;
-        for (let t = 0; t < this.tracks.length; t++) {
-            if (x >= trackX && x <= trackX + this.tracks[t].width) return t;
-            trackX += this.tracks[t].width;
+        let trackX = this._getTrackStartX();
+        for (const { track, index: t } of this._visibleTrackEntries()) {
+            if (x >= trackX && x <= trackX + track.width) return t;
+            trackX += track.width;
         }
         return -1;
     }
@@ -627,15 +721,20 @@ class LogRenderer {
             if (d < minDist) { minDist = d; idx = i; }
         }
 
-        let html = `<div class="tt-depth">${this.depthData[idx]?.toFixed(2)} ${this._depthUnit()}</div>`;
-        for (const track of this.tracks) {
+        const esc = window.escapeHtml || (v => String(v ?? ''));
+        const safeCol = window.safeColor || (v => String(v || '#8b949e'));
+        const dispDepth = this._toDisplayDepth(this.depthData[idx]);
+        let html = `<div class="tt-depth">${Number.isFinite(dispDepth) ? dispDepth.toFixed(2) : '—'} ${esc(this._depthUnit())}</div>`;
+        for (const { track } of this._visibleTrackEntries()) {
             for (const mnemonic of track.curves) {
+                if (this._isCurveHidden(mnemonic)) continue;
                 if (this.curveData[mnemonic] && this.curveData[mnemonic][idx] !== null && this.curveData[mnemonic][idx] !== undefined) {
                     const cfg = this.curveConfig[mnemonic] || {};
-                    const color = cfg.color || '#8b949e';
-                    const val = this.curveData[mnemonic][idx];
-                    const unit = cfg.unit || '';
-                    html += `<div class="tt-row"><span class="tt-dot" style="background:${color}"></span><span class="tt-mnem">${mnemonic}</span><span class="tt-val">${val.toFixed(4)}</span><span class="tt-unit">${unit}</span></div>`;
+                    const color = safeCol(cfg.color, '#8b949e');
+                    const rawVal = this.curveData[mnemonic][idx];
+                    const dispVal = this._convertCurveValue(rawVal, mnemonic);
+                    const unit = (this.unitMode === 'si' && ['RHOB', 'RHOZ'].includes(mnemonic)) ? 'kg/m3' : (this.unitMode === 'si' && ['DT', 'DTC', 'DTP', 'DTS'].includes(mnemonic)) ? 'us/m' : (cfg.unit || '');
+                    html += `<div class="tt-row"><span class="tt-dot" style="background:${color}"></span><span class="tt-mnem">${esc(mnemonic)}</span><span class="tt-val">${Number.isFinite(Number(dispVal)) ? Number(dispVal).toFixed(4) : '—'}</span><span class="tt-unit">${esc(unit)}</span></div>`;
                 }
             }
         }
@@ -660,8 +759,7 @@ class LogRenderer {
     }
 
     _depthUnit() {
-        const wells = document.getElementById('depthUnit');
-        return wells?.textContent || 'FT';
+        return this._displayDepthUnit();
     }
 
     requestRender() {
@@ -690,11 +788,12 @@ class LogRenderer {
         ctx.fillRect(0, 0, w, h);
 
         // Calculate layout
-        const totalTrackWidth = this.tracks.reduce((s, t) => s + t.width, 0);
+        const visibleEntries = this._visibleTrackEntries();
+        const totalTrackWidth = visibleEntries.reduce((s, { track }) => s + track.width, 0);
         const completionTrackWidth = this.showCompletionTrack ? this.completionTrackWidth : 0;
         const totalPlotWidth = totalTrackWidth + completionTrackWidth;
-        const lithTrackWidth = (this._showLithology && this.lithologyData?.lith_code?.length) ? 46 : 0;
-        const startX = this.margin.left + this.depthTrackWidth + lithTrackWidth;
+        const startX = this._getTrackStartX();
+        const lithTrackWidth = startX - (this.margin.left + this.depthTrackWidth);
         const plotTop = this.margin.top;
         const plotBottom = h - this.margin.bottom;
         const plotHeight = plotBottom - plotTop;
@@ -733,8 +832,7 @@ class LogRenderer {
 
         // Draw tracks
         let trackX = startX;
-        for (let t = 0; t < this.tracks.length; t++) {
-            const track = this.tracks[t];
+        for (const { track, index: t } of visibleEntries) {
             this._drawTrack(ctx, track, t, trackX, plotTop, plotBottom, track.width);
             trackX += track.width;
         }
@@ -775,7 +873,7 @@ class LogRenderer {
                 ctx.fillStyle = this.colors.cursorLine;
                 ctx.font = 'bold 11px IBM Plex Mono';
                 ctx.textAlign = 'right';
-                ctx.fillText(this.hoverDepth.toFixed(1), this.margin.left + this.depthTrackWidth - 5, this.mouseY - 4);
+                ctx.fillText(this._toDisplayDepth(this.hoverDepth).toFixed(1), this.margin.left + this.depthTrackWidth - 5, this.mouseY - 4);
             }
             
             // Formation top snap indicator
@@ -802,10 +900,11 @@ class LogRenderer {
             // Curve value readout at cursor per track
             if (this.mouseX > startX) {
                 let tX = startX;
-                for (const track of this.tracks) {
+                for (const { track } of visibleEntries) {
                     if (this.mouseX >= tX && this.mouseX <= tX + track.width) {
                         let yi = 0;
                         for (const mnemonic of track.curves) {
+                            if (this._isCurveHidden(mnemonic)) continue;
                             const data = this.curveData[mnemonic];
                             if (!data) continue;
                             let nearIdx = 0, minD = Infinity;
@@ -816,10 +915,11 @@ class LogRenderer {
                             const val = data[nearIdx];
                             if (val != null && !isNaN(val)) {
                                 const cfg = this.curveConfig[mnemonic] || {};
+                                const dispVal = this._convertCurveValue(val, mnemonic);
                                 ctx.fillStyle = cfg.color || '#58a6ff';
                                 ctx.font = '10px IBM Plex Mono';
                                 ctx.textAlign = 'center';
-                                ctx.fillText(val.toFixed(2), this.mouseX, plotTop + 14 + yi * 13);
+                                ctx.fillText(Number(dispVal).toFixed(2), this.mouseX, plotTop + 14 + yi * 13);
                             }
                             yi++;
                         }
@@ -862,11 +962,40 @@ class LogRenderer {
 
     _drawEditOverlay(ctx) {
         if (!this.editOverlay?.enabled) return;
+        const plotTop = this.margin.top;
+        const plotBottom = this.height - this.margin.bottom;
+        const trackMap = new Map();
+        let tx = this._getTrackStartX();
+        for (const { track } of this._visibleTrackEntries()) {
+            for (const mn of track.curves) {
+                trackMap.set(mn, { track, trackX: tx });
+            }
+            tx += track.width;
+        }
+        const projectPt = (p, fallbackMnemonic) => {
+            if (Number.isFinite(Number(p?.depth)) && Number.isFinite(Number(p?.value))) {
+                const depth = Number(p.depth);
+                if (depth < this.viewStart || depth > this.viewStop) return null;
+                const mn = p.mnemonic || fallbackMnemonic;
+                const layout = trackMap.get(mn);
+                if (!layout) return null;
+                const cfg = this.curveConfig[mn] || {};
+                const scale = cfg.scale || [0, 100];
+                const useLog = !!(cfg.log ?? layout.track.log);
+                const x = this._valueToXInTrack(Number(p.value), scale, useLog, layout.trackX, layout.track.width);
+                const y = this._depthToY(depth);
+                if (y < plotTop || y > plotBottom) return null;
+                return { x, y };
+            }
+            if (Number.isFinite(p?.x) && Number.isFinite(p?.y)) return { x: p.x, y: p.y };
+            return null;
+        };
         const drawPts = (pts, fill, radius = 3.5, stroke = null) => {
             for (const p of pts) {
-                if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) continue;
+                const pt = projectPt(p, this.editOverlay.mnemonic);
+                if (!pt) continue;
                 ctx.beginPath();
-                ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+                ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
                 ctx.fillStyle = fill;
                 ctx.fill();
                 if (stroke) {
@@ -882,27 +1011,33 @@ class LogRenderer {
     }
 
     _valueToXInTrack(val, scale, useLog, trackX, width) {
-        let x;
+        let normalized;
         if (useLog) {
-            const logMin = Math.log10(Math.max(scale[0], 0.001));
-            const logMax = Math.log10(Math.max(scale[1], 0.001));
-            const logVal = Math.log10(Math.max(val, 0.001));
-            const normalized = (logVal - logMin) / (logMax - logMin);
-            x = trackX + width - normalized * width;
+            const s0 = Math.max(Number(scale[0]), 0.001);
+            const s1 = Math.max(Number(scale[1]), 0.001);
+            const lo = Math.min(s0, s1);
+            const hi = Math.max(s0, s1);
+            const logLo = Math.log10(lo);
+            const logHi = Math.log10(hi);
+            const logVal = Math.log10(Math.max(Number(val), 0.001));
+            const denom = (logHi - logLo) || 1;
+            normalized = (logVal - logLo) / denom;
+            if (s0 > s1) normalized = 1 - normalized;
         } else {
-            let normalized;
-            if (scale[0] > scale[1]) normalized = (scale[0] - val) / (scale[0] - scale[1]);
-            else normalized = (val - scale[0]) / (scale[1] - scale[0]);
-            x = trackX + normalized * width;
+            const s0 = Number(scale[0]);
+            const s1 = Number(scale[1]);
+            const denom = (s1 - s0) || 1;
+            normalized = (Number(val) - s0) / denom;
         }
+        const x = trackX + normalized * width;
         return Math.max(trackX, Math.min(trackX + width, x));
     }
 
     getCurvePointAtIndex(mnemonic, idx, overrideValue = undefined) {
         if (!this.depthData?.length || !Number.isFinite(idx) || idx < 0 || idx >= this.depthData.length) return null;
         const depth = this.depthData[idx];
-        let trackX = this.margin.left + this.depthTrackWidth;
-        for (const track of this.tracks) {
+        let trackX = this._getTrackStartX();
+        for (const { track } of this._visibleTrackEntries()) {
             if (!track.curves.includes(mnemonic)) {
                 trackX += track.width;
                 continue;
@@ -913,7 +1048,7 @@ class LogRenderer {
             if (v === null || v === undefined || Number.isNaN(v)) return null;
             const cfg = this.curveConfig[mnemonic] || {};
             const scale = cfg.scale || [0, 100];
-            const x = this._valueToXInTrack(v, scale, !!track.log, trackX, track.width);
+            const x = this._valueToXInTrack(v, scale, !!(cfg.log ?? track.log), trackX, track.width);
             const y = this._depthToY(depth);
             return { mnemonic, index: idx, depth, value: v, x, y };
         }
@@ -1065,7 +1200,8 @@ class LogRenderer {
                 ctx.fillStyle = this.colors.depthText;
                 ctx.font = '10px IBM Plex Mono';
                 ctx.textAlign = 'center';
-                ctx.fillText(d.toFixed(0), x + width / 2, y + 3.5);
+                const disp = this._toDisplayDepth(d);
+                ctx.fillText(this.unitMode === 'si' ? disp.toFixed(1) : disp.toFixed(0), x + width / 2, y + 3.5);
             }
         }
 
@@ -1073,7 +1209,7 @@ class LogRenderer {
         ctx.fillStyle = this.colors.headerText;
         ctx.font = '10px IBM Plex Mono';
         ctx.textAlign = 'center';
-        ctx.fillText('DEPTH', x + width / 2, plotTop - 5);
+        ctx.fillText(`DEPTH (${this._displayDepthUnit()})`, x + width / 2, plotTop - 5);
     }
 
     _drawTrack(ctx, track, trackIndex, x, plotTop, plotBottom, width) {
@@ -1102,9 +1238,10 @@ class LogRenderer {
         }
 
         // Draw curves
-        const activeCurves = track.curves.filter(m => this.curveData[m] && this.curveData[m].length > 0);
+        const activeCurves = track.curves.filter(m => !this._isCurveHidden(m) && this.curveData[m] && this.curveData[m].length > 0);
         for (const mnemonic of activeCurves) {
-            this._drawCurve(ctx, mnemonic, x, plotTop, plotBottom, width, useLog);
+            const cfg = this.curveConfig[mnemonic] || {};
+            this._drawCurve(ctx, mnemonic, x, plotTop, plotBottom, width, !!(cfg.log ?? useLog));
         }
 
         // Draw run overlay curve + optional difference shading
@@ -1183,10 +1320,12 @@ class LogRenderer {
         const cfg = this.curveConfig[mnemonic] || {};
         const color = cfg.color || '#58a6ff';
         const scale = cfg.scale || [0, 100];
+        const effectiveLog = !!(cfg.log ?? useLog);
         const data = this.curveData[mnemonic];
         if (!data || data.length === 0) return;
 
         const plotHeight = plotBottom - plotTop;
+        const viewSpan = (this.viewStop - this.viewStart) || 1;
         const visible = this.depthData.filter(d => d >= this.viewStart && d <= this.viewStop).length;
         const stride = this._computeRenderStride(visible);
 
@@ -1205,25 +1344,9 @@ class LogRenderer {
                 continue;
             }
 
-            const y = plotTop + ((depth - this.viewStart) / (this.viewStop - this.viewStart)) * plotHeight;
+            const y = plotTop + ((depth - this.viewStart) / viewSpan) * plotHeight;
             if (y < plotTop || y > plotBottom) continue;
-            let x;
-
-            if (useLog) {
-                const logMin = Math.log10(Math.max(scale[0], 0.001));
-                const logMax = Math.log10(Math.max(scale[1], 0.001));
-                const logVal = Math.log10(Math.max(val, 0.001));
-                const normalized = (logVal - logMin) / (logMax - logMin);
-                x = trackX + width - normalized * width;
-            } else {
-                let normalized;
-                if (scale[0] > scale[1]) normalized = (scale[0] - val) / (scale[0] - scale[1]);
-                else normalized = (val - scale[0]) / (scale[1] - scale[0]);
-                x = trackX + normalized * width;
-            }
-
-            x = Math.max(trackX, Math.min(trackX + width, x));
-            if (x < trackX || x > trackX + width) continue;
+            const x = this._valueToXInTrack(val, scale, effectiveLog, trackX, width);
 
             if (!started) {
                 ctx.moveTo(x, y);
@@ -1251,19 +1374,9 @@ class LogRenderer {
                 if (depth < this.viewStart || depth > this.viewStop) continue;
                 const val = data[i];
                 if (val === null || val === undefined || isNaN(val)) { started = false; continue; }
-                const y = plotTop + ((depth - this.viewStart) / (this.viewStop - this.viewStart)) * plotHeight;
+                const y = plotTop + ((depth - this.viewStart) / viewSpan) * plotHeight;
                 if (y < plotTop || y > plotBottom) continue;
-                let x;
-                if (useLog) {
-                    const logMin = Math.log10(Math.max(scale[0], 0.001));
-                    const logMax = Math.log10(Math.max(scale[1], 0.001));
-                    const logVal = Math.log10(Math.max(val, 0.001));
-                    x = trackX + width - ((logVal - logMin) / (logMax - logMin)) * width;
-                } else {
-                    let norm = scale[0] > scale[1] ? (scale[0] - val) / (scale[0] - scale[1]) : (val - scale[0]) / (scale[1] - scale[0]);
-                    x = trackX + norm * width;
-                }
-                x = Math.max(trackX, Math.min(trackX + width, x));
+                const x = this._valueToXInTrack(val, scale, effectiveLog, trackX, width);
                 if (!started) { ctx.moveTo(trackX, y); ctx.lineTo(x, y); started = true; lastX = x; lastY = y; }
                 else { ctx.lineTo(x, y); lastX = x; lastY = y; }
             }
@@ -1298,7 +1411,7 @@ class LogRenderer {
 
     _drawHeaders(ctx, startX, totalWidth, completionTrackWidth = 0) {
         let trackX = startX;
-        for (const track of this.tracks) {
+        for (const { track } of this._visibleTrackEntries()) {
             // Track header background
             ctx.fillStyle = this.colors.headerBg;
             ctx.fillRect(trackX, 0, track.width, this.margin.top - 15);
@@ -1309,27 +1422,33 @@ class LogRenderer {
             ctx.strokeRect(trackX, 0, track.width, this.margin.top - 15);
 
             // Track name
+            ctx.save();
             ctx.fillStyle = this.colors.headerText;
             ctx.font = 'bold 11px IBM Plex Mono';
             ctx.textAlign = 'center';
-            
+            ctx.fillText(track.name, trackX + track.width / 2, 18);
+            ctx.restore();
+
             // Curve statistics overlay (Feature 7)
             let statY = this.margin.top - 14;
             for (const mnemonic of track.curves) {
+                if (this._isCurveHidden(mnemonic)) continue;
                 const data = this.curveData[mnemonic];
                 if (!data || data.length === 0) continue;
                 const cfg = this.curveConfig[mnemonic] || {};
-                const visible = [];
+                let sum = 0;
+                let count = 0;
                 for (let i = 0; i < this.depthData.length; i++) {
                     if (this.depthData[i] >= this.viewStart && this.depthData[i] <= this.viewStop) {
                         const v = data[i];
-                        if (v != null && !isNaN(v)) visible.push(v);
+                        if (v != null && !isNaN(v)) {
+                            sum += v;
+                            count++;
+                        }
                     }
                 }
-                if (visible.length === 0) continue;
-                const min = Math.min(...visible);
-                const max = Math.max(...visible);
-                const mean = visible.reduce((s,v) => s+v, 0) / visible.length;
+                if (count === 0) continue;
+                const mean = sum / count;
                 ctx.fillStyle = cfg.color || '#8b949e';
                 ctx.font = '8px IBM Plex Mono';
                 ctx.textAlign = 'left';
@@ -1337,10 +1456,9 @@ class LogRenderer {
                 statY -= 10;
                 if (statY < 4) break;
             }
-            ctx.fillText(track.name, trackX + track.width / 2, 18);
 
             // Curve names with colors
-            const activeCurves = track.curves.filter(m => this.curveData[m] && this.curveData[m].length > 0);
+            const activeCurves = track.curves.filter(m => !this._isCurveHidden(m) && this.curveData[m] && this.curveData[m].length > 0);
             let cy = 33;
             for (const mnemonic of activeCurves) {
                 const cfg = this.curveConfig[mnemonic] || {};
@@ -1690,19 +1808,23 @@ class LogRenderer {
     }
     
     exportPNG() {
-        // Create high-res export canvas
-        const exportScale = 2;
         const exportCanvas = document.createElement('canvas');
         exportCanvas.width = this.canvas.width;
         exportCanvas.height = this.canvas.height;
         const exportCtx = exportCanvas.getContext('2d');
-        exportCtx.scale(this.dpr, this.dpr);
+        exportCtx.fillStyle = this.colors.bg;
+        exportCtx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+        exportCtx.drawImage(this.canvas, 0, 0, exportCanvas.width, exportCanvas.height);
 
-        // Copy current canvas
-        exportCtx.drawImage(this.canvas, 0, 0);
-
+        const filename = `borelia_export_${Date.now()}.png`;
+        if (typeof exportCanvas.toBlob === 'function' && typeof downloadBlob === 'function') {
+            exportCanvas.toBlob((blob) => {
+                if (blob) downloadBlob(blob, filename);
+            }, 'image/png');
+            return;
+        }
         const link = document.createElement('a');
-        link.download = `borelia_export_${Date.now()}.png`;
+        link.download = filename;
         link.href = exportCanvas.toDataURL('image/png');
         link.click();
     }

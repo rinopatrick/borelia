@@ -36,7 +36,7 @@ class ZoneReportPanel {
                 </label>
             </div>
             <div style="display:flex;gap:8px;margin-bottom:16px">
-                <button id="znAutoZoneBtn" class="btn-primary" style="padding:6px 16px;border-radius:4px;border:none;cursor:pointer;background:#238636;color:white;font-size:13px">⚡ Auto-Zone</button>
+                <button id="znAutoZoneBtn" data-role-required="interpreter,admin" class="btn-primary" style="padding:6px 16px;border-radius:4px;border:none;cursor:pointer;background:#238636;color:white;font-size:13px">⚡ Auto-Zone</button>
                 <button id="znExportCSV" style="padding:6px 12px;border-radius:4px;border:1px solid #30363d;background:transparent;color:#8b949e;cursor:pointer;font-size:12px;display:none">📄 Export CSV</button>
                 <button id="znExportPDF" style="padding:6px 12px;border-radius:4px;border:1px solid #30363d;background:transparent;color:#8b949e;cursor:pointer;font-size:12px;display:none">📑 Export PDF</button>
             </div>
@@ -47,6 +47,7 @@ class ZoneReportPanel {
         document.getElementById('znAutoZoneBtn').onclick = () => this._runAutoZone();
         document.getElementById('znExportCSV').onclick = () => this._downloadCSV();
         document.getElementById('znExportPDF').onclick = () => this._downloadPDF();
+        window.app?._applyRoleGates?.();
     }
 
     async _runAutoZone() {
@@ -99,9 +100,11 @@ class ZoneReportPanel {
     }
 
     _card(label, value, color) {
+        const esc = window.escapeHtml || (v => String(v ?? ''));
+        const safeCol = window.safeColor ? window.safeColor(color, '#58a6ff') : color;
         return `<div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:8px 10px;text-align:center">
-            <div style="font-size:11px;color:#8b949e;margin-bottom:4px">${label}</div>
-            <div style="font-size:16px;font-weight:600;color:${color}">${value}</div>
+            <div style="font-size:11px;color:#8b949e;margin-bottom:4px">${esc(label)}</div>
+            <div style="font-size:16px;font-weight:600;color:${safeCol}">${esc(value)}</div>
         </div>`;
     }
 
@@ -148,26 +151,21 @@ class ZoneReportPanel {
         }
         const csv = rows.map(r => r.join(',')).join('\n');
         const blob = new Blob([csv], { type: 'text/csv' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `zone_report_well_${this.wellId}.csv`;
-        a.click();
+        downloadBlob(blob, `zone_report_well_${this.wellId}.csv`);
     }
 
     async _downloadPDF() {
-        const resp = await fetch(`${this.apiBase}/${this.wellId}/zone-report/pdf`, {
-            headers: window.boreliaAuthHeaders(),
-        });
-        if (!resp.ok) {
-            if (window.GeoToast) GeoToast.error(`PDF export failed: ${resp.status}`);
-            return;
+        try {
+            const resp = await window.boreliaFetch(`${this.apiBase}/${this.wellId}/zone-report/pdf`);
+            if (!resp.ok) {
+                if (window.GeoToast) GeoToast.error(`PDF export failed: ${resp.status}`);
+                return;
+            }
+            const blob = await resp.blob();
+            downloadBlob(blob, `zone_report_well_${this.wellId}.pdf`);
+        } catch (e) {
+            if (window.GeoToast) GeoToast.error('PDF export failed: ' + (e.message || e));
         }
-        const url = URL.createObjectURL(await resp.blob());
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `zone_report_well_${this.wellId}.pdf`;
-        a.click();
-        URL.revokeObjectURL(url);
     }
 }
 

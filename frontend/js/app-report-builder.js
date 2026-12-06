@@ -15,6 +15,15 @@ Object.assign(BoreliaApp.prototype, {
     },
 
     async loadReportTemplates() {
+        const role = String(this.currentRole || 'viewer').toLowerCase();
+        if (role !== 'interpreter' && role !== 'admin') {
+            this._reportTemplates = [];
+            const select = document.getElementById('reportTemplateSelect');
+            if (select) select.innerHTML = '<option value="">— inline selection —</option>';
+            const list = document.getElementById('reportTemplateList');
+            if (list) list.textContent = 'Interpreter or Admin role required to view saved report templates.';
+            return;
+        }
         try {
             const templates = await this._api('/report-templates');
             this._reportTemplates = templates || [];

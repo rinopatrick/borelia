@@ -7,7 +7,15 @@ const { chromium } = require('playwright');
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type()==='error') errors.push(m.text()); });
   const base = process.env.BORELIA_BASE_URL || 'http://localhost:8000';
+  const httpErrors = [];
+  page.on('response', res => {
+    if (res.status() >= 400) httpErrors.push(`${res.status()} ${res.url()}`);
+  });
   await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => typeof app !== 'undefined' && typeof app.switchView === 'function', { timeout: 15000 });
+  await page.waitForTimeout(400);
+
+  const defaultRole = await page.evaluate(() => app.currentRole);
 
   const dedupeOk = await page.evaluate(async () => {
     try {
@@ -29,7 +37,7 @@ const { chromium } = require('playwright');
     return called === 1;
   });
 
-  const views = ['viewer','crossplot','pickett','mnplot','petrophysics','qc','correlation','statistics','sensitivity','comparison','tools','production','facies','striplog','probability','moveable','dipplot','buckles','hingle','calculator','datatable','topsmgmt','formation','batch','map','dashboard','matrix','audit','tornado','vclmodels','corecal','corescal','geomechanics','qcautofix','seismic','imagelog','analogs','users','jobmonitor','reportbuilder'];
+  const views = ['viewer','crossplot','pickett','mnplot','petrophysics','qc','correlation','statistics','sensitivity','comparison','tools','production','facies','striplog','probability','moveable','dipplot','buckles','hingle','calculator','datatable','topsmgmt','formation','batch','map','dashboard','matrix','audit','tornado','vclmodels','corecal','corescal','geomechanics','qcautofix','seismic','imagelog','multiwell','formationtester','analogs','users','jobmonitor','advancedqc','zonation','units','templates','reportbuilder'];
 
   const appAvailable = await page.evaluate(() => typeof app !== 'undefined' && typeof app.switchView === 'function');
   if (!appAvailable) {
@@ -46,7 +54,25 @@ const { chromium } = require('playwright');
     if (ok) switched += 1;
     await page.waitForTimeout(80);
   }
-  const out = { ok: switched === views.length && errors.length === 0 && dedupeOk && actionOk, views: views.length, switched, dedupe_ok: dedupeOk, action_ok: actionOk, js_errors: errors.length, errors };
+  const allPanelsInMain = await page.evaluate(() => {
+    const main = document.querySelector('main.main');
+    if (!main) return false;
+    const panels = Array.from(document.querySelectorAll('.panel'));
+    return panels.length >= 46 && panels.every(el => main.contains(el));
+  });
+  const out = {
+    ok: switched === views.length && errors.length === 0 && httpErrors.length === 0 && dedupeOk && actionOk && defaultRole === 'viewer' && allPanelsInMain,
+    default_role: defaultRole,
+    views: views.length,
+    switched,
+    all_panels_in_main: allPanelsInMain,
+    dedupe_ok: dedupeOk,
+    action_ok: actionOk,
+    http_errors: httpErrors.length,
+    js_errors: errors.length,
+    errors,
+    httpErrors,
+  };
   console.log(JSON.stringify(out,null,2));
   await browser.close();
   process.exit(out.ok ? 0 : 1);

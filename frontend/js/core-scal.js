@@ -50,7 +50,7 @@
       const ds = s.datasets.find((d) => d.id === s.datasetId) || s.datasets[0];
       const datasetSelect = $('csDataset');
       datasetSelect.innerHTML = (s.datasets.length ? s.datasets : [{ id: '', version: '—', status: 'none' }])
-        .map((d) => `<option value="${d.id}" ${d.id === (s.datasetId || ds?.id) ? 'selected' : ''}>Core v${esc(d.version)} · ${esc(d.status)}</option>`).join('');
+        .map((d) => `<option value="${esc(d.id)}" ${d.id === (s.datasetId || ds?.id) ? 'selected' : ''}>Core v${esc(d.version)} · ${esc(d.status)}</option>`).join('');
       if (s.datasetId === null && ds) s.datasetId = ds.id;
 
       const sources = [...new Set(s.plugs.map((p) => p.source).filter(Boolean))].sort();
@@ -58,14 +58,16 @@
 
       const phis = plugs.map((p) => Number(p.porosity) * 100).filter((v) => Number.isFinite(v) && v > 0);
       const perms = plugs.map((p) => Number(p.perm_air)).filter((v) => Number.isFinite(v) && v > 0);
-      const latestVersion = s.units.length ? Math.max(...s.units.map((u) => u.version)) : 0;
+      const latestVersion = s.units.length ? arrayMax(s.units.map((u) => u.version), 0) : 0;
       const clusters = s.units.filter((u) => u.version === latestVersion).length;
       const approvedIds = new Set(s.datasets.filter((d) => d.status === 'approved').map((d) => d.id));
       const approved = plugs.length ? Math.round(plugs.filter((p) => approvedIds.has(p.dataset_id)).length / plugs.length * 100) : 0;
 
       $('csKpiPlugs').textContent = plugs.length;
-      $('csKpiPhi').textContent = phis.length ? `${num(Math.min(...phis))}–${num(Math.max(...phis))}` : '—';
-      $('csKpiPerm').textContent = perms.length ? `${num(Math.min(...perms), 0)}–${num(Math.max(...perms), 0)}` : '—';
+      const [phiMin, phiMax] = arrayMinMax(phis);
+      const [permMin, permMax] = arrayMinMax(perms);
+      $('csKpiPhi').textContent = phis.length ? `${num(phiMin)}–${num(phiMax)}` : '—';
+      $('csKpiPerm').textContent = perms.length ? `${num(permMin, 0)}–${num(permMax, 0)}` : '—';
       $('csKpiFzi').textContent = clusters;
       $('csKpiApproved').textContent = approved;
 
@@ -89,7 +91,7 @@
         const f = fzi(p);
         const r = p.rock_type_id ? rocks.get(p.rock_type_id) : '';
         const review = !(Number(p.porosity) > 0) || !(Number(p.perm_air) > 0) || !r;
-        return `<tr class="px-plug-row" tabindex="0" aria-selected="${p.id === s.selectedId}" data-id="${p.id}">
+        return `<tr class="px-plug-row" tabindex="0" aria-selected="${p.id === s.selectedId}" data-id="${Number(p.id)}">
           <td class="px-plug-id">${esc(p.plug_name)}</td><td>${num(p.depth_md, 1)}</td><td>${esc(p.formation || '—')}</td>
           <td>${num(Number(p.porosity) * 100, 1)}</td><td>${num(p.perm_air, 0)}</td><td>${f === null ? '—' : num(f, 1)}</td>
           <td class="px-rock">${esc(r || 'Unassigned')}</td>
@@ -113,7 +115,7 @@
       const models = this.state.models || [];
       if (!models.length) { select.innerHTML = '<option value="">No SH model</option>'; return; }
       if (!models.some((m) => m.id === this.state.shModelId)) this.state.shModelId = models[0].id;
-      select.innerHTML = models.map((m) => `<option value="${m.id}" ${m.id === this.state.shModelId ? 'selected' : ''}>SH v${esc(m.version)} · ${esc(m.model_type)} · R² ${num(m.r2, 2)}</option>`).join('');
+      select.innerHTML = models.map((m) => `<option value="${Number(m.id)}" ${m.id === this.state.shModelId ? 'selected' : ''}>SH v${esc(m.version)} · ${esc(m.model_type)} · R² ${num(m.r2, 2)}</option>`).join('');
     },
 
     async applySh() {
@@ -165,7 +167,7 @@
       $('csSummaryR2').textContent = latest?.r2 != null ? num(latest.r2, 3) : '—';
       $('csSummarySw').textContent = '—';
       const f = fzi(plug);
-      const ver = this.state.units.length ? Math.max(...this.state.units.map((u) => u.version)) : 0;
+      const ver = this.state.units.length ? arrayMax(this.state.units.map((u) => u.version), 0) : 0;
       const unit = this.state.units.find((u) => u.version === ver && f >= u.fzi_min && f <= u.fzi_max);
       $('csSummaryFlow').textContent = unit ? `FU-${unit.cluster_index + 1}` : '—';
       const approved = plug.pc_rows && plug.pc_rows.length > 0;
@@ -216,7 +218,7 @@
       $('csPcHead').textContent = `SH profile · ${result.contact_depth} m contact`;
       if (!valid.length) { ctx.fillStyle = '#6b7a8d'; ctx.font = '10px Geologica'; ctx.textAlign = 'center'; ctx.fillText('No valid SH samples', w / 2, h / 2); return; }
       const pad = { l: 46, r: 12, t: 12, b: 26 };
-      const d0 = Math.min(...valid.map((p) => p[0])), d1 = Math.max(...valid.map((p) => p[0]));
+      const [d0, d1] = arrayMinMax(valid.map((p) => p[0]));
       const px = (v) => pad.l + (1 - v) * (w - pad.l - pad.r);
       const py = (d) => pad.t + ((d - d0) / Math.max(1e-9, d1 - d0)) * (h - pad.t - pad.b);
       ctx.strokeStyle = '#2a3446'; ctx.lineWidth = 1;
@@ -252,7 +254,7 @@
       $('csPcHead').textContent = points.length ? `plug ${this.state.selectedId} · ${row.test_type || 'drainage'}` : 'no Pc data';
       if (!points.length) { ctx.fillStyle = '#6b7a8d'; ctx.font = '10px Geologica'; ctx.textAlign = 'center'; ctx.fillText('No capillary pressure measurements', w / 2, h / 2); return; }
       const pad = { l: 42, r: 12, t: 12, b: 26 };
-      const maxPc = Math.max(...points.map((p) => Number(p[0]))) || 1;
+      const maxPc = arrayMax(points.map((p) => Number(p[0])), 1) || 1;
       const px = (sw) => pad.l + (1 - sw) * (w - pad.l - pad.r);
       const py = (pc) => h - pad.b - (pc / maxPc) * (h - pad.t - pad.b);
       ctx.strokeStyle = '#2a3446'; ctx.lineWidth = 1;
@@ -333,10 +335,10 @@
           : '<p>None.</p>';
         const body = `
           <div class="px-import-summary">
-            <div class="px-import-stat"><span>DATA ROWS</span><strong>${report.rows ?? 0}</strong></div>
-            <div class="px-import-stat"><span>WOULD IMPORT</span><strong>${report.would_import ?? 0}</strong></div>
-            <div class="px-import-stat"><span>CONFLICTS</span><strong>${(report.conflicts || []).length}</strong></div>
-            <div class="px-import-stat"><span>ERRORS</span><strong>${(report.errors || []).length}</strong></div>
+            <div class="px-import-stat"><span>DATA ROWS</span><strong>${Number(report.rows ?? 0)}</strong></div>
+            <div class="px-import-stat"><span>WOULD IMPORT</span><strong>${Number(report.would_import ?? 0)}</strong></div>
+            <div class="px-import-stat"><span>CONFLICTS</span><strong>${Number((report.conflicts || []).length)}</strong></div>
+            <div class="px-import-stat"><span>ERRORS</span><strong>${Number((report.errors || []).length)}</strong></div>
           </div>
           <p><strong>${esc(file.name)}</strong> · dry run only, nothing has been written yet.</p>
           <h3 style="font-size:10px;margin:12px 0 5px;color:var(--px-muted)">CONFLICTS</h3>${rows(conflicts, 'conflict')}

@@ -40,12 +40,14 @@ Object.assign(BoreliaApp.prototype, {
             { id: 'unit_system', label: 'Unit System', type: 'select', value: 'field', options: [{value:'field',label:'Field (ft, g/cc, us/ft)'},{value:'si',label:'SI (m, kg/m3, us/m)'}] },
         ]});
         if (!r?.name) return;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+        if (!pid) return GeoToast.warn('Create or select a project first');
         try {
             await this._api('/wells/', {
                 method: 'POST',
-                body: JSON.stringify({ name: r.name, uwi: r.uwi || '', unit_system: r.unit_system || 'field', project_id: this.projects[0].id }),
+                body: JSON.stringify({ name: r.name, uwi: r.uwi || '', unit_system: r.unit_system || 'field', project_id: pid }),
             });
-            await this.loadWells(this.projects[0].id);
+            await this.loadWells(pid);
             GeoToast.success('Well added');
         } catch (e) { GeoToast.error('Failed to add well: ' + e.message); }
     }
@@ -58,7 +60,14 @@ Object.assign(BoreliaApp.prototype, {
         if (r?.confirm !== 'DELETE') return;
         try {
             await this._api(`/wells/${id}`, { method: 'DELETE' });
-            if (this.projects.length > 0) await this.loadWells(this.projects[0].id);
+            if (Number(this.currentWell?.id) === Number(id)) {
+                this.currentWell = null;
+                this.currentLogRun = null;
+                this.renderer?.setData([], {}, [], this.curveConfig);
+                this._populateLogRunSelector?.([], null);
+            }
+            const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+            if (pid) await this.loadWells(pid);
             GeoToast.success('Well deleted');
         } catch (e) { GeoToast.error('Failed to delete well: ' + e.message); }
     }
@@ -95,6 +104,12 @@ Object.assign(BoreliaApp.prototype, {
             await this._loadFormationTops();
             GeoToast.success('Formation top updated');
         } catch (e) { GeoToast.error('Failed to update top: ' + e.message); }
+    }
+,
+
+    async editFormationTop(id) {
+        await this.editTop(id);
+        this._renderTopsManagement();
     }
 ,
 
@@ -177,7 +192,8 @@ Object.assign(BoreliaApp.prototype, {
                 body: JSON.stringify({ name: r.name, uwi: r.uwi, operator: r.operator, field_name: r.field_name, depth_unit: r.depth_unit, unit_system: r.unit_system || 'field' }),
             });
             this.curveRangeCache?.clear();
-            await this.loadWells(this.projects[0].id);
+            const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+            if (pid) await this.loadWells(pid);
             await this._loadCurveData().catch(() => {});
             GeoToast.success('Well updated');
         } catch (e) { GeoToast.error('Failed to update well: ' + e.message); }
@@ -215,7 +231,8 @@ Object.assign(BoreliaApp.prototype, {
                 if (Array.isArray(result.warnings) && result.warnings.length) {
                     GeoToast.warn(result.warnings.join('; '), 8000);
                 }
-                if (this.projects.length > 0) await this.loadWells(this.projects[0].id);
+                const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+                if (pid) await this.loadWells(pid);
             } catch (e) {
                 GeoToast.error(`${conf.label} upload failed: ` + e.message);
             } finally {
@@ -274,9 +291,10 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     closeBulkImportWizard(event) {
-        if (event && event.target !== event.currentTarget) return;
         const modal = document.getElementById('bulkImportModal');
-        if (modal) modal.style.display = 'none';
+        if (!modal) return;
+        if (event && event.target !== modal) return;
+        modal.style.display = 'none';
     }
 ,
 
@@ -312,21 +330,22 @@ Object.assign(BoreliaApp.prototype, {
         const statusColor = { pending: '#8b949e', parsing: '#d29922', uploading: '#58a6ff', done: '#3fb950', error: '#f85149' };
         list.innerHTML = items.map((item, idx) => {
             const prog = Math.max(0, Math.min(100, Number(item.progress || 0)));
+            const statusText = String(item.status || 'pending').toUpperCase();
             return `
                 <div style="border:1px solid #30363d;border-radius:10px;padding:10px;margin-bottom:10px;background:#0d1117">
                     <div style="display:flex;justify-content:space-between;gap:10px;align-items:center">
                         <strong style="color:#c9d1d9">${escapeHtml(item.file.name)}</strong>
-                        <span style="font-size:12px;color:${statusColor[item.status] || '#8b949e'}">${item.status.toUpperCase()}</span>
+                        <span style="font-size:12px;color:${statusColor[item.status] || '#8b949e'}">${escapeHtml(statusText)}</span>
                     </div>
                     <div style="display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:8px;font-size:12px;color:#8b949e;margin-top:6px">
-                        <div>Well: <span style="color:#c9d1d9">${item.wellName || '-'}</span></div>
-                        <div>Points: <span style="color:#c9d1d9">${item.pointsCount ?? '-'}</span></div>
+                        <div>Well: <span style="color:#c9d1d9">${escapeHtml(item.wellName || '-')}</span></div>
+                        <div>Points: <span style="color:#c9d1d9">${escapeHtml(item.pointsCount ?? '-')}</span></div>
                         <div>File #${idx + 1}</div>
                     </div>
                     <div style="height:8px;background:#161b22;border-radius:99px;overflow:hidden;margin-top:8px">
                         <div style="height:100%;width:${prog}%;background:${item.status === 'error' ? '#f85149' : '#58a6ff'};transition:width .2s ease"></div>
                     </div>
-                    ${item.error ? `<div style="margin-top:6px;color:#f85149;font-size:12px">${item.error}</div>` : ''}
+                    ${item.error ? `<div style="margin-top:6px;color:#f85149;font-size:12px">${escapeHtml(item.error)}</div>` : ''}
                 </div>
             `;
         }).join('');
@@ -418,7 +437,8 @@ Object.assign(BoreliaApp.prototype, {
             const summary = document.getElementById('bulkImportSummary');
             if (summary) summary.innerHTML = `Done — <b>${createdWells}</b> wells created, <b>${uploadedFiles}</b> files uploaded, <b>${errors}</b> errors.`;
             GeoToast.info(`Bulk import done: ${uploadedFiles} uploaded, ${errors} errors`);
-            if (this.projects?.length) await this.loadWells(this.projects[0].id);
+            const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
+            if (pid) await this.loadWells(pid);
         } finally {
             GeoLoading.hide();
         }
@@ -471,7 +491,7 @@ Object.assign(BoreliaApp.prototype, {
         const colors = this.renderer?.colors?.zoneColors || ['#1f6feb'];
         panel.innerHTML = zones.map((z, i) => `
             <div class="zone-row">
-                <span class="zone-color" style="background:${z.color || colors[i % colors.length]}"></span>
+                <span class="zone-color" style="background:${safeColor(z.color, colors[i % colors.length])}"></span>
                 <span class="zone-name">${escapeHtml(z.name)}</span>
                 <span class="zone-range">${z.top.toFixed(1)} – ${z.bottom.toFixed(1)}</span>
                 <button class="btn-icon-sm" data-action="app.editZone" data-args='[${i}]' title="Edit">
@@ -495,6 +515,7 @@ Object.assign(BoreliaApp.prototype, {
             </div>
         `).join('');
         if (typeof lucide !== 'undefined') lucide.createIcons();
+        this._applyRoleGates?.();
     }
 ,
 
@@ -685,13 +706,14 @@ Object.assign(BoreliaApp.prototype, {
             if (!anns.length) { panel.innerHTML = '<p style="color:#8b949e">No annotations</p>'; return; }
             panel.innerHTML = anns.map(a =>
                 '<div style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid #21262d">' +
-                '<span style="color:' + (a.color || '#f39c12') + ';font-weight:600">' + (a.depth?.toFixed(1) || '?') + ' ft</span>' +
-                '<span style="flex:1;color:#c9d1d9">' + (a.text || '') + '</span>' +
-                '<span style="color:#8b949e;font-size:10px">' + (a.annotation_type || 'note') + '</span>' +
-                '<button class="btn-icon-sm" data-ann-id="' + a.id + '" title="Delete"><i data-lucide="x"></i></button>' +
+                '<span style="color:' + safeColor(a.color, '#f39c12') + ';font-weight:600">' + (Number.isFinite(Number(a.depth)) ? Number(a.depth).toFixed(1) : '?') + ' ft</span>' +
+                '<span style="flex:1;color:#c9d1d9">' + escapeHtml(a.text || '') + '</span>' +
+                '<span style="color:#8b949e;font-size:10px">' + escapeHtml(a.annotation_type || 'note') + '</span>' +
+                '<button class="btn-icon-sm" data-ann-id="' + Number(a.id) + '" title="Delete"><i data-lucide="x"></i></button>' +
                 '</div>'
             ).join('');
             if (typeof lucide !== 'undefined') lucide.createIcons();
+            this._applyRoleGates?.();
         } catch {}
     }
 ,
@@ -733,8 +755,8 @@ Object.assign(BoreliaApp.prototype, {
                 if (!this.dstData.length) panel.innerHTML = '<p style="color:#8b949e">No DST data</p>';
                 else panel.innerHTML = this.dstData.map(d =>
                     '<div style="border-bottom:1px solid #21262d;padding:6px 0">' +
-                    '<div><strong>' + (d.test_number || 'DST') + '</strong> ' + (d.formation || '') + '</div>' +
-                    '<div style="color:#8b949e">' + Number(d.top_depth).toFixed(1) + ' - ' + Number(d.bottom_depth).toFixed(1) + ' ft | SIP ' + (d.shut_in_pressure ?? '-') + ' | FP ' + (d.flowing_pressure ?? '-') + '</div>' +
+                    '<div><strong>' + escapeHtml(d.test_number || 'DST') + '</strong> ' + escapeHtml(d.formation || '') + '</div>' +
+                    '<div style="color:#8b949e">' + Number(d.top_depth).toFixed(1) + ' - ' + Number(d.bottom_depth).toFixed(1) + ' ft | SIP ' + escapeHtml(d.shut_in_pressure ?? '-') + ' | FP ' + escapeHtml(d.flowing_pressure ?? '-') + '</div>' +
                     '</div>'
                 ).join('');
             }
@@ -800,12 +822,12 @@ Object.assign(BoreliaApp.prototype, {
         summaryEl.innerHTML =
             `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;font-size:12px">` +
             `<div><b>Overall Gradient</b><br>${fmt(overall.gradient, 4)} psi/ft</div>` +
-            `<div><b>Fluid Guess</b><br>${overall.fluid_guess || 'unknown'}</div>` +
-            `<div><b>Regime</b><br>${overall.regime || 'unknown'}</div>` +
-            `<div><b>Contacts</b><br>${(grad.fluid_contacts || []).length}</div>` +
-            `<div><b>Normal</b><br>${reg.normal || 0}</div>` +
-            `<div><b>Underpressure</b><br>${reg.underpressure || 0}</div>` +
-            `<div><b>Overpressure</b><br>${reg.overpressure || 0}</div>` +
+            `<div><b>Fluid Guess</b><br>${escapeHtml(overall.fluid_guess || 'unknown')}</div>` +
+            `<div><b>Regime</b><br>${escapeHtml(overall.regime || 'unknown')}</div>` +
+            `<div><b>Contacts</b><br>${Number((grad.fluid_contacts || []).length)}</div>` +
+            `<div><b>Normal</b><br>${Number(reg.normal || 0)}</div>` +
+            `<div><b>Underpressure</b><br>${Number(reg.underpressure || 0)}</div>` +
+            `<div><b>Overpressure</b><br>${Number(reg.overpressure || 0)}</div>` +
             `</div>`;
 
         const contacts = grad.fluid_contacts || [];
@@ -822,9 +844,9 @@ Object.assign(BoreliaApp.prototype, {
             contacts.forEach((c, i) => {
                 const g = segs[i]?.gradient;
                 html += '<tr>' +
-                    `<td style="padding:6px;border-bottom:1px solid #21262d">${c.type || '-'}</td>` +
+                    `<td style="padding:6px;border-bottom:1px solid #21262d">${escapeHtml(c.type || '-')}</td>` +
                     `<td style="padding:6px;border-bottom:1px solid #21262d">${fmt(c.depth, 1)}</td>` +
-                    `<td style="padding:6px;border-bottom:1px solid #21262d">${(c.from_fluid || '-')}→${(c.to_fluid || '-')}</td>` +
+                    `<td style="padding:6px;border-bottom:1px solid #21262d">${escapeHtml(c.from_fluid || '-')}→${escapeHtml(c.to_fluid || '-')}</td>` +
                     `<td style="padding:6px;border-bottom:1px solid #21262d">${fmt(g, 4)} psi/ft</td>` +
                     '</tr>';
             });
@@ -867,19 +889,18 @@ Object.assign(BoreliaApp.prototype, {
             formData.append('file', file);
             GeoLoading.show(`Uploading ${file.name}...`);
             try {
-                const resp = await fetch('/api/wells/' + this.currentWell.id + '/rft/upload-csv', {
+                const resp = await window.boreliaFetch('/api/wells/' + this.currentWell.id + '/rft/upload-csv', {
                     method: 'POST',
                     body: formData,
-                    headers: this._authHeaders(),
                 });
-                const result = await resp.json();
+                const result = await resp.json().catch(() => ({}));
                 if (resp.ok) {
                     if (status) status.textContent = 'Inserted ' + (result.inserted || 0) + ' RFT rows';
                     GeoToast.success('RFT CSV uploaded');
                     await this.loadRFT();
                 } else {
                     if (status) status.textContent = 'Upload failed';
-                    GeoToast.error(result?.detail || result?.message || 'RFT CSV upload failed');
+                    GeoToast.error(result?.detail || result?.message || `RFT CSV upload failed (${resp.status})`);
                 }
             } catch (e) {
                 if (status) status.textContent = 'Upload failed';
@@ -906,8 +927,9 @@ Object.assign(BoreliaApp.prototype, {
         if (!this.rftData.length) { ctx.fillStyle = '#8b949e'; ctx.fillText('No RFT data', 20, 30); return; }
         const pVals = this.rftData.map(r => Number(r.pressure)).filter(v => Number.isFinite(v));
         const dVals = this.rftData.map(r => Number(r.depth)).filter(v => Number.isFinite(v));
-        const pMin = Math.min(...pVals), pMax = Math.max(...pVals);
-        const dMin = Math.min(...dVals), dMax = Math.max(...dVals);
+        if (!pVals.length || !dVals.length) return;
+        const [pMin, pMax] = arrayMinMax(pVals);
+        const [dMin, dMax] = arrayMinMax(dVals);
         const sx = p => m.left + ((p - pMin) / ((pMax - pMin) || 1)) * pw;
         const sy = d => m.top + ((d - dMin) / ((dMax - dMin) || 1)) * ph;
         const fc = f => (f === 'oil' ? '#2ecc71' : f === 'gas' ? '#e74c3c' : f === 'water' ? '#3498db' : '#aaaaaa');
@@ -997,11 +1019,12 @@ Object.assign(BoreliaApp.prototype, {
         }
         el.innerHTML = this.completionData.map(c =>
             `<div style="display:grid;grid-template-columns:1fr auto;gap:6px;padding:6px 0;border-bottom:1px solid #21262d">` +
-            `<div><strong>${(c.component_type || '').toUpperCase()}</strong> ${c.size ? '(' + c.size + ')' : ''}<br><span style="color:#8b949e">${Number(c.depth_top).toFixed(1)} - ${Number(c.depth_base).toFixed(1)} ft</span></div>` +
-            `<button class="btn-icon-sm" data-action="app.deleteCompletionComponent" data-args='[${c.id}]' title="Delete"><i data-lucide="x"></i></button>` +
+            `<div><strong>${escapeHtml((c.component_type || '').toUpperCase())}</strong> ${c.size ? '(' + escapeHtml(c.size) + ')' : ''}<br><span style="color:#8b949e">${Number(c.depth_top).toFixed(1)} - ${Number(c.depth_base).toFixed(1)} ft</span></div>` +
+            `<button class="btn-icon-sm" data-role-required="admin" data-action="app.deleteCompletionComponent" data-args='[${Number(c.id)}]' title="Delete"><i data-lucide="x"></i></button>` +
             `</div>`
         ).join('');
         if (typeof lucide !== 'undefined') lucide.createIcons();
+        this._applyRoleGates?.();
     }
 ,
 
@@ -1040,13 +1063,12 @@ Object.assign(BoreliaApp.prototype, {
         const formData = new FormData();
         formData.append('file', file);
         try {
-            const resp = await fetch('/api/wells/' + this.currentWell.id + '/completion/upload-csv', {
+            const resp = await window.boreliaFetch('/api/wells/' + this.currentWell.id + '/completion/upload-csv', {
                 method: 'POST',
                 body: formData,
-                headers: this._authHeaders(),
             });
-            const result = await resp.json();
-            if (!resp.ok) throw new Error(result?.detail || 'Upload failed');
+            const result = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(result?.detail || `Upload failed (${resp.status})`);
             if (status) status.textContent = `Inserted ${result.inserted || 0} rows`;
             GeoToast.success('Completion CSV uploaded');
             await this.loadCompletion();
@@ -1098,7 +1120,7 @@ Object.assign(BoreliaApp.prototype, {
         for (const r of rows) {
             const fmt = (v, n=2) => (v === null || v === undefined || v === '') ? '-' : Number(v).toFixed(n);
             html += '<tr>' +
-                `<td style="padding:6px;border-bottom:1px solid #21262d">${r.date || ''}</td>` +
+                `<td style="padding:6px;border-bottom:1px solid #21262d">${escapeHtml(r.date || '')}</td>` +
                 `<td style="padding:6px;border-bottom:1px solid #21262d">${fmt(r.oil_rate)}</td>` +
                 `<td style="padding:6px;border-bottom:1px solid #21262d">${fmt(r.gas_rate)}</td>` +
                 `<td style="padding:6px;border-bottom:1px solid #21262d">${fmt(r.water_rate)}</td>` +
@@ -1132,7 +1154,7 @@ Object.assign(BoreliaApp.prototype, {
             const xs = rows.map((_, i) => i);
             const vals = series.flatMap(s => rows.map(r => Number(r[s.key])).filter(Number.isFinite));
             if (!vals.length) return;
-            const ymin = Math.min(...vals), ymax = Math.max(...vals);
+            const [ymin, ymax] = arrayMinMax(vals);
             const sx = i => m.left + (i / Math.max(1, xs.length - 1)) * pw;
             const sy = v => m.top + (1 - ((v - ymin) / ((ymax - ymin) || 1))) * ph;
             ctx.strokeStyle = '#21262d'; ctx.strokeRect(m.left, m.top, pw, ph);
@@ -1242,7 +1264,7 @@ Object.assign(BoreliaApp.prototype, {
             if (host) {
                 host.innerHTML = result.anomalies?.length
                     ? `<table class="px-table"><tr><th>Date</th><th>Kind</th><th>Actual</th><th>Forecast</th><th>Residual %</th></tr>${result.anomalies.map(a =>
-                        `<tr><td>${escapeHtml(a.date)}</td><td>${a.kind}</td><td>${a.actual}</td><td>${a.forecast}</td><td>${a.residual_pct}</td></tr>`).join('')}</table>`
+                        `<tr><td>${escapeHtml(a.date)}</td><td>${escapeHtml(a.kind)}</td><td>${escapeHtml(a.actual)}</td><td>${escapeHtml(a.forecast)}</td><td>${escapeHtml(a.residual_pct)}</td></tr>`).join('')}</table>`
                     : 'No anomalies flagged in the test window.';
             }
             GeoToast.success('Anomaly detection complete');
@@ -1269,7 +1291,7 @@ Object.assign(BoreliaApp.prototype, {
         const margin = { left: 64, right: 18, top: 18, bottom: 30 };
         const pw = w - margin.left - margin.right;
         const ph = h - margin.top - margin.bottom;
-        const maxOil = Math.max(...rows.map(r => Number(r.oil_bbl) || 0), 1);
+        const maxOil = Math.max(arrayMax(rows.map(r => Number(r.oil_bbl) || 0), 1), 1);
         const x = i => margin.left + (rows.length <= 1 ? 0 : (i / (rows.length - 1)) * pw);
         const y = v => margin.top + ph - (Number(v) / maxOil) * ph;
         ctx.strokeStyle = '#30363d';
@@ -1329,13 +1351,12 @@ Object.assign(BoreliaApp.prototype, {
             const formData = new FormData();
             formData.append('file', file);
             try {
-                const resp = await fetch('/api/wells/' + this.currentWell.id + '/production/upload-csv', {
-                method: 'POST',
-                body: formData,
-                headers: this._authHeaders(),
-            });
-                const result = await resp.json();
-                if (!resp.ok) throw new Error(result?.detail || 'Upload failed');
+                const resp = await window.boreliaFetch('/api/wells/' + this.currentWell.id + '/production/upload-csv', {
+                    method: 'POST',
+                    body: formData,
+                });
+                const result = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(result?.detail || `Upload failed (${resp.status})`);
                 if (status) status.textContent = 'Inserted ' + (result.inserted || 0) + ' rows';
                 GeoToast.success('Production CSV uploaded');
                 await this.loadProduction();
@@ -1352,7 +1373,7 @@ Object.assign(BoreliaApp.prototype, {
     async openTrajectoryEditor() {
         if (!this.currentWell) return GeoToast.warn('No well selected');
         const r = await GeoModal.show({ title: 'Deviation Survey', fields: [
-            { id: 'data', label: 'Paste MD,INC,AZI (one per line)', type: 'text', placeholder: '0,0,0\n100,2,45\n200,5,90\n...' },
+            { id: 'data', label: 'Paste MD,INC,AZI (one per line)', type: 'textarea', placeholder: '0,0,0\n100,2,45\n200,5,90\n...' },
         ]});
         if (!r?.data) return;
         const lines = r.data.split('\n').filter(l => l.trim());
@@ -1389,34 +1410,55 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
+    _renderDataTable(data, sortInfo = null) {
+        const host = document.getElementById('dataTableContent');
+        if (!host || !data) return;
+        const cols = data.columns || [];
+        const sortLabel = sortInfo?.col
+            ? ` (sorted by ${escapeHtml(sortInfo.col)} ${sortInfo.dir < 0 ? 'desc' : 'asc'})`
+            : '';
+        let html = `<div style="margin-bottom:8px;color:#8b949e;font-size:12px">Showing ${Number(data.shown_points ?? 0)} of ${Number(data.total_points ?? 0)} points${sortLabel}</div>`;
+        html += '<div style="overflow:auto;max-height:calc(100vh - 200px)"><table style="width:100%;border-collapse:collapse;font-size:11px;font-family:IBM Plex Mono,monospace">';
+        html += '<thead><tr style="position:sticky;top:0;background:#161b22">';
+        for (const c of cols) {
+            const ariaSort = sortInfo?.col === c ? (sortInfo.dir < 0 ? 'descending' : 'ascending') : 'none';
+            html += `<th tabindex="0" role="button" aria-sort="${ariaSort}" style="border:1px solid #30363d;padding:4px 8px;color:#58a6ff;cursor:pointer" data-sort-curve="${escapeHtml(c)}">${escapeHtml(c)}</th>`;
+        }
+        html += '</tr></thead><tbody>';
+        for (const row of (data.rows || [])) {
+            html += '<tr>';
+            for (const v of row) {
+                const display = (v === null || v === undefined)
+                    ? '<span style="color:#484f58">-</span>'
+                    : (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) : escapeHtml(v));
+                html += `<td style="border:1px solid #21262d;padding:3px 8px;color:#c9d1d9">${display}</td>`;
+            }
+            html += '</tr>';
+        }
+        html += '</tbody></table></div>';
+        host.innerHTML = html;
+    }
+,
+
     async loadDataTable() {
         if (!this.currentWell || !this.currentLogRun) return;
         const from = document.getElementById('dtFrom').value || '';
         const to = document.getElementById('dtTo').value || '';
         const limit = document.getElementById('dtLimit').value || 200;
+        const parsed = safeJsonParse(this.currentLogRun?.curves_json, []);
+        const runCurves = Array.isArray(parsed) ? parsed.map(c => c?.mnemonic).filter(Boolean) : [];
+        const fallbackCurves = Object.keys(this.renderer?.curveData || {});
+        const selectedCurves = (runCurves.length ? runCurves : fallbackCurves).slice(0, 24);
         GeoLoading.show('Loading data table...');
         try {
-            let url = `/wells/${this.currentWell.id}/data-table?limit=${limit}`;
-            if (from) url += `&from_depth=${from}`;
-            if (to) url += `&to_depth=${to}`;
+            let url = `/wells/${this.currentWell.id}/data-table?limit=${encodeURIComponent(limit)}`;
+            if (selectedCurves.length) url += `&curves=${encodeURIComponent(selectedCurves.join(','))}`;
+            if (from) url += `&from_depth=${encodeURIComponent(from)}`;
+            if (to) url += `&to_depth=${encodeURIComponent(to)}`;
             const data = await this._api(url);
             this._lastDataTable = data;
-            const cols = data.columns;
-            let html = `<div style="margin-bottom:8px;color:#8b949e;font-size:12px">Showing ${data.shown_points} of ${data.total_points} points</div>`;
-            html += '<div style="overflow:auto;max-height:calc(100vh - 200px)"><table style="width:100%;border-collapse:collapse;font-size:11px;font-family:IBM Plex Mono,monospace">';
-            html += '<thead><tr style="position:sticky;top:0;background:#161b22">';
-            for (const c of cols) html += `<th style="border:1px solid #30363d;padding:4px 8px;color:#58a6ff;cursor:pointer" data-sort-curve="${escapeHtml(c)}">${escapeHtml(c)}</th>`;
-            html += '</tr></thead><tbody>';
-            for (const row of data.rows) {
-                html += '<tr>';
-                for (const v of row) {
-                    const display = (v === null || v === undefined) ? '<span style="color:#484f58">-</span>' : (typeof v === 'number' ? v.toFixed(3) : v);
-                    html += `<td style="border:1px solid #21262d;padding:3px 8px;color:#c9d1d9">${display}</td>`;
-                }
-                html += '</tr>';
-            }
-            html += '</tbody></table></div>';
-            document.getElementById('dataTableContent').innerHTML = html;
+            this._dataTableSort = null;
+            this._renderDataTable(data, null);
         } catch (e) { GeoToast.error(e.message); } finally { GeoLoading.hide(); }
     }
 ,
@@ -1425,43 +1467,27 @@ Object.assign(BoreliaApp.prototype, {
         if (!this._lastDataTable) return;
         const idx = this._lastDataTable.columns.indexOf(col);
         if (idx < 0) return;
+        const dir = (this._dataTableSort?.col === col && this._dataTableSort?.dir === 1) ? -1 : 1;
+        this._dataTableSort = { col, dir };
         this._lastDataTable.rows.sort((a, b) => {
             const va = a[idx], vb = b[idx];
-            if (va === null && vb === null) return 0;
-            if (va === null) return 1;
-            if (vb === null) return -1;
-            return va - vb;
+            if (va == null && vb == null) return 0;
+            if (va == null) return 1;
+            if (vb == null) return -1;
+            if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * dir;
+            return String(va).localeCompare(String(vb), undefined, { numeric: true }) * dir;
         });
-        this.loadDataTable(); // re-render with sorted data (uses _lastDataTable)
-        // Actually, let's just re-render from cached data
-        const data = this._lastDataTable;
-        const cols = data.columns;
-        let html = `<div style="margin-bottom:8px;color:#8b949e;font-size:12px">Showing ${data.shown_points} of ${data.total_points} points (sorted by ${col})</div>`;
-        html += '<div style="overflow:auto;max-height:calc(100vh - 200px)"><table style="width:100%;border-collapse:collapse;font-size:11px;font-family:IBM Plex Mono,monospace">';
-        html += '<thead><tr style="position:sticky;top:0;background:#161b22">';
-        for (const c of cols) html += `<th style="border:1px solid #30363d;padding:4px 8px;color:#58a6ff;cursor:pointer" data-sort-curve="${escapeHtml(c)}">${escapeHtml(c)}</th>`;
-        html += '</tr></thead><tbody>';
-        for (const row of data.rows) {
-            html += '<tr>';
-            for (const v of row) {
-                const display = (v === null || v === undefined) ? '<span style="color:#484f58">-</span>' : (typeof v === 'number' ? v.toFixed(3) : v);
-                html += `<td style="border:1px solid #21262d;padding:3px 8px;color:#c9d1d9">${display}</td>`;
-            }
-            html += '</tr>';
-        }
-        html += '</tbody></table></div>';
-        document.getElementById('dataTableContent').innerHTML = html;
+        this._renderDataTable(this._lastDataTable, this._dataTableSort);
     }
 ,
 
     exportDataTableCSV() {
-        if (!this._lastDataTable) { GeoToast.warning('Load data first'); return; }
+        if (!this._lastDataTable) { GeoToast.warn('Load data first'); return; }
         const data = this._lastDataTable;
         let csv = data.columns.join(',') + '\n';
         for (const row of data.rows) csv += row.map(v => v === null ? '' : v).join(',') + '\n';
         const blob = new Blob([csv], { type: 'text/csv' });
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-        a.download = `${this.currentWell?.name || 'data'}_table.csv`; a.click();
+        downloadBlob(blob, `${this.currentWell?.name || 'data'}_table.csv`);
     }
 ,
 
@@ -1485,28 +1511,26 @@ Object.assign(BoreliaApp.prototype, {
             html += `<td style="padding:4px 6px;border:1px solid #21262d;color:#c9d1d9">${t.depth.toFixed(1)}</td>`;
             html += `<td style="padding:4px 6px;border:1px solid #21262d;color:#c9d1d9">${t.top_depth?.toFixed(1) ?? '-'}</td>`;
             html += `<td style="padding:4px 6px;border:1px solid #21262d;color:#c9d1d9">${t.base_depth?.toFixed(1) ?? '-'}</td>`;
-            html += `<td style="padding:4px 6px;border:1px solid #21262d"><span style="display:inline-block;width:16px;height:16px;border-radius:3px;background:${t.color}"></span></td>`;
+            html += `<td style="padding:4px 6px;border:1px solid #21262d"><span style="display:inline-block;width:16px;height:16px;border-radius:3px;background:${safeColor(t.color, '#f0883e')}"></span></td>`;
             html += `<td style="padding:4px 6px;border:1px solid #21262d;color:#c9d1d9">${escapeHtml(t.lithology || '-')}</td>`;
             html += `<td style="padding:4px 6px;border:1px solid #21262d">`;
-            html += `<button class="btn-sm" data-action="app.editFormationTop" data-args='[${t.id}]' style="font-size:10px">✏️</button> `;
-            html += `<button class="btn-sm" data-action="app.deleteFormationTop" data-args='[${t.id}]' style="font-size:10px;color:#f85149">🗑️</button>`;
+            html += `<button type="button" class="btn-sm" data-role-required="interpreter,admin" data-action="app.editFormationTop" data-args='[${Number(t.id)}]' style="font-size:10px" aria-label="Edit formation top">✏️</button> `;
+            html += `<button type="button" class="btn-sm" data-role-required="admin" data-action="app.deleteFormationTop" data-args='[${Number(t.id)}]' style="font-size:10px;color:#f85149" aria-label="Delete formation top">🗑️</button>`;
             html += '</td></tr>';
         }
         html += '</tbody></table></div>';
         if (!tops.length) html = '<p style="color:#8b949e">No formation tops. Add one from the viewer toolbar or import CSV.</p>';
         document.getElementById('topsMgmtContent').innerHTML = html;
+        this._applyRoleGates?.();
     }
 ,
 
     async exportTopsCSV() {
-        if (!this.projects?.[0]) return;
-        const pid = this.projects[0].id;
+        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects?.[0]?.id;
+        if (!pid) return;
         try {
-            const resp = await fetch(`/api/projects/${pid}/tops-export`, { headers: this._authHeaders() });
-            const text = await resp.text();
-            const blob = new Blob([text], { type: 'text/csv' });
-            const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-            a.download = `tops_project_${pid}.csv`; a.click();
+            const blob = await this._apiBlob(`/projects/${pid}/tops-export`);
+            downloadBlob(blob, `tops_project_${pid}.csv`);
             GeoToast.success('Tops exported');
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -1515,13 +1539,8 @@ Object.assign(BoreliaApp.prototype, {
     async exportTopsPetrel() {
         if (!this.currentWell) return;
         try {
-            const resp = await fetch(`/api/wells/${this.currentWell.id}/tops-petrel`, { headers: this._authHeaders() });
-            const text = await resp.text();
-            const blob = new Blob([text], { type: 'text/csv' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `tops_petrel_${this.currentWell.name}.csv`;
-            a.click();
+            const blob = await this._apiBlob(`/wells/${this.currentWell.id}/tops-petrel`);
+            downloadBlob(blob, `tops_petrel_${this.currentWell.name || this.currentWell.id}.csv`);
             GeoToast.success('Petrel-format tops exported');
         } catch (e) { GeoToast.error(e.message); }
     }
@@ -1557,30 +1576,6 @@ Object.assign(BoreliaApp.prototype, {
             if (this.renderer) this.renderer.formationTops = this.formationTops;
             GeoToast.success('Top deleted');
         } catch (e) { GeoToast.error(e.message); }
-    }
-,
-
-    async uploadLASForWell(wid) {
-        return this._uploadLogFormatForWell(wid, 'las');
-    }
-,
-
-    async uploadDLISForWell(wid) {
-        return this._uploadLogFormatForWell(wid, 'dlis');
-    }
-,
-
-    async uploadLISForWell(wid) {
-        return this._uploadLogFormatForWell(wid, 'lis');
-    }
-,
-
-    deleteWell(wid) {
-        if (!confirm('Delete this well and all its data?')) return;
-        fetch(`/api/wells/${wid}`, { method: 'DELETE', headers: this._authHeaders() }).then(() => {
-            GeoToast.success('Well deleted');
-            this.loadProjects();
-        });
     }
 ,
 });

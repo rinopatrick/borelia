@@ -14,11 +14,28 @@
         _reconnectTimer: null,
         _colors: ['#58a6ff', '#f78166', '#3fb950', '#d2a8ff', '#f2cc60', '#ff7b72', '#79c0ff'],
 
-        connect(wellId, userId, userName) {
+        _clearReconnectTimer() {
+            if (this._reconnectTimer) {
+                clearTimeout(this._reconnectTimer);
+                this._reconnectTimer = null;
+            }
+        },
+
+        _clearPeers() {
+            for (const el of Object.values(this.cursorEls)) {
+                el?.remove?.();
+            }
+            this.cursorEls = {};
+            this.peers = {};
+            this._renderPeerList();
+        },
+
+        async connect(wellId, userId, userName) {
             this.wellId = wellId;
             this.userId = userId || 'user_' + Math.random().toString(36).substr(2, 6);
             this.userName = userName || this.userId;
             this._disconnect();
+            if (!wellId) return;
 
             const proto = location.protocol === 'https:' ? 'wss' : 'ws';
             const qs = new URLSearchParams({
@@ -27,15 +44,32 @@
                 role: window.app?.currentRole || 'viewer',
             });
             const token = window.app?.authToken || localStorage.getItem('borelia_auth_token');
-            if (token) qs.set('token', token);
+            if (token) {
+                try {
+                    const fetcher = window.boreliaFetch || fetch;
+                    const resp = await fetcher('/api/users/ws-ticket', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(window.boreliaAuthHeaders ? window.boreliaAuthHeaders() : { Authorization: `Bearer ${token}` }),
+                        },
+                    });
+                    if (resp.ok) {
+                        const data = await resp.json().catch(() => null);
+                        if (data?.ticket) qs.set('ticket', data.ticket);
+                    }
+                } catch {}
+            }
+            if (this.wellId !== wellId) return;
             const url = `${proto}://${location.host}/ws/collab/${wellId}?${qs.toString()}`;
 
             try {
-                this.ws = new WebSocket(url);
-                this.ws.onopen = () => this._onConnect();
-                this.ws.onclose = () => this._onDisconnect();
-                this.ws.onerror = () => this._onDisconnect();
-                this.ws.onmessage = (e) => this._onMessage(e);
+                const ws = new WebSocket(url);
+                this.ws = ws;
+                ws.onopen = () => { if (this.ws === ws) this._onConnect(); };
+                ws.onclose = () => { if (this.ws === ws) this._onDisconnect(); };
+                ws.onerror = () => { if (this.ws === ws) this._onDisconnect(); };
+                ws.onmessage = (e) => { if (this.ws === ws) this._onMessage(e); };
             } catch (err) {
                 console.warn('Collab WebSocket error:', err);
                 this._scheduleReconnect();
@@ -43,12 +77,18 @@
         },
 
         _disconnect() {
+            this._clearReconnectTimer();
             if (this.ws) {
-                this.ws.onclose = null;
-                this.ws.close();
+                const ws = this.ws;
                 this.ws = null;
+                ws.onopen = null;
+                ws.onclose = null;
+                ws.onerror = null;
+                ws.onmessage = null;
+                try { ws.close(); } catch {}
             }
             this.connected = false;
+            this._clearPeers();
             this._updateIndicator();
         },
 
@@ -159,11 +199,14 @@
                 const plotTop = renderer.margin.top;
                 const plotBottom = renderer.height - renderer.margin.bottom;
                 const plotHeight = plotBottom - plotTop;
-                const y = plotTop + ((peer.depth - renderer.viewStart) / (renderer.viewStop - renderer.viewStart)) * plotHeight;
+                const span = renderer.viewStop - renderer.viewStart;
+                if (!Number.isFinite(span) || span <= 0) continue;
+                const y = plotTop + ((peer.depth - renderer.viewStart) / span) * plotHeight;
+                const color = window.safeColor ? window.safeColor(peer.color, '#58a6ff') : '#58a6ff';
                 el.style.display = 'block';
                 el.style.top = y + 'px';
-                el.style.background = peer.color || '#58a6ff';
-                el.querySelector('span').style.background = peer.color || '#58a6ff';
+                el.style.background = color;
+                el.querySelector('span').style.background = color;
                 el.querySelector('span').style.color = '#fff';
             }
         },
@@ -178,7 +221,7 @@
             }
             el.innerHTML = Object.entries(this.peers).map(([uid, p]) =>
                 `<span style="display:inline-flex;align-items:center;gap:4px;margin-right:8px;font-size:11px">
-                    <span style="width:8px;height:8px;border-radius:50%;background:${p.color || '#58a6ff'}"></span>
+                    <span style="width:8px;height:8px;border-radius:50%;background:${window.safeColor ? window.safeColor(p.color, '#58a6ff') : '#58a6ff'}"></span>
                     ${window.escapeHtml ? window.escapeHtml(p.name || uid) : (p.name || uid)} (${window.escapeHtml ? window.escapeHtml(p.role || 'viewer') : (p.role || 'viewer')})
                 </span>`
             ).join('');
@@ -193,10 +236,8 @@
         },
 
         destroy() {
+            this.wellId = null;
             this._disconnect();
-            for (const el of Object.values(this.cursorEls)) el.remove();
-            this.cursorEls = {};
-            this.peers = {};
         }
     };
 })();
