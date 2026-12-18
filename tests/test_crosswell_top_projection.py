@@ -83,7 +83,7 @@ def test_target_coverage_gap_not_interpolated(remove):
     assert result.target_md is None
 
 
-def test_flat_geology_abstains_not_zero_depth():
+def test_flat_source_gr_abstains_not_zero_depth():
     source = _well("source:s1", [], offset=4)
     targets = _well("target:s2", [(133, _motif, 1.0)], offset=20)
     assert _preview(source, targets).markers[0].status == "flat_source_gr"
