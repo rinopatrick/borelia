@@ -73,10 +73,10 @@ def fit_model(model_type: str, pc: np.ndarray, sw: np.ndarray,
         if len(x) < 3:
             raise ValueError("not enough valid J/Sw points")
         slope, intercept = np.polyfit(x, y, 1)
-        if np.isfinite(slope) and abs(slope) > 1e-9:
-            params = {"a": float(10 ** intercept), "b": float(slope)}
-        else:
-            params = {"a": 1.0, "b": 0.0}
+        if not (np.isfinite(slope) and np.isfinite(intercept)):
+            raise ValueError("j_function fit produced non-finite coefficients")
+        # For a flat fit, the intercept still encodes the measured saturation.
+        params = {"a": float(10 ** intercept), "b": float(slope) if abs(slope) > 1e-9 else 0.0}
         predicted = params["a"] * np.power(j[good], params["b"])
         r2, residual = _r2(sw[good], predicted)
         return {"model_type": kind, "parameters": params, "r2": float(r2),

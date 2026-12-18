@@ -44,3 +44,16 @@ def test_lambda_thomeer_skelt_fit():
         if kind == "thomeer":
             assert abs(fitted["parameters"]["pe"] - p1) < 1e-2
             assert abs(fitted["parameters"]["g"] - p2) < 1e-2
+
+
+def test_j_function_fit_preserves_constant_saturation():
+    j = np.array([1., 2., 4., 8.])
+    pc = 10. * j
+    sw = np.full_like(j, 0.35)
+
+    fitted = fit_model("j_function", pc, sw, j)
+
+    np.testing.assert_allclose(fitted["parameters"]["a"], 0.35)
+    np.testing.assert_allclose(fitted["parameters"]["b"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(fitted["residual"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(apply_model("j_function", fitted["parameters"], pc, j), sw)
