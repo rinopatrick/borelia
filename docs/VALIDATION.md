@@ -99,3 +99,71 @@ anchors agreed within 0.020 m. Error for matched picks is undefined because
 none matched. The unconfirmed picks may include valid log breaks not named
 in the published reference. This is a result for one selected well with no
 refitting, not a claim about other wells or commercial-tool equivalence.
+
+## Experimental GR step picks: Fensfjord development comparison
+
+The `auto-pick-tops` endpoint retains its legacy default. The opt-in
+`method: "robust_step"` uses adjacent physical GR windows, penalizes their
+median contrast by within-window variability, rejects poorly sampled/gapped
+windows, and ranks the strongest separated candidates first. The imported
+depth unit must be explicit (feet or metres); `window_ft` and `min_gap_ft`
+are always physical feet, and returned depths stay in the imported unit.
+`score` is a heuristic signal-to-noise ratio, not a probability or a formation
+identification. It is not the legacy derivative response's `z_score`.
+
+Use the exact local Fensfjord LAS from the [pinned FORCE organizer revision](https://github.com/bolgebrygg/Force-2020-Machine-Learning-competition/blob/c8d01ee92c1c8e1ecba36f96cca6ea7b689338a1/lithology_competition/data/las_files_Lithostrat_data/35_11-10.las),
+subject to source terms. It is not vendored or fetched by the script:
+
+```bash
+python scripts/check_robust_tops_development.py /path/to/35_11-10.las
+```
+
+Fixed development setup: Fensfjord 35/11-10, 2640–2840 m MD RKB;
+six [published formation markers](https://factpages.sodir.no/en/wellbore/pageview/exploration/with/pressureplots/3042)
+scored one-to-one within ±1.5 m. Before comparing to the markers, the
+original LAS coordinate is checked against the local Hydro pressure
+worksheet datum, but coordinates and reference labels are kept out of all
+prediction requests. Robust settings were a 5 ft window on each side,
+20 ft spacing and minimum score 3; legacy used its threshold 1.5 and the
+same spacing converted to 6.096 raw metres. All 1,315 GR samples were valid.
+
+| Method | Candidates | Published markers matched | MAE on each method's matches |
+|---|---:|---:|---:|
+| Legacy gradient | 24 | 4 / 6 | 0.800 m |
+| Robust step | 13 | 4 / 6 | 0.384 m |
+
+This is a development result, not independent evidence of broader
+performance. The matched subsets may differ; a published subset is not an
+exhaustive inventory of geological breaks. Astero was not used to choose,
+test, or adjust this prototype and its frozen benchmark is unchanged.
+
+### Frozen external-well check on Astero
+
+After freezing the Fensfjord-developed prototype, the same opt-in Astero
+file, GR-only input, window, published markers and ±1.5 m one-to-one scorer
+from the original benchmark were reused. No parameters were changed in
+response to Astero. The archived legacy prediction list replayed exactly.
+All 2,257 samples were retained without missing GR and the largest datum
+anchor discrepancy was under 0.020 m.
+
+| Method | Boundary candidates | Published markers matched | Matched MAE |
+|---|---:|---:|---:|
+| Legacy gradient | 48 | 0 / 3 | N/A |
+| Frozen robust step | 21 | 2 / 3 | 0.642 m |
+
+Precision against the published subset is 2/21 (9.5%) for the robust
+method; recall of those three markers is 2/3. The other 19 candidates
+are unconfirmed, not established false geological boundaries. These numbers
+are one external-well result with a previously observed legacy baseline,
+not a blind validation, population accuracy, or evidence of commercial
+equivalence. Robust mode remains opt-in.
+
+From the reviewed revision, run an aggregate-only comparison with the same
+local pinned LAS (no download by the harness):
+
+```bash
+python scripts/compare_robust_tops_on_astero.py /path/to/35_11-13.las
+```
+
+Optionally supply `--baseline-report /path/to/astero-top-report.json` to
+verify that the legacy candidate list exactly matches the archived report.
