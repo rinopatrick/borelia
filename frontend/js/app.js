@@ -1077,6 +1077,7 @@ class BoreliaApp {
             } else {
                 this.currentWell = null;
                 this.currentLogRun = null;
+                this._resetAutoPickPreview();
                 this._populateLogRunSelector([], null);
                 this._populateCurveSelectors([]);
                 this._populateEditCurveSelector([]);
@@ -1086,6 +1087,7 @@ class BoreliaApp {
     }
 
     async selectWell(wellId) {
+        this._resetAutoPickPreview();
         this._wellAbortController?.abort();
         this._curveAbortController?.abort();
         const seq = ++this._wellLoadSeq;
@@ -1153,6 +1155,7 @@ class BoreliaApp {
 
     async selectLogRun(logRunId) {
         if (!this.currentWell?.id) return;
+        this._resetAutoPickPreview();
         const wellId = this.currentWell.id;
         this._curveAbortController?.abort();
         const seq = this._wellLoadSeq;
@@ -3045,46 +3048,6 @@ class BoreliaApp {
             GeoToast.success('Strip log: ' + nWells + ' wells, curve ' + curve);
         } catch (e) { GeoToast.error('Strip log failed: ' + e.message); }
         finally { GeoLoading.hide(); }
-    }
-
-    // --- Auto-Pick Formation Tops ---
-    async runAutoPickTops() {
-        if (!this.currentWell) return GeoToast.warn('No well selected');
-        const curve = document.getElementById('autoPickCurve')?.value || 'GR';
-        const threshold = parseFloat(document.getElementById('autoPickThreshold')?.value || '2.0');
-        const minGap = parseFloat(document.getElementById('autoPickGap')?.value || '50');
-        GeoLoading.show('Auto-picking from ' + curve + '...');
-        try {
-            const result = await this._api('/wells/' + this.currentWell.id + '/auto-pick-tops', {
-                method: 'POST', body: JSON.stringify({ curve, threshold, min_gap: minGap }),
-            });
-            const panel = document.getElementById('autoPickResults');
-            if (!panel) return;
-            if (!result.picks?.length) { panel.innerHTML = '<p>No picks found. Try lower sensitivity.</p>'; return; }
-
-            panel.innerHTML = '<p><strong>' + Number(result.picks.length) + ' picks found:</strong></p>' +
-                result.picks.map(p =>
-                    '<div style="display:flex;align-items:center;gap:6px;padding:2px 0">' +
-                    '<span style="background:' + safeColor(p.color, '#58a6ff') + ';width:10px;height:10px;border-radius:50%"></span>' +
-                    '<span>' + escapeHtml(p.formation_name) + ' @ ' + escapeHtml(p.depth) + ' ft (z=' + escapeHtml(p.z_score) + ')</span>' +
-                    '</div>'
-                ).join('') +
-                '<button class="btn-sm" data-action="app._saveAutoPicks" style="margin-top:8px">Save All Picks</button>';
-
-            this._autoPicks = result.picks;
-            GeoToast.success(result.picks.length + ' formation tops detected');
-        } catch (e) { GeoToast.error('Auto-pick failed: ' + e.message); }
-        finally { GeoLoading.hide(); }
-    }
-
-    async _saveAutoPicks() {
-        if (!this._autoPicks?.length || !this.currentWell) return;
-        await this._api('/wells/' + this.currentWell.id + '/save-picks', {
-            method: 'POST', body: JSON.stringify({ picks: this._autoPicks }),
-        });
-        GeoToast.success(this._autoPicks.length + ' tops saved');
-        await this._loadFormationTops();
-        this._autoPicks = null;
     }
 
     // --- CSV Upload ---

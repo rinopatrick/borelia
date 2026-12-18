@@ -1474,6 +1474,121 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
+    _autoPickMethod() {
+        return document.getElementById('autoPickMethod')?.value === 'robust_step' ? 'robust_step' : 'legacy';
+    }
+,
+
+    _syncAutoPickMethod() {
+        const isRobust = this._autoPickMethod() === 'robust_step';
+        const legacy = document.getElementById('autoPickLegacySettings');
+        const help = document.getElementById('autoPickRobustHelp');
+        if (legacy) legacy.hidden = isRobust;
+        if (help) help.hidden = !isRobust;
+        this._resetAutoPickPreview();
+    }
+,
+
+    _resetAutoPickPreview() {
+        this._autoPickRequest = null;
+        this._autoPickPreview = null;
+        const panel = document.getElementById('autoPickResults');
+        if (panel) {
+            panel.dataset.empty = 'true';
+            panel.innerHTML = '<p>Run Auto-Pick to see candidate tops here.</p>';
+        }
+    }
+,
+
+    _autoPickContextMatches(context) {
+        return this.currentWell?.id === context.wellId
+            && this.currentLogRun?.id === context.logRunId
+            && this._autoPickMethod() === context.method;
+    }
+,
+
+    async runAutoPickTops() {
+        const panel = document.getElementById('autoPickResults');
+        const context = { wellId: this.currentWell?.id, logRunId: this.currentLogRun?.id, method: this._autoPickMethod() };
+        if (!context.wellId) return GeoToast.warn('No well selected');
+        if (!context.logRunId) return GeoToast.warn('Select a log run for Auto-Pick');
+        if (!panel) return;
+
+        this._resetAutoPickPreview();
+        this._autoPickRequest = context;
+        const robust = context.method === 'robust_step';
+        const body = robust
+            ? { log_run_id: context.logRunId, method: 'robust_step', curve: 'GR', window_ft: 5, min_gap_ft: 20, min_snr: 3 }
+            : {
+                log_run_id: context.logRunId,
+                curve: document.getElementById('autoPickCurve')?.value || 'GR',
+                threshold: parseFloat(document.getElementById('autoPickThreshold')?.value || '2.0'),
+                min_gap: parseFloat(document.getElementById('autoPickGap')?.value || '50'),
+            };
+        panel.innerHTML = '<p>Finding candidate boundaries…</p>';
+        const isCurrent = () => this._autoPickRequest === context && this._autoPickContextMatches(context);
+
+        try {
+            const result = await this._api(`/wells/${context.wellId}/auto-pick-tops`, {
+                method: 'POST', body: JSON.stringify(body),
+            });
+            if (!isCurrent()) return;
+            if (!Array.isArray(result.picks) || !result.picks.length) {
+                panel.innerHTML = '<p>No candidate boundaries found for this log run.</p>';
+                return;
+            }
+            if (robust) {
+                if (result.method !== 'robust_step' || !result.depth_unit) {
+                    throw new Error('Expected robust candidates with an imported depth unit');
+                }
+                const unit = escapeHtml(result.depth_unit);
+                const rows = result.picks.map((pick, i) => `<li>Candidate ${i + 1} at ${escapeHtml(pick.depth)} ${unit} (score ${escapeHtml(pick.score)})</li>`).join('');
+                panel.innerHTML = `<p><strong>${result.picks.length} unnamed GR candidates</strong></p><ul>${rows}</ul>
+                    <p>Review each interval against the well logs. Record only confirmed tops with your own formation names and verified depth units. No candidates have been saved.</p>`;
+            } else {
+                const rows = result.picks.map(pick => `
+                    <div style="display:flex;align-items:center;gap:6px;padding:2px 0">
+                        <span style="background:${safeColor(pick.color, '#58a6ff')};width:10px;height:10px;border-radius:50%"></span>
+                        <span>${escapeHtml(pick.formation_name)} at ${escapeHtml(pick.depth)} ft (z=${escapeHtml(pick.z_score)})</span>
+                    </div>
+                `).join('');
+                panel.innerHTML = `<p><strong>${result.picks.length} picks found:</strong></p>${rows}
+                    <button class="btn-sm" data-action="app._saveAutoPicks" style="margin-top:8px">Save All Picks</button>`;
+                this._autoPickPreview = { ...context, request: context, picks: result.picks };
+                this._applyRoleGates?.();
+            }
+            panel.dataset.empty = 'false';
+        } catch (e) {
+            if (isCurrent()) {
+                panel.innerHTML = '<p>Auto-Pick failed for this log run.</p>';
+                GeoToast.error('Auto-pick failed: ' + e.message);
+            }
+        }
+    }
+,
+
+    async _saveAutoPicks() {
+        const preview = this._autoPickPreview;
+        if (!preview?.picks.length || preview.method !== 'legacy' || !this._autoPickContextMatches(preview)) return;
+        this._autoPickPreview = null;
+        try {
+            const result = await this._api(`/wells/${preview.wellId}/save-picks`, {
+                method: 'POST', body: JSON.stringify({ picks: preview.picks }),
+            });
+            if (this._autoPickContextMatches(preview) && this._autoPickRequest === preview.request) {
+                this._resetAutoPickPreview();
+                await this._loadFormationTops();
+            }
+            GeoToast.success(`${result.saved} tops saved`);
+        } catch (e) {
+            if (this._autoPickContextMatches(preview) && this._autoPickRequest === preview.request) {
+                this._autoPickPreview = preview;
+            }
+            GeoToast.error('Failed to save picks: ' + e.message);
+        }
+    }
+,
+
     async openTrajectoryEditor() {
         const wellId = this.currentWell?.id;
         if (!wellId) return GeoToast.warn('No well selected');
