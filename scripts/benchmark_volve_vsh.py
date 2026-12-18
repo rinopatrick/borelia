@@ -179,7 +179,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="borelia-volve-vsh-") as scratch:
         # No inherited production DB, auth, state-store, or tracing configuration.
         for key in list(os.environ):
-            if key.startswith(("BORELIA_", "GEOLOG_", "AUTH_", "OTEL_")):
+            if key.startswith(("BORELIA_", "AUTH_", "OTEL_")):
                 del os.environ[key]
         os.environ.update({
             "BORELIA_DB_PATH": str(Path(scratch) / "benchmark.db"),
