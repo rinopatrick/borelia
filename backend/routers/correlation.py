@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from dataclasses import asdict
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
 from sqlalchemy.orm import Session
 
 try:
@@ -33,7 +35,122 @@ except Exception:  # pragma: no cover
     )
 
 
+try:
+    from crosswell_top_projection import ProjectionMarker, ProjectionPreview, SurveyTvdss, TopMarker, WellGammaRay, preview_project_tops
+    from deps import get_well_log_run
+except ImportError:  # pragma: no cover
+    from backend.crosswell_top_projection import ProjectionMarker, ProjectionPreview, SurveyTvdss, TopMarker, WellGammaRay, preview_project_tops
+    from backend.deps import get_well_log_run
+
+
 router = APIRouter(prefix="/api/correlation", tags=["correlation"])
+
+_CROSS_WELL_PREVIEW_SUBPATH = "/project-tops-preview"
+CROSS_WELL_PREVIEW_PATH = router.prefix + _CROSS_WELL_PREVIEW_SUBPATH
+_MAX_PREVIEW_POINTS = 250_000
+_ReportID = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+_RowID = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
+
+
+class _PreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _PreviewSurvey(_PreviewInput):
+    survey_id: _ReportID
+    vertical_datum_id: _ReportID
+    md_unit: Literal["m", "ft"]
+    # The caller attests that this log's selected depth curve (and source
+    # markers, if applicable) shares the survey's measured-depth registration.
+    md_registration_verified: Literal[True]
+    stations: list[tuple[FiniteFloat, FiniteFloat]] = Field(min_length=2, max_length=4096)
+
+    def trajectory(self) -> SurveyTvdss:
+        md, tvdss_m = zip(*self.stations)
+        return SurveyTvdss(self.survey_id, self.vertical_datum_id, self.md_unit, md, tvdss_m)
+
+
+class _PreviewWell(_PreviewInput):
+    well_id: _RowID
+    log_run_id: _RowID
+    md_mnemonic: Literal["DEPT", "DEPTH", "MD"] = "DEPT"
+    survey: _PreviewSurvey | None = None
+
+
+class _PreviewMarker(_PreviewInput):
+    marker_id: _ReportID
+    source_md: FiniteFloat
+
+
+class _ProjectionRequest(_PreviewInput):
+    source: _PreviewWell
+    target: _PreviewWell
+    source_tops: list[_PreviewMarker] = Field(min_length=1, max_length=64)
+    target_search_tvdss_m: tuple[FiniteFloat, FiniteFloat]
+
+
+class _ProjectionResponse(BaseModel):
+    preview_only: Literal[True] = True
+    survey_provenance: Literal["caller_supplied"] = "caller_supplied"
+    source_log_run_id: int
+    target_log_run_id: int
+    projection: ProjectionPreview
+
+
+def _preview_curves(db: Session, run: LogRun, spec: _PreviewWell) -> WellGammaRay | None:
+    if spec.survey is None or not 2 <= (run.num_points or 0) <= _MAX_PREVIEW_POINTS:
+        return None
+    rows = db.query(CurveData).filter(
+        CurveData.log_run_id == run.id, CurveData.mnemonic.in_((spec.md_mnemonic, "GR"))
+    ).limit(3).all()
+    curves = {row.mnemonic: row for row in rows}
+    if len(rows) != 2 or set(curves) != {spec.md_mnemonic, "GR"}:
+        return None
+    md, gr = curves[spec.md_mnemonic], curves["GR"]
+    if (md.unit or "").strip().lower() != spec.survey.md_unit or (gr.unit or "").strip().lower() not in {"gapi", "api"}:
+        return None
+    nbytes = run.num_points * np.dtype(np.float64).itemsize
+    if any(row.num_points != run.num_points or len(row.data_binary or b"") != nbytes for row in (md, gr)):
+        return None
+    measured_depth = np.frombuffer(md.data_binary, dtype=np.float64)
+    gamma = np.frombuffer(gr.data_binary, dtype=np.float64)
+    if run.null_value is not None:
+        gamma = np.where(gamma == run.null_value, np.nan, gamma)
+        measured_depth = np.where(measured_depth == run.null_value, np.nan, measured_depth)
+    if measured_depth[0] > measured_depth[-1]:
+        measured_depth, gamma = measured_depth[::-1], gamma[::-1]
+    return WellGammaRay(measured_depth, gamma, spec.survey.trajectory())
+
+
+@router.post(_CROSS_WELL_PREVIEW_SUBPATH, response_model=_ProjectionResponse)
+def project_tops_preview(payload: _ProjectionRequest, request: Request, db: Session = Depends(get_db)):
+    """Preview source markers on selected target GR without reading target formation picks or saving anything."""
+    a, b = payload.source, payload.target
+    if a.well_id == b.well_id:
+        raise HTTPException(400, "Source and target wells must be different")
+    require_well_access(db, request, a.well_id)
+    require_well_access(db, request, b.well_id)
+    # Resolve both selected runs under the authorized well before loading any curves.
+    run_a = get_well_log_run(db, a.well_id, a.log_run_id)
+    run_b = get_well_log_run(db, b.well_id, b.log_run_id)
+    markers = [TopMarker(p.marker_id, p.source_md) for p in payload.source_tops]
+    if a.survey is None or b.survey is None:
+        reason = "missing_or_invalid_trajectory"
+    elif a.survey.vertical_datum_id != b.survey.vertical_datum_id:
+        reason = "incompatible_vertical_datum"
+    else:
+        source, target = _preview_curves(db, run_a, a), _preview_curves(db, run_b, b)
+        reason = "missing_or_invalid_measured_gr" if source is None or target is None else None
+    if reason is not None:
+        projection = ProjectionPreview(
+            "abstained", tuple(ProjectionMarker(p.marker_id, reason) for p in markers), reason
+        )
+    else:
+        try:
+            projection = preview_project_tops(source, target, markers, payload.target_search_tvdss_m)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return {"source_log_run_id": run_a.id, "target_log_run_id": run_b.id, "projection": asdict(projection)}
 
 
 def _to_safe_value(v):

@@ -193,6 +193,7 @@ EXPECTED_ROUTES = [
     "POST /api/correlation-markers",
     "POST /api/correlation-profile",
     "POST /api/correlation/auto-correlate",
+    "POST /api/correlation/project-tops-preview",
     "POST /api/interop/osdu/pull",
     "POST /api/interop/osdu/pull-logs",
     "POST /api/interop/osdu/push/wells/{wid}",
