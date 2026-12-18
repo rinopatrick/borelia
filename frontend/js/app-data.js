@@ -1428,29 +1428,60 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
-    async openTrajectoryEditor() {
-        if (!this.currentWell) return GeoToast.warn('No well selected');
-        const r = await GeoModal.show({ title: 'Deviation Survey', fields: [
-            { id: 'data', label: 'Paste MD,INC,AZI (one per line)', type: 'textarea', placeholder: '0,0,0\n100,2,45\n200,5,90\n...' },
-        ]});
-        if (!r?.data) return;
-        const lines = r.data.split('\n').filter(l => l.trim());
+    _parseTrajectorySurvey(text) {
+        const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
         const points = [];
-        for (const line of lines) {
-            const parts = line.split(',').map(v => parseFloat(v.trim()));
-            if (parts.length >= 3 && !isNaN(parts[0])) {
-                points.push({ md: parts[0], inc: parts[1], azi: parts[2] });
+        const lines = text.split(/\r?\n/);
+        let firstNonblank = true;
+
+        for (const [index, line] of lines.entries()) {
+            if (!line.trim()) continue;
+            const fields = line.split(',').map(value => value.trim());
+            const isHeader = firstNonblank && fields.join(',').toUpperCase() === 'MD,INC,AZI';
+            firstNonblank = false;
+            if (isHeader) continue;
+
+            const values = fields.map(Number);
+            if (fields.length !== 3 || !fields.every(value => decimal.test(value)) || !values.every(Number.isFinite)) {
+                return { error: `Line ${index + 1}: enter three finite numbers separated by commas (MD, INC, AZI).` };
             }
+            const [md, inc, azi] = values;
+            points.push({ md, inc, azi });
         }
-        if (points.length < 2) return GeoToast.warn('Need at least 2 survey points');
+
+        if (points.length < 2) return { error: 'Need at least 2 survey points' };
+        return { points };
+    }
+,
+
+    async openTrajectoryEditor() {
+        const wellId = this.currentWell?.id;
+        if (!wellId) return GeoToast.warn('No well selected');
+
+        let draft = '';
+        let points;
+        while (!points) {
+            const r = await GeoModal.show({ title: 'Deviation Survey', fields: [
+                { id: 'data', label: 'Paste MD,INC,AZI (one per line)', type: 'textarea', placeholder: '0,0,0\n100,2,45\n200,5,90\n...', value: draft },
+            ]});
+            if (!r?.data) return;
+            draft = r.data;
+            const result = this._parseTrajectorySurvey(draft);
+            if (result.error) GeoToast.warn(result.error);
+            else points = result.points;
+        }
+        if (this.currentWell?.id !== wellId) {
+            return GeoToast.warn('The selected well changed. Reopen the survey editor for the intended well.');
+        }
+
         GeoLoading.show('Computing TVD (minimum curvature)...');
         try {
-            const result = await this._api('/wells/' + this.currentWell.id + '/trajectory', {
+            const result = await this._api('/wells/' + wellId + '/trajectory', {
                 method: 'POST', body: JSON.stringify({ points }),
             });
             GeoToast.success('Trajectory saved: ' + result.points + ' points, TVD ' + result.tvd_range[0] + '-' + result.tvd_range[1]);
             const status = document.getElementById('trajectoryStatus');
-            if (status) status.textContent = result.points + ' pts, TVD ' + result.tvd_range[0] + '-' + result.tvd_range[1] + ' ft';
+            if (status && this.currentWell?.id === wellId) status.textContent = result.points + ' pts, TVD ' + result.tvd_range[0] + '-' + result.tvd_range[1] + ' ft';
         } catch (e) { GeoToast.error('Trajectory failed: ' + e.message); }
         finally { GeoLoading.hide(); }
     }
