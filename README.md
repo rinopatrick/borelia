@@ -6,7 +6,7 @@
 
 ![Well log viewer with a well list, depth ruler, and parallel curve tracks](screenshot.png)
 
-*The bundled log viewer preview shows the project's earlier GeoLog name.*
+*The bundled preview shows an earlier version of the log viewer.*
 
 ## Run the demo
 
