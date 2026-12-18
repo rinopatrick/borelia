@@ -40,6 +40,7 @@ try:
         vclay as _vclay,
         water_saturation as _water_saturation,
     )
+    from robust_top_picker import robust_step_picks
     from semantics import apply_run_semantics
     from models import (
         CurveData,
@@ -72,6 +73,7 @@ except ImportError:
         vclay as _vclay,
         water_saturation as _water_saturation,
     )
+    from backend.robust_top_picker import robust_step_picks
     from backend.semantics import apply_run_semantics
     from backend.models import (
         CurveData,
@@ -202,6 +204,26 @@ def auto_pick_tops(wid: int, data: dict, db: Session = Depends(get_db), _role: s
 
     values = np.frombuffer(cd.data_binary, dtype=np.float64).copy()
     depth = np.frombuffer(dept_cd.data_binary, dtype=np.float64)
+
+    if data.get("method") == "robust_step":
+        if curve != "GR":
+            raise HTTPException(400, "Robust step picking requires a measured GR curve")
+        try:
+            window_ft = float(data.get("window_ft", 5.0))
+            min_gap_ft = float(data.get("min_gap_ft", 20.0))
+            min_snr = float(data.get("min_snr", 3.0))
+            picks = robust_step_picks(
+                depth, values, depth_unit=dept_cd.unit,
+                window_ft=window_ft, min_gap_ft=min_gap_ft, min_snr=min_snr,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, f"Invalid robust step inputs: {exc}") from exc
+        for i, pick in enumerate(picks, start=1):
+            pick.update({"curve": curve, "formation_name": f"Auto_Top_{i}"})
+        return {
+            "picks": picks, "method": "robust_step", "curve": curve, "depth_unit": dept_cd.unit,
+            "window_ft": window_ft, "min_gap_ft": min_gap_ft, "min_snr": min_snr,
+        }
 
     # Compute first derivative (gradient)
     grad = np.diff(values)
