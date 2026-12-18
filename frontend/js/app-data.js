@@ -1078,7 +1078,7 @@ Object.assign(BoreliaApp.prototype, {
         el.innerHTML = this.completionData.map(c =>
             `<div style="display:grid;grid-template-columns:1fr auto;gap:6px;padding:6px 0;border-bottom:1px solid #21262d">` +
             `<div><strong>${escapeHtml((c.component_type || '').toUpperCase())}</strong> ${c.size ? '(' + escapeHtml(c.size) + ')' : ''}<br><span style="color:#8b949e">${Number(c.depth_top).toFixed(1)} - ${Number(c.depth_base).toFixed(1)} ft</span></div>` +
-            `<button class="btn-icon-sm" data-role-required="admin" data-action="app.deleteCompletionComponent" data-args='[${Number(c.id)}]' title="Delete"><i data-lucide="x"></i></button>` +
+            `<button class="btn-icon-sm" data-role-required="admin" data-action="app.deleteCompletionComponent" data-args='[${Number(c.id)}]' title="Delete completion component" aria-label="Delete ${escapeHtml(c.component_type ? c.component_type + ' ' : '')}completion component"><i data-lucide="x"></i></button>` +
             `</div>`
         ).join('');
         if (typeof lucide !== 'undefined') lucide.createIcons();
@@ -1107,8 +1107,28 @@ Object.assign(BoreliaApp.prototype, {
 ,
 
     async deleteCompletionComponent(cid) {
-        await this._api('/completion/' + cid, { method: 'DELETE' });
-        await this.loadCompletion();
+        const id = Number(cid);
+        const component = this.completionData?.find(row => Number(row.id) === id);
+        if (!component) return;
+
+        const pending = this._completionDeletesPending ??= new Set();
+        if (pending.has(id)) return;
+        const type = component.component_type ? `${component.component_type} completion component` : 'completion component';
+        const top = Number(component.depth_top);
+        const base = Number(component.depth_base);
+        const hasDepths = component.depth_top != null && component.depth_base != null && Number.isFinite(top) && Number.isFinite(base);
+        const interval = hasDepths ? ` (${top.toFixed(1)}–${base.toFixed(1)} ft)` : '';
+        if (!window.confirm(`Delete this ${type}${interval}? This cannot be undone.`)) return;
+
+        pending.add(id);
+        try {
+            await this._api('/completion/' + id, { method: 'DELETE' });
+            await this.loadCompletion();
+        } catch {
+            GeoToast.error('Could not delete the completion component. Try again.');
+        } finally {
+            pending.delete(id);
+        }
     }
 ,
 
