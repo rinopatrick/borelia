@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,9 +6,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Patch OS security updates and create non-root user + writable SQLite data directory
+# Apply Debian 13 security updates and verify the published minimum fixed versions
+# (DSA-6693-1, DSA-6714-1). Accept newer updates without pinning to old packages.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends libc-bin login.defs \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge '2.41-12+deb13u6' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge '1:4.17.5-0+deb13u1' \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 borelia \
     && mkdir -p /app/backend/data \
