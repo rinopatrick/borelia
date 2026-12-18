@@ -427,19 +427,32 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
-    async loadAuditLog() {
-        const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
-        if (!pid) return [];
-        try {
-            return await this._api(`/audit-log?project_id=${pid}&limit=50`);
-        } catch { return []; }
-    }
-,
-
     async _renderAuditPanel() {
         const panel = document.getElementById('auditPanelContent');
         if (!panel) return;
-        const entries = await this.loadAuditLog();
+        const projectId = this.getActiveProjectId();
+        const request = {};
+        this._auditPanelRequest = request;
+        const isCurrent = () => this._auditPanelRequest === request && this.getActiveProjectId() === projectId;
+
+        if (!projectId) {
+            panel.innerHTML = '<p role="status">Select a project to view its audit activity.</p>';
+            return;
+        }
+
+        panel.innerHTML = '<p role="status">Loading audit activity…</p>';
+        let entries;
+        try {
+            entries = await this._api(`/audit-log?project_id=${encodeURIComponent(projectId)}&limit=50`);
+            if (!Array.isArray(entries)) throw new Error('Invalid audit activity response');
+        } catch {
+            if (isCurrent()) {
+                panel.innerHTML = '<p role="alert">Could not load audit activity. Choose Refresh to try again.</p>';
+            }
+            return;
+        }
+
+        if (!isCurrent()) return;
         if (!entries.length) {
             panel.innerHTML = `<div class="empty-state">
                 <div class="empty-state-icon"><i data-lucide="file-text"></i></div>
