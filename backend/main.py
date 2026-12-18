@@ -65,7 +65,7 @@ try:
     from observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
     from schema import bootstrap_schema, db_advisory_lock
     from version import __api_version__, __version__
-    from well_state import get_well_lock as _get_well_lock
+    from well_state import SnapshotHistoryUnavailable, get_well_lock as _get_well_lock
     from routers.audit import router as audit_router
     from routers.core import router as core_router
     from routers.geomechanics import router as geomechanics_router
@@ -119,7 +119,7 @@ except ImportError:
     from backend.observability import flush_metrics, purge_stale_metric_files, record_audit_failure, record_request, shutdown_metrics
     from backend.schema import bootstrap_schema, db_advisory_lock
     from backend.version import __api_version__, __version__
-    from backend.well_state import get_well_lock as _get_well_lock
+    from backend.well_state import SnapshotHistoryUnavailable, get_well_lock as _get_well_lock
     from backend.routers.audit import router as audit_router
     from backend.routers.core import router as core_router
     from backend.routers.geomechanics import router as geomechanics_router
@@ -340,6 +340,12 @@ async def _request_validation_error_handler(request: Request, exc: RequestValida
     turned a 422 into a 500, on every endpoint with a Pydantic body model.
     """
     return SafeJSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
+@app.exception_handler(SnapshotHistoryUnavailable)
+async def _snapshot_history_unavailable_handler(request: Request, exc: SnapshotHistoryUnavailable):
+    logger.error("Snapshot history unavailable: %s", exc)
+    return SafeJSONResponse(status_code=503, content={"detail": "Snapshot history is unavailable"})
 
 
 app.include_router(qc_router)

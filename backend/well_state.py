@@ -234,17 +234,22 @@ def snapshot_lock(wid: int):
     return interprocess_lock(snapshot_path(wid), timeout=10.0)
 
 
+class SnapshotHistoryUnavailable(RuntimeError):
+    """An existing file-backed snapshot history could not be read safely."""
+
+
 def _load_snapshots_unlocked(wid: int):
     p = snapshot_path(wid)
-    if not os.path.exists(p):
-        return []
     try:
         with open(p, "r", encoding="utf-8") as f:  # codeql[py/path-injection]
             data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception:
-        # Corrupt/partial file fallback
+    except FileNotFoundError:
         return []
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise SnapshotHistoryUnavailable("could not read well snapshot history") from exc
+    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+        raise SnapshotHistoryUnavailable("well snapshot history is not a list of snapshot objects")
+    return data
 
 
 def load_snapshots(wid: int):
