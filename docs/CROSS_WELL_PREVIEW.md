@@ -43,3 +43,32 @@ declare a search region and scoring tolerance before revealing target markers,
 freeze the predictions, then score the matched, missed, and unconfirmed depths.
 MD numbers from different wells and labels already present in inputs are not
 independent reference data.
+
+## Read-only API preview
+
+`POST /api/correlation/project-tops-preview` accepts JSON and requires read
+access to both wells. It is separate from the existing auto-correlator. It does
+not save picks, profiles, caller-supplied station data, or an interpretation
+change. Each `source` and `target` contains:
+
+- `well_id` and that well's explicitly selected `log_run_id`.
+- `md_mnemonic` (`DEPT` by default; `DEPTH` or `MD` also supported). The
+  saved selected curve must have the indicated MD unit and the run must have a
+  saved `GR` in API/gAPI. Missing or inconsistent logged curves are not replaced
+  with synthetic depth or derived GR. The preview accepts up to 250,000 samples
+  in each run.
+- `survey`: versioned `survey_id`, `vertical_datum_id`, `md_unit` (`m`
+  or `ft`), `md_registration_verified: true` and 2–4,096 paired
+  `stations` (`[md, tvdss_m]`). Existing stored deviation points are not
+  presumed to share this datum or registration. Station provenance is supplied
+  by the caller, not independently verified by this endpoint.
+
+The request also contains `source_tops` (1–64 items, each with `marker_id`
+and `source_md` in the source MD unit) and `target_search_tvdss_m` (one
+predeclared `[lower, upper]` pair). No target picks are accepted or read.
+
+The response includes `preview_only: true`, `survey_provenance:
+"caller_supplied"`, both selected run IDs, and `projection`. Candidate depths
+are returned as metres TVDSS plus the target run's native measured depth and
+unit; abstentions explicitly return the reason as a status and a null depth.
+Field validation and a browser workflow are separate work.

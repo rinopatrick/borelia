@@ -71,7 +71,7 @@ try:
     from routers.geomechanics import router as geomechanics_router
     from routers.image_logs import router as image_logs_router
     from routers.interop import router as interop_router
-    from routers.correlation import router as corr_router
+    from routers.correlation import CROSS_WELL_PREVIEW_PATH, router as corr_router
     from routers.log_runs import router as log_runs_router
     from routers.nmr import router as nmr_router
     from routers.ops import router as ops_router
@@ -125,7 +125,7 @@ except ImportError:
     from backend.routers.geomechanics import router as geomechanics_router
     from backend.routers.image_logs import router as image_logs_router
     from backend.routers.interop import router as interop_router
-    from backend.routers.correlation import router as corr_router
+    from backend.routers.correlation import CROSS_WELL_PREVIEW_PATH, router as corr_router
     from backend.routers.log_runs import router as log_runs_router
     from backend.routers.nmr import router as nmr_router
     from backend.routers.ops import router as ops_router
@@ -614,11 +614,9 @@ class RBACWriteGuardMiddleware(BaseHTTPMiddleware):
             role = role_from_request(request)
             parts = [p for p in path.split("/") if p]
 
-            # Only the two POST query endpoints are viewer-safe. The old
-            # "/api/log-runs/" prefix also matched curve writes (filter,
-            # curve-override, curve-edit, depth-shift).
-            viewer_safe_post = path.startswith("/api/log-runs/") and path.endswith(
-                ("/data", "/data-decimated")
+            # Keep POST queries narrowly scoped to avoid covering writes.
+            viewer_safe_post = path == CROSS_WELL_PREVIEW_PATH or (
+                path.startswith("/api/log-runs/") and path.endswith(("/data", "/data-decimated"))
             )
             is_member_delete = (
                 method == "DELETE"
@@ -724,6 +722,11 @@ class ImmutableAuditTrailMiddleware(BaseHTTPMiddleware):
         method = request.method.upper()
         path = request.url.path
         if method not in {"POST", "PUT", "PATCH", "DELETE"} or not path.startswith("/api/"):
+            return await call_next(request)
+
+        # This exact POST does not change state; do not persist submitted
+        # survey data or create a misleading write audit record for a preview.
+        if method == "POST" and path == CROSS_WELL_PREVIEW_PATH:
             return await call_next(request)
 
         # Resolve well_id / project_id before call_next so DELETEs still record parent scope.
