@@ -63,3 +63,39 @@ Data: [Equinor Volve data sharing](https://www.equinor.com/energy/volve-data-sha
 credited to Equinor, ExxonMobil Exploration & Production Norway AS, and
 Bayerngas Norge AS under the [Volve licence terms](https://cdn.equinor.com/files/h61q9gi9/global/de6532f6134b9a953f6c41bac47a0c055a3712d3.pdf).
 The committed fixture and its existing notices are unchanged.
+
+## Opt-in external-well top localization: Astero 35/11-13
+
+Download the exact [organizer's Astero LAS from the pinned FORCE Git revision](https://github.com/bolgebrygg/Force-2020-Machine-Learning-competition/blob/c8d01ee92c1c8e1ecba36f96cca6ea7b689338a1/lithology_competition/data/las_files_Lithostrat_data/35_11-13.las)
+to a local directory outside this repository. Keep the data subject to its
+source terms; neither the LAS nor report scans are vendored. After installing
+development requirements:
+
+```bash
+python scripts/benchmark_astero_tops.py /path/to/35_11-13.las > astero-top-report.json
+```
+
+The script checks its SHA-256 and reconstructs an anonymous LAS with only
+measured depth and measured GR. It uses the published wireline interval
+**2925–3268 m MD RKB**, the existing API’s **1.5** threshold, and its default
+**20 ft** minimum spacing converted to **6.096 m** on the uploaded raw axis.
+The method flags GR changes; it does not identify formation names.
+
+Only after picking, the script checks the original LAS vertical-coordinate
+curve against three local MD/RKB-to-TVD/MSL anchors in the
+[Hydro completion report, pp. 43–44](https://factpages.sodir.no/pbl/wellbore_documents/5063_35_11_13_COMPLETION_REPORT.pdf#page=43).
+The [completion log](https://factpages.sodir.no/pbl/wellbore_documents/5063_35_11_13_COMPLETION_LOG.pdf#page=1)
+documents the wireline registration and 25 m RKB elevation. This is a local
+numeric tie, not a datum declared in the LAS header. The externally published
+[reference tops](https://factpages.sodir.no/en/wellbore/PageView/With/WellLogs/5063)
+are then scored one-to-one within **±1.5 m**: maximize the number of matches,
+then minimize summed absolute offsets. Neither the official tops nor the
+original lithology, confidence or coordinate curves are sent to the picker.
+
+Observed with this fixed protocol: **2,257 GR samples accepted, none missing;
+48 anonymous picks; 0/3 reference tops matched** (3013, 3096 and 3206 m MD).
+The closest picks were 1.7, 2.4 and 3.3 m away respectively. The three datum
+anchors agreed within 0.020 m. Error for matched picks is undefined because
+none matched. The unconfirmed picks may include valid log breaks not named
+in the published reference. This is a result for one selected well with no
+refitting, not a claim about other wells or commercial-tool equivalence.
