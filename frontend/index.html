@@ -808,12 +808,22 @@
 
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
                     <h4><i data-lucide="scan"></i> Auto-Pick Formation Tops</h4>
-                    <p style="color:#8b949e;font-size:12px">Detect boundaries from curve inflection</p>
-                    <div class="form-row"><label>Curve</label><select id="autoPickCurve" class="depth-select"><option value="GR">GR</option><option value="RT">RT</option></select></div>
-                    <div class="form-row"><label>Sensitivity</label><input type="number" id="autoPickThreshold" value="2.0" step="0.5"></div>
-                    <div class="form-row"><label>Min gap (ft)</label><input type="number" id="autoPickGap" value="50" step="10"></div>
+                    <p style="color:#8b949e;font-size:12px">Preview possible curve boundaries before recording tops.</p>
+                    <div class="form-row">
+                        <label for="autoPickMethod">Method</label>
+                        <select id="autoPickMethod" class="depth-select" data-action="app._syncAutoPickMethod">
+                            <option value="legacy">Legacy curve breaks (GR or RT)</option>
+                            <option value="robust_step">Robust GR candidates (preview only)</option>
+                        </select>
+                    </div>
+                    <div id="autoPickLegacySettings">
+                        <div class="form-row"><label for="autoPickCurve">Curve</label><select id="autoPickCurve" class="depth-select"><option value="GR">GR</option><option value="RT">RT</option></select></div>
+                        <div class="form-row"><label for="autoPickThreshold">Sensitivity</label><input type="number" id="autoPickThreshold" value="2.0" step="0.5"></div>
+                        <div class="form-row"><label for="autoPickGap">Min gap (ft)</label><input type="number" id="autoPickGap" value="50" step="10"></div>
+                    </div>
+                    <p id="autoPickRobustHelp" hidden>Measured GR only. Uses 5 ft windows, at least 20 ft between candidates, and a minimum score of 3. Candidate depths stay in the imported unit; the method does not assign formation names.</p>
                     <button class="btn-primary" data-action="app.runAutoPickTops">Auto-Pick</button>
-                    <div id="autoPickResults" data-empty="true" style="margin-top:8px;font-size:12px;color:#8b949e"><p>Run Auto-Pick to see candidate tops here.</p></div>
+                    <div id="autoPickResults" aria-live="polite" data-empty="true" style="margin-top:8px;font-size:12px;color:#8b949e"><p>Run Auto-Pick to see candidate tops here.</p></div>
                 </div>
 
                 <div class="petro-summary" style="border:1px solid #30363d;border-radius:10px;padding:16px">
