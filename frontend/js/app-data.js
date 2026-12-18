@@ -349,6 +349,12 @@ Object.assign(BoreliaApp.prototype, {
                 </div>
             `;
         }).join('');
+        items.forEach((item, i) => {
+            if (!item.warning) return;
+            const warning = document.createElement('div');
+            warning.textContent = item.warning;
+            list.children[i].appendChild(warning);
+        });
     }
 ,
 
@@ -424,6 +430,9 @@ Object.assign(BoreliaApp.prototype, {
                     row.status = 'done';
                     row.progress = 100;
                     row.pointsCount = result?.num_points ?? row.pointsCount;
+                    if (Array.isArray(result?.warnings) && result.warnings.length) {
+                        row.warning = result.warnings.join('; ');
+                    }
                     uploadedFiles += 1;
                 } catch (e) {
                     row.status = 'error';

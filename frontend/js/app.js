@@ -442,6 +442,9 @@ class BoreliaApp {
                     const result = await resp.json();
                     this._applyUploadedLASVersion(result);
                     GeoToast.success(`Uploaded ${result.filename} — ${result.curves.length} curves, ${result.num_points} points`);
+                    if (Array.isArray(result.warnings) && result.warnings.length) {
+                        GeoToast.warn(result.warnings.join('; '), 8000);
+                    }
                     await this.loadWells(this.getActiveProjectId());
                 } catch (err) {
                     GeoToast.error('Upload failed: ' + err.message);

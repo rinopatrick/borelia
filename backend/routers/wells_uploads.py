@@ -154,6 +154,7 @@ async def upload_las(wid: int, file: UploadFile = File(...), db: Session = Depen
         "start_depth": las.well.start,
         "stop_depth": las.well.stop,
         "step": las.well.step,
+        "warnings": las.warnings,
     }
 
 
@@ -289,7 +290,10 @@ async def bulk_upload_las(wid: int, files: list[UploadFile] = File(...), db: Ses
             db.flush()
             db.commit()
             next_run += 1
-            results.append({"filename": file.filename, "status": "ok", "log_run_id": lr.id, "curves": len(las.curves), "points": len(las.depth)})
+            results.append({
+                "filename": file.filename, "status": "ok", "log_run_id": lr.id,
+                "curves": len(las.curves), "points": len(las.depth), "warnings": las.warnings,
+            })
         except HTTPException:
             db.rollback()
             raise
