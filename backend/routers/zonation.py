@@ -18,12 +18,14 @@ try:
     from http_utils import csv_safe_cell, sanitize_filename
     from models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
     from petro_deterministic import porosity_blend as _porosity_blend
+    from semantics import convert_array, normalize_unit
     from saturation import saturation as _saturation
 except ImportError:
     from backend.database import get_db
     from backend.http_utils import csv_safe_cell, sanitize_filename
     from backend.models import Well, LogRun, CurveData, FormationTop, Zone, PetroParams
     from backend.petro_deterministic import porosity_blend as _porosity_blend
+    from backend.semantics import convert_array, normalize_unit
     from backend.saturation import saturation as _saturation
 
 router = APIRouter(prefix="/api/wells/{wid}", tags=["zonation"])
@@ -83,7 +85,7 @@ def _find_pay_intervals(pay_mask, depth, gap_merge_ft=2.0):
     merged = [intervals[0]]
     for s, e in intervals[1:]:
         prev_s, prev_e = merged[-1]
-        gap = depth[s] - depth[prev_e]
+        gap = abs(depth[s] - depth[prev_e])
         if gap <= gap_merge_ft:
             merged[-1] = (prev_s, e)
         else:
@@ -102,6 +104,7 @@ def _compute_zone_stats(
     vsh_max: float = 0.35,
     phie_min: float = 0.10,
     sw_max: float = 0.60,
+    feet_per_depth_unit: float = 1.0,
 ):
     """Compute per-zone statistics using cutoff-filtered net pay and NTG = net / gross <= 1.0."""
     zones = []
@@ -145,8 +148,8 @@ def _compute_zone_stats(
             "name": f"Zone_{i+1}",
             "top_depth": _sanitize(top),
             "bottom_depth": _sanitize(base),
-            "gross_ft": _sanitize(gross),
-            "net_pay_ft": _sanitize(net_pay),
+            "gross_ft": _sanitize(gross * feet_per_depth_unit),
+            "net_pay_ft": _sanitize(net_pay * feet_per_depth_unit),
             "ntg": _sanitize(ntg),
             "avg_phie": _avg(phie_slice),
             "avg_sw": _avg(sw_slice),
@@ -200,6 +203,14 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
         depth = np.frombuffer(depth_cd.data_binary, dtype=np.float64).copy()
     else:
         depth = np.linspace(float(lr.start_depth), float(lr.stop_depth), int(lr.num_points))
+    # Bounds stay on the native depth axis for the viewer, while gap, gross
+    # and net thickness explicitly promise feet. Prefer actual curve metadata.
+    depth_unit = normalize_unit(depth_cd.unit if depth_cd and depth_cd.data_binary else None)
+    depth_unit = depth_unit or normalize_unit(lr.well.depth_unit) or "ft"
+    unit_scale, warning = convert_array(np.array([1.0]), depth_unit, "ft")
+    if warning:
+        raise HTTPException(400, f"Cannot express zonation thickness in feet: {warning}")
+    feet_per_depth_unit = float(unit_scale[0])
     step = abs(float(depth[1] - depth[0])) if len(depth) > 1 else 1.0
 
     # Cutoffs from request or saved PetroParams
@@ -261,7 +272,7 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
         ~np.isnan(sw_arr)
     )
 
-    intervals = _find_pay_intervals(pay_mask, depth, gap_merge_ft)
+    intervals = _find_pay_intervals(pay_mask, depth, gap_merge_ft / feet_per_depth_unit)
     zones = _compute_zone_stats(
         intervals,
         depth,
@@ -273,6 +284,7 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
         vsh_max=vsh_max,
         phie_min=phie_min,
         sw_max=sw_max,
+        feet_per_depth_unit=feet_per_depth_unit,
     )
 
     # Overall summary
@@ -290,6 +302,7 @@ def auto_zone(wid: int, data: dict, db: Session = Depends(get_db)):
 
     return {
         "well_id": wid,
+        "depth_unit": depth_unit,
         "cutoffs": {"vsh_max": vsh_max, "phie_min": phie_min, "sw_max": sw_max, "gap_merge_ft": gap_merge_ft},
         "curves_used": {"vsh": vsh_mn, "phie": phie_mn, "sw": sw_mn},
         "zones": zones,

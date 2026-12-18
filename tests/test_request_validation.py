@@ -58,6 +58,49 @@ def test_non_numeric_value_is_400_not_500(path, body):
     assert response.status_code == 400, response.text[:200]
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("depth", "NaN"),
+    ("top_depth", "Infinity"),
+    ("base_depth", "-Infinity"),
+    ("depth", 10**400),
+])
+def test_formation_top_rejects_non_finite_measurements(field, value):
+    path = "/api/wells/1/tops"
+    name = f"Non-finite {field}"
+    response = client.post(
+        path, json={"formation_name": name, "depth": 12.5, field: value},
+        headers=INTERPRETER,
+    )
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+    listed = client.get(path, headers=INTERPRETER)
+    assert listed.status_code == 200
+    assert not any(top["formation_name"] == name for top in listed.json())
+
+
+def test_formation_top_preserves_finite_numbers_and_optional_null():
+    response = client.post(
+        "/api/wells/1/tops",
+        json={"formation_name": "Finite top", "depth": "-2.5", "top_depth": 0,
+              "base_depth": None},
+        headers=INTERPRETER,
+    )
+    assert response.status_code == 201
+    top = response.json()
+    assert (top["depth"], top["top_depth"], top["base_depth"]) == (-2.5, 0, None)
+
+
+def test_partial_update_rejects_non_finite_float():
+    from fastapi import HTTPException
+
+    from backend.validation import pick_typed
+
+    with pytest.raises(HTTPException) as exc:
+        pick_typed({"lat": "NaN"}, floats=("lat",), nullable=("lat",))
+    assert exc.value.status_code == 400
+    assert "lat" in exc.value.detail
+
+
 def test_missing_name_on_create_well_is_400():
     response = client.post("/api/wells/", json={"project_id": 1}, headers=ADMIN)
     assert response.status_code == 400

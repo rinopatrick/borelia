@@ -337,6 +337,41 @@ def test_api_upload_valid():
     assert "DEPT" in data["curves"]
 
 
+def test_api_las_import_reports_incomplete_data_rows():
+    """Single and batch imports report lost rows and keep valid values aligned."""
+    wid = _first_well_id()
+    mixed = b"~C\nDEPT.M : depth\nGR.API : gamma\nRHOB.G/C3 : density\n~A\n100 30 2.5\n101 31\n102 35 2.4\n103 33\n"
+    upload = client.post(
+        f"/api/wells/{wid}/upload-las",
+        files={"file": ("mixed.las", mixed, "text/plain")},
+        headers=HEADERS,
+    )
+    assert upload.status_code == 200
+    single = upload.json()
+    assert single["num_points"] == 2
+    assert len(single["warnings"]) == 1
+    assert "skipped 2" in single["warnings"][0].lower()
+    curves = client.post(
+        f"/api/log-runs/{single['log_run_id']}/data",
+        json={"curve_mnemonics": ["GR", "RHOB"]}, headers=HEADERS,
+    )
+    assert curves.status_code == 200
+    assert curves.json()["GR"] == [30, 35]
+    assert curves.json()["RHOB"] == [2.5, 2.4]
+
+    bulk = client.post(
+        f"/api/wells/{wid}/bulk-upload",
+        files=[("files", ("mixed.las", mixed, "text/plain")),
+               ("files", ("clean.las", SAMPLE_LAS.encode(), "text/plain"))],
+        headers=HEADERS,
+    )
+    assert bulk.status_code == 200
+    first, second = bulk.json()["results"]
+    assert first["points"] == 2
+    assert first["warnings"] == single["warnings"]
+    assert second["warnings"] == []
+
+
 def test_api_upload_las_values_round_trip():
     """The uploaded values must come back unchanged, not just present.
 

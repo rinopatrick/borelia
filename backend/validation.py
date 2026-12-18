@@ -23,6 +23,7 @@ than the problem requires.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Iterable, Mapping, Optional
 
 from fastapi import HTTPException
@@ -57,6 +58,19 @@ def require_str(data: Mapping[str, Any], key: str) -> str:
     return text
 
 
+def _finite_float(value: Any, key: str) -> float:
+    """Coerce an input measurement without admitting NaN or infinity."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{key} must be a number")
+    except OverflowError:
+        raise HTTPException(status_code=400, detail=f"{key} must be a finite number")
+    if not math.isfinite(number):
+        raise HTTPException(status_code=400, detail=f"{key} must be a finite number")
+    return number
+
+
 def require_float(data: Mapping[str, Any], key: str) -> float:
     """Return a required numeric field as float, or 400 naming it.
 
@@ -64,10 +78,7 @@ def require_float(data: Mapping[str, Any], key: str) -> float:
     and ValueError for a non-numeric one — both surfaced as 500.
     """
     value = require(data, key)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail=f"{key} must be a number")
+    return _finite_float(value, key)
 
 
 def require_int(data: Mapping[str, Any], key: str) -> int:
@@ -85,10 +96,7 @@ def optional_float(data: Mapping[str, Any], key: str, default: Optional[float] =
     value = data.get(key)
     if value is None or value == "":
         return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail=f"{key} must be a number")
+    return _finite_float(value, key)
 
 
 def optional_int(data: Mapping[str, Any], key: str, default: Optional[int] = None) -> Optional[int]:
@@ -182,10 +190,7 @@ def pick_typed(
         if value is None or value == "":
             out[key] = _null(key)
         else:
-            try:
-                out[key] = float(value)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail=f"{key} must be a number")
+            out[key] = _finite_float(value, key)
 
     for key in ints:
         if key not in data:

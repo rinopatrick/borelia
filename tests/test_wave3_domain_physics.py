@@ -1062,6 +1062,38 @@ def test_las_export_and_bundle_preserve_depth_unit_and_order(make_well):
         assert "STRT.M" in zf.read(las_names[0]).decode("utf-8")
 
 
+def test_las_export_preserves_custom_null_marker_and_measured_zero(make_well):
+    """A missing sample and a short curve must survive an export/import round trip."""
+    import io
+    import zipfile
+
+    from backend.las_parser import LASParser
+    from backend.main import SessionLocal
+    from backend.models import CurveData, LogRun
+
+    sentinel = -999.1234567
+    wid = make_well("EXPORT-NULL", {"DEPT": [100., 101., 102.], "GR": [0., np.nan, 42.]})
+    with SessionLocal() as db:
+        run = db.query(LogRun).filter_by(well_id=wid).one()
+        run.null_value = sentinel
+        curve = db.query(CurveData).filter_by(log_run_id=run.id, mnemonic="GR").one()
+        curve.data_binary = np.asarray([0., np.nan], dtype=np.float64).tobytes()
+        curve.num_points = 2
+        db.commit()
+
+    direct = client.get(f"/api/wells/{wid}/export-las", headers=INTERPRETER)
+    bundle = client.get(f"/api/wells/{wid}/export-bundle", headers=INTERPRETER)
+    assert direct.status_code == bundle.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+        bundled = archive.read(next(name for name in archive.namelist() if name.endswith(".las"))).decode()
+
+    for text in (direct.text, bundled):
+        parsed = LASParser.parse_string(text)
+        assert parsed.well.null == sentinel
+        assert parsed.data["GR"][0] == 0.
+        assert np.isnan(parsed.data["GR"][1:]).tolist() == [True, True]
+
+
 def test_normalize_units_si_target_and_apply(make_well):
     """normalize-units must support target='si' and apply=True conversion on CurveData."""
     from backend.main import SessionLocal

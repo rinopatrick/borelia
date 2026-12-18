@@ -415,13 +415,20 @@ class LASParser:
         else:
             all_values = []
             widest = 0
+            skipped = 0
             for line in data_lines:
                 values = split_line(line)
                 widest = max(widest, len(values))
                 if len(values) >= num_curves:
                     all_values.append(values[:num_curves])
-            if widest != num_curves:
-                # Report rather than silently truncate/pad.
+                else:
+                    skipped += 1
+            if skipped:
+                row_label = "row" if skipped == 1 else "rows"
+                las.warnings.append(
+                    f"Skipped {skipped} incomplete ~A {row_label}: expected {num_curves} columns"
+                )
+            if widest > num_curves:
                 las.warnings.append(
                     f"~C declares {num_curves} curves but ~A rows carry {widest} columns"
                 )

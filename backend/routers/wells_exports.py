@@ -232,6 +232,12 @@ def _render_las(well: Well, lr: LogRun, curves: list[CurveData]) -> tuple[str, s
     depth_unit = ((depth_curve.unit if depth_curve is not None and depth_curve.unit else "") or well.depth_unit or "FT").strip() or "FT"
     null_val = float(lr.null_value) if lr.null_value is not None and np.isfinite(lr.null_value) else -999.25
 
+    # Preserve conventional four-place text unless that would change the sentinel.
+    # Header, missing samples and short-curve padding must all use this exact token.
+    null_token = f"{null_val:.4f}"
+    if float(null_token) != null_val:
+        null_token = repr(null_val)
+
     lines = [
         "~Version Information",
         "VERS.                  2.0:   CWLS Log ASCII Standard - VERSION 2.0",
@@ -248,7 +254,7 @@ def _render_las(well: Well, lr: LogRun, curves: list[CurveData]) -> tuple[str, s
         f"STRT.{depth_unit:<8s}         {float(lr.start_depth or 0.0):.4f}:    START DEPTH",
         f"STOP.{depth_unit:<8s}         {float(lr.stop_depth or 0.0):.4f}:    STOP DEPTH",
         f"STEP.{depth_unit:<8s}         {float(lr.step if lr.step is not None else 0.5):.4f}:    STEP",
-        f"NULL.                {null_val:.2f}:    NULL VALUE",
+        f"NULL.                {null_token}:    NULL VALUE",
         "~Curve Information",
     ]
     for c in ordered:
@@ -265,17 +271,17 @@ def _render_las(well: Well, lr: LogRun, curves: list[CurveData]) -> tuple[str, s
         if len(arr) >= n:
             aligned.append(arr[:n])
         else:
-            padded = np.full(n, null_val, dtype=np.float64)
+            padded = np.full(n, np.nan, dtype=np.float64)
             if len(arr) > 0:
                 padded[: len(arr)] = arr
             aligned.append(padded)
 
-    null_str = f"{null_val:12.4f}"
+    null_str = null_token.rjust(12)
     for i in range(n):
         row = []
         for arr in aligned:
             v = float(arr[i])
-            row.append(f"{v:12.4f}" if np.isfinite(v) else null_str)
+            row.append(f"{v:12.4f}" if np.isfinite(v) and v != null_val else null_str)
         lines.append("  ".join(row))
 
     return "\n".join(lines) + "\n", depth_unit
