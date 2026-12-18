@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
 from backend.models import Project
+from backend.routers import seismic as seismic_routes
 from backend.seismic import ibm_to_ieee, parse_segy
 
 client = TestClient(app)
@@ -104,6 +107,75 @@ def test_seismic_rejects_invalid_file():
         headers=ADMIN,
     )
     assert r.status_code == 400
+
+
+@pytest.fixture
+def isolated_seismic_upload(tmp_path, monkeypatch):
+    seismic_dir = tmp_path / "seismic"
+    seismic_dir.mkdir()
+    existing = seismic_dir / "existing.sgy"
+    existing.write_bytes(b"existing line")
+    monkeypatch.setattr(seismic_routes, "ARTIFACT_DIR", str(tmp_path))
+    monkeypatch.setattr(seismic_routes, "SEISMIC_DIR", str(seismic_dir))
+    with SessionLocal() as db:
+        project = Project(name="Isolated SEG-Y upload tests")
+        db.add(project)
+        db.commit()
+        project_id = project.id
+    try:
+        yield project_id, seismic_dir, existing
+    finally:
+        with SessionLocal() as db:
+            db.delete(db.get(Project, project_id))
+            db.commit()
+
+
+@pytest.mark.parametrize("phase", ["index_write", "commit", "refresh", "response", "success"])
+def test_seismic_upload_committed_line_keeps_its_artifacts(isolated_seismic_upload, monkeypatch, phase):
+    pid, seismic_dir, existing = isolated_seismic_upload
+    path = f"/api/projects/{pid}/seismic"
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated local upload failure")
+
+    def fail_index_write(index, handle, **kwargs):
+        handle.write("{")  # Simulate an I/O failure after creating a partial index.
+        raise OSError("simulated local index write failure")
+
+    def upload_db():
+        with SessionLocal() as db:
+            setattr(db, phase, fail)
+            yield db
+
+    with monkeypatch.context() as patch:
+        if phase == "index_write":
+            patch.setattr(seismic_routes.json, "dump", fail_index_write)
+        elif phase in {"commit", "refresh"}:
+            patch.setitem(app.dependency_overrides, seismic_routes.get_db, upload_db)
+        elif phase == "response":
+            patch.setattr(seismic_routes, "_meta", lambda row: {"cannot_encode": object()})
+        upload_client = TestClient(app, raise_server_exceptions=False)
+        response = upload_client.post(
+            path, files={"file": ("line.sgy", _segy_bytes(), "application/octet-stream")}, headers=ADMIN,
+        )
+
+    assert response.status_code == (201 if phase == "success" else 500), response.text
+    assert existing.read_bytes() == b"existing line"
+    listing = client.get(path, headers=ADMIN)
+    assert listing.status_code == 200, listing.text
+    files = set(seismic_dir.iterdir()) - {existing}
+    if phase in {"index_write", "commit"}:
+        assert listing.json() == []
+        assert files == set()
+    else:
+        assert len(listing.json()) == 1
+        assert len(files) == 2
+        assert [p.read_bytes() for p in files if p.suffix == ".sgy"] == [_segy_bytes()]
+        assert [json.loads(p.read_text(encoding="utf-8"))["trace_count"] for p in files if p.suffix == ".json"] == [3]
+        line_id = listing.json()[0]["id"]
+        section = client.get(f"/api/seismic/{line_id}/section", headers=ADMIN)
+        assert section.status_code == 200, section.text
+        assert section.json()["section"]["trace_count"] == 3
 
 
 def _segy_large() -> bytes:

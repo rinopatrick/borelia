@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import ExitStack
 
 import numpy as np
 
@@ -273,8 +274,9 @@ async def upload_seismic(
     os.makedirs(SEISMIC_DIR, exist_ok=True)
     path = os.path.join(SEISMIC_DIR, f"{uuid.uuid4().hex}.sgy")
     total_bytes = 0
-    try:
-        with open(path, "wb") as handle:
+    with ExitStack() as pending_artifacts:
+        with open(path, "xb") as handle:
+            pending_artifacts.callback(unlink_artifact_files, [path], ARTIFACT_DIR)
             while True:
                 chunk = await file.read(CHUNK_SIZE)
                 if not chunk:
@@ -283,39 +285,36 @@ async def upload_seismic(
                 if total_bytes > MAX_SEGY_UPLOAD:
                     raise HTTPException(413, f"upload exceeds the {MAX_SEGY_UPLOAD} byte limit")
                 handle.write(chunk)
-        parsed = parse_segy(path)
-        index = index_segy(path)
-    except HTTPException:
-        unlink_artifact_files([path], ARTIFACT_DIR)
-        raise
-    except ValueError as exc:
-        unlink_artifact_files([path], ARTIFACT_DIR)
-        raise HTTPException(400, str(exc))
-    except OSError:
-        unlink_artifact_files([path], ARTIFACT_DIR)
-        raise
-    index_path = os.path.join(SEISMIC_DIR, f"{uuid.uuid4().hex}.index.json")
-    with open(index_path, "w", encoding="utf-8") as handle:
-        json.dump(index, handle, separators=(",", ":"))
-    row = SeismicLine(
-        project_id=pid,
-        name=(name or os.path.splitext(file.filename or "SEG-Y line")[0]).strip(),
-        filename=file.filename or "",
-        file_path=path,
-        format_code=parsed["format_code"],
-        sample_interval_ms=parsed["sample_interval_ms"],
-        samples_per_trace=parsed["samples_per_trace"],
-        trace_count=index["trace_count"],
-        trace_headers_path=index_path,
-        inline_min=index["inline_min"],
-        inline_max=index["inline_max"],
-        crossline_min=index["crossline_min"],
-        crossline_max=index["crossline_max"],
-        amplitude_min=parsed["amplitude_min"],
-        amplitude_max=parsed["amplitude_max"],
-    )
-    db.add(row)
-    db.commit()
+        try:
+            parsed = parse_segy(path)
+            index = index_segy(path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        index_path = os.path.join(SEISMIC_DIR, f"{uuid.uuid4().hex}.index.json")
+        with open(index_path, "x", encoding="utf-8") as handle:
+            pending_artifacts.callback(unlink_artifact_files, [index_path], ARTIFACT_DIR)
+            json.dump(index, handle, separators=(",", ":"))
+        row = SeismicLine(
+            project_id=pid,
+            name=(name or os.path.splitext(file.filename or "SEG-Y line")[0]).strip(),
+            filename=file.filename or "",
+            file_path=path,
+            format_code=parsed["format_code"],
+            sample_interval_ms=parsed["sample_interval_ms"],
+            samples_per_trace=parsed["samples_per_trace"],
+            trace_count=index["trace_count"],
+            trace_headers_path=index_path,
+            inline_min=index["inline_min"],
+            inline_max=index["inline_max"],
+            crossline_min=index["crossline_min"],
+            crossline_max=index["crossline_max"],
+            amplitude_min=parsed["amplitude_min"],
+            amplitude_max=parsed["amplitude_max"],
+        )
+        db.add(row)
+        db.commit()
+        # The committed row owns both files, even if the response fails later.
+        pending_artifacts.pop_all()
     db.refresh(row)
     return _meta(row)
 
