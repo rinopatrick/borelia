@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 try:
     from database import get_db
     from dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from las_parser import LASParser
+    from las_parser import LASFile, LASParser
     from uploads import max_bulk_upload_bytes, read_upload
     from models import (
         CompletionData,
@@ -35,7 +35,7 @@ try:
 except ImportError:
     from backend.database import get_db
     from backend.dlis_lis_parser import parse_dlis_content, parse_lis_content
-    from backend.las_parser import LASParser
+    from backend.las_parser import LASFile, LASParser
     from backend.uploads import max_bulk_upload_bytes, read_upload
     from backend.models import (
         CompletionData,
@@ -65,6 +65,31 @@ except ImportError:
     )
 
 router = APIRouter(prefix="/api/wells", tags=["wells"])
+
+
+def _las_import_receipt(las: LASFile, run_id: int) -> dict:
+    depth = {"mnemonic": las.depth_key or None, "unit": None}
+    curves = []
+    for curve in las.curves:
+        unit = (curve.unit or "").strip() or None
+        if curve.mnemonic == las.depth_key:
+            depth["unit"] = unit
+            continue
+
+        values = las.data.get(curve.mnemonic)
+        valid = missing = None
+        if values is not None and values.size:
+            valid = int(np.count_nonzero(np.isfinite(values)))
+            missing = values.size - valid
+        curves.append({"mnemonic": curve.mnemonic, "unit": unit, "valid": valid, "missing": missing})
+
+    return {
+        "run_id": run_id,
+        "samples_imported": len(las.depth),
+        "depth": depth,
+        "curves": curves,
+        "warnings": las.warnings,
+    }
 
 
 @router.post("/{wid}/upload-las")
@@ -143,6 +168,7 @@ async def upload_las(wid: int, file: UploadFile = File(...), db: Session = Depen
     if lon is not None:
         well.longitude = lon
 
+    receipt = _las_import_receipt(las, log_run.id)
     db.commit()
 
     return {
@@ -155,6 +181,7 @@ async def upload_las(wid: int, file: UploadFile = File(...), db: Session = Depen
         "stop_depth": las.well.stop,
         "step": las.well.step,
         "warnings": las.warnings,
+        "import_receipt": receipt,
     }
 
 
@@ -288,11 +315,13 @@ async def bulk_upload_las(wid: int, files: list[UploadFile] = File(...), db: Ses
                         data_binary=arr.tobytes(),
                     ))
             db.flush()
+            receipt = _las_import_receipt(las, lr.id)
             db.commit()
             next_run += 1
             results.append({
                 "filename": file.filename, "status": "ok", "log_run_id": lr.id,
                 "curves": len(las.curves), "points": len(las.depth), "warnings": las.warnings,
+                "import_receipt": receipt,
             })
         except HTTPException:
             db.rollback()

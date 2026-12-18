@@ -264,7 +264,7 @@ def test_malformed_las():
 from fastapi.testclient import TestClient
 
 from backend.main import SessionLocal, app
-from backend.models import Well
+from backend.models import LogRun, Well
 
 client = TestClient(app)
 HEADERS = {"X-User-Role": "interpreter"}
@@ -370,6 +370,111 @@ def test_api_las_import_reports_incomplete_data_rows():
     assert first["points"] == 2
     assert first["warnings"] == single["warnings"]
     assert second["warnings"] == []
+
+
+def test_api_single_las_import_receipt_counts_accepted_and_missing_samples(make_well):
+    wid = make_well("LAS receipt fixture", {"DEPT": [99.0]})
+    las = """~W
+NULL.   -999.25 :
+~C
+DEPT.M : depth
+GR.API : gamma
+RHOB. : density
+~A
+100 0 2.5
+101 28
+102 -999.25 2.4
+103 32 2.3
+"""
+    response = client.post(
+        f"/api/wells/{wid}/upload-las",
+        files={"file": ("receipt.las", las.encode(), "text/plain")},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    receipt = body["import_receipt"]
+    assert receipt == {
+        "run_id": body["log_run_id"],
+        "samples_imported": body["num_points"],
+        "depth": {"mnemonic": "DEPT", "unit": "M"},
+        "curves": [
+            {"mnemonic": "GR", "unit": "API", "valid": 2, "missing": 1},
+            {"mnemonic": "RHOB", "unit": None, "valid": 3, "missing": 0},
+        ],
+        "warnings": body["warnings"],
+    }
+    assert receipt["samples_imported"] == 3
+    assert len(receipt["warnings"]) == 1
+    assert "Skipped 1 incomplete" in receipt["warnings"][0]
+    with SessionLocal() as db:
+        runs = db.query(LogRun).filter_by(well_id=wid).order_by(LogRun.id).all()
+        assert len(runs) == 2  # The fixture starts with one existing run.
+        assert runs[-1].id == receipt["run_id"]
+
+
+def test_api_single_las_import_receipt_has_no_warning_for_clean_file(make_well):
+    wid = make_well("Clean LAS receipt fixture", {"DEPT": [4999.0]})
+    response = client.post(
+        f"/api/wells/{wid}/upload-las",
+        files={"file": ("clean.las", PERCENT_LAS.encode(), "text/plain")},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    receipt = response.json()["import_receipt"]
+    assert receipt["samples_imported"] == 2
+    assert receipt["warnings"] == []
+    assert receipt["curves"][0] == {"mnemonic": "NPHI", "unit": "V/V", "valid": 2, "missing": 0}
+
+
+def test_api_single_las_import_receipt_marks_counts_unavailable_without_samples(make_well):
+    wid = make_well("No samples LAS receipt fixture", {"DEPT": [100.0]})
+    response = client.post(
+        f"/api/wells/{wid}/upload-las",
+        files={"file": ("no-samples.las", b"~C\nDEPT. : depth\nGR.API : gamma\n", "text/plain")},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    receipt = response.json()["import_receipt"]
+    assert receipt["samples_imported"] == 0
+    assert receipt["depth"] == {"mnemonic": "DEPT", "unit": None}
+    assert receipt["curves"] == [{"mnemonic": "GR", "unit": "API", "valid": None, "missing": None}]
+
+
+def test_api_bulk_receipts_are_distinct_for_each_successful_run(make_well):
+    wid = make_well("Bulk LAS receipt fixture", {"DEPT": [99.0]})
+    warned_las = b"~C\nDEPT.M : depth\nGR.API : gamma\n~A\n100 0\n101\n102 -999.25\n"
+    response = client.post(
+        f"/api/wells/{wid}/bulk-upload",
+        files=[
+            ("files", ("clean.las", PERCENT_LAS.encode(), "text/plain")),
+            ("files", ("empty.las", b"", "text/plain")),
+            ("files", ("warned.las", warned_las, "text/plain")),
+        ],
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["uploaded"] == 2
+    clean, empty, warned = result["results"]
+    assert [row["status"] for row in (clean, empty, warned)] == ["ok", "skipped", "ok"]
+    assert "import_receipt" not in empty
+    assert "log_run_id" not in empty
+
+    assert clean["import_receipt"]["run_id"] == clean["log_run_id"]
+    assert warned["import_receipt"]["run_id"] == warned["log_run_id"]
+    assert clean["log_run_id"] != warned["log_run_id"]
+    assert clean["import_receipt"]["warnings"] == []
+    assert clean["import_receipt"]["depth"]["unit"] == "FT"
+    assert warned["import_receipt"]["depth"]["unit"] == "M"
+    assert warned["import_receipt"]["samples_imported"] == 2
+    assert warned["import_receipt"]["curves"] == [{"mnemonic": "GR", "unit": "API", "valid": 1, "missing": 1}]
+    assert warned["import_receipt"]["warnings"] == warned["warnings"]
+    assert "Skipped 1 incomplete" in warned["warnings"][0]
+
+    with SessionLocal() as db:
+        runs = db.query(LogRun).filter_by(well_id=wid).order_by(LogRun.id).all()
+        assert [run.id for run in runs[1:]] == [clean["log_run_id"], warned["log_run_id"]]
 
 
 def test_api_upload_las_values_round_trip():

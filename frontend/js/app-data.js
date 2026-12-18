@@ -200,6 +200,37 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
+    _renderLASImportReceipt(receipt) {
+        const unit = value => escapeHtml(value || 'Not reported');
+        const cell = value => escapeHtml(value ?? 'N/A');
+        const depthLabel = receipt.depth.mnemonic
+            ? `${escapeHtml(receipt.depth.mnemonic)} (${unit(receipt.depth.unit)})`
+            : 'Not reported';
+        const rows = receipt.curves.map(curve => `
+            <tr>
+                <th scope="row">${escapeHtml(curve.mnemonic)}</th>
+                <td>${unit(curve.unit)}</td>
+                <td>${cell(curve.valid)}</td>
+                <td>${cell(curve.missing)}</td>
+            </tr>
+        `).join('');
+        const warnings = receipt.warnings.length
+            ? `<p><strong>Import warnings</strong></p><ul>${receipt.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`
+            : '';
+        return `
+            <section class="las-import-receipt">
+                <p>Run #${cell(receipt.run_id)} · Accepted samples: ${cell(receipt.samples_imported)}</p>
+                <p>Depth: ${depthLabel}</p>
+                ${warnings}
+                ${rows ? `<table aria-label="Imported curve completeness">
+                    <thead><tr><th scope="col">Curve</th><th scope="col">Imported unit</th><th scope="col">Valid</th><th scope="col">Missing / invalid</th></tr></thead>
+                    <tbody>${rows}</tbody>
+                </table>` : '<p>No measurement curves reported.</p>'}
+            </section>
+        `;
+    }
+,
+
     async _uploadLogFormatForWell(wellId, format = 'las') {
         const fm = String(format || 'las').toLowerCase();
         const conf = {
@@ -228,11 +259,18 @@ Object.assign(BoreliaApp.prototype, {
                 this._applyUploadedLASVersion(result);
                 const runs = result.runs_created ? ` (${result.runs_created} run${result.runs_created > 1 ? 's' : ''})` : '';
                 GeoToast.success(`Uploaded ${result.filename}${runs} — ${result.curves.length} curves, ${result.num_points} points`);
-                if (Array.isArray(result.warnings) && result.warnings.length) {
+                const receipt = fm === 'las' ? result.import_receipt : null;
+                if (!receipt && Array.isArray(result.warnings) && result.warnings.length) {
                     GeoToast.warn(result.warnings.join('; '), 8000);
                 }
                 const pid = this.getActiveProjectId ? this.getActiveProjectId() : this.projects[0]?.id;
                 if (pid) await this.loadWells(pid);
+                if (receipt) {
+                    GeoModal.showHtml({
+                        title: 'LAS import receipt',
+                        html: `<p>${escapeHtml(result.filename || file.name)}</p>${this._renderLASImportReceipt(receipt)}`,
+                    });
+                }
             } catch (e) {
                 GeoToast.error(`${conf.label} upload failed: ` + e.message);
             } finally {
@@ -324,13 +362,14 @@ Object.assign(BoreliaApp.prototype, {
     }
 ,
 
-    _renderBulkImportRows(items) {
+    _renderBulkImportRows(items, showReceipts = false) {
         const list = document.getElementById('bulkImportList');
         if (!list) return;
         const statusColor = { pending: '#8b949e', parsing: '#d29922', uploading: '#58a6ff', done: '#3fb950', error: '#f85149' };
         list.innerHTML = items.map((item, idx) => {
             const prog = Math.max(0, Math.min(100, Number(item.progress || 0)));
             const statusText = String(item.status || 'pending').toUpperCase();
+            const receipt = showReceipts && item.status === 'done' ? item.receipt : null;
             return `
                 <div style="border:1px solid #30363d;border-radius:10px;padding:10px;margin-bottom:10px;background:#0d1117">
                     <div style="display:flex;justify-content:space-between;gap:10px;align-items:center">
@@ -346,15 +385,23 @@ Object.assign(BoreliaApp.prototype, {
                         <div style="height:100%;width:${prog}%;background:${item.status === 'error' ? '#f85149' : '#58a6ff'};transition:width .2s ease"></div>
                     </div>
                     ${item.error ? `<div style="margin-top:6px;color:#f85149;font-size:12px">${escapeHtml(item.error)}</div>` : ''}
+                    ${item.warning ? `<div>${escapeHtml(item.warning)}</div>` : ''}
+                    ${receipt ? `<details class="bulk-import-receipt" data-receipt-index="${idx}">
+                        <summary tabindex="0">Review LAS import (run #${escapeHtml(receipt.run_id)})</summary>
+                        <div></div>
+                    </details>` : ''}
                 </div>
             `;
         }).join('');
-        items.forEach((item, i) => {
-            if (!item.warning) return;
-            const warning = document.createElement('div');
-            warning.textContent = item.warning;
-            list.children[i].appendChild(warning);
-        });
+        for (const details of list.querySelectorAll('.bulk-import-receipt')) {
+            const receipt = items[Number(details.dataset.receiptIndex)].receipt;
+            const content = details.lastElementChild;
+            details.addEventListener('toggle', () => {
+                if (details.open && !content.firstElementChild) {
+                    content.innerHTML = this._renderLASImportReceipt(receipt);
+                }
+            });
+        }
     }
 ,
 
@@ -430,6 +477,7 @@ Object.assign(BoreliaApp.prototype, {
                     row.status = 'done';
                     row.progress = 100;
                     row.pointsCount = result?.num_points ?? row.pointsCount;
+                    row.receipt = result?.import_receipt ?? null;
                     if (Array.isArray(result?.warnings) && result.warnings.length) {
                         row.warning = result.warnings.join('; ');
                     }
@@ -443,6 +491,7 @@ Object.assign(BoreliaApp.prototype, {
                 this._renderBulkImportRows(rows);
             }
 
+            this._renderBulkImportRows(rows, true);
             const summary = document.getElementById('bulkImportSummary');
             if (summary) summary.innerHTML = `Done — <b>${createdWells}</b> wells created, <b>${uploadedFiles}</b> files uploaded, <b>${errors}</b> errors.`;
             GeoToast.info(`Bulk import done: ${uploadedFiles} uploaded, ${errors} errors`);
