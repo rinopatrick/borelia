@@ -71,4 +71,23 @@ The response includes `preview_only: true`, `survey_provenance:
 "caller_supplied"`, both selected run IDs, and `projection`. Candidate depths
 are returned as metres TVDSS plus the target run's native measured depth and
 unit; abstentions explicitly return the reason as a status and a null depth.
-Field validation and a browser workflow are separate work.
+The browser workflow below does not establish field accuracy.
+
+### Browser: preview a prepared request
+
+Open **Interpretation → Project tops (preview)** in the workbench. Choose a
+JSON file matching the API contract above (maximum 1 MiB), or download
+the blank template and fill it with the selected runs and your own verified
+survey stations. The template intentionally contains no assumed datum,
+station values, marker names or registration confirmation. Selection reads
+the file locally. Before sending, check the displayed source and target well
+and run IDs, survey identifiers and units, common vertical datum, search
+interval and marker count; confirm only after verifying MD registration for
+both logs. **Preview candidates** sends the request to the same read-only API
+as the signed-in user. This form never reads target picks and provides no save
+action. Withheld markers show a reason and no depth. Close the dialog to clear
+the request and results. An independently validated survey is still required;
+a successful API or browser response is not evidence of field accuracy.
+
+Synthetic browser/API check (with dev requirements and Playwright Chromium
+installed): `BORELIA_BROWSER_E2E=1 python -m pytest -q tests/test_crosswell_preview_browser.py`.
