@@ -1,0 +1,28 @@
+{
+  "source": {
+    "well_id": null,
+    "log_run_id": null,
+    "md_mnemonic": "DEPT",
+    "survey": {
+      "survey_id": "",
+      "vertical_datum_id": "",
+      "md_unit": "",
+      "md_registration_verified": false,
+      "stations": []
+    }
+  },
+  "target": {
+    "well_id": null,
+    "log_run_id": null,
+    "md_mnemonic": "DEPT",
+    "survey": {
+      "survey_id": "",
+      "vertical_datum_id": "",
+      "md_unit": "",
+      "md_registration_verified": false,
+      "stations": []
+    }
+  },
+  "source_tops": [],
+  "target_search_tvdss_m": []
+}

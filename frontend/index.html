@@ -52,6 +52,7 @@
                 <summary class="nav-btn nav-group-trigger" title="Stratigraphic and geological interpretation tools">Interpretation</summary>
                 <div class="nav-group-menu">
                     <button class="nav-btn" data-view="correlation" title="Tie wells using curves, tops, and markers"><i data-lucide="split-square-horizontal"></i><span>Correlation</span></button>
+                    <button type="button" class="btn-sm" id="openCrosswellPreview" aria-haspopup="dialog">Project tops (preview)</button>
                     <button class="nav-btn" data-view="striplog" title="Render lithology strip log view"><i data-lucide="columns"></i><span>Strip Log</span></button>
                     <button class="nav-btn" data-view="facies" title="Classify and visualize facies"><i data-lucide="gem"></i><span>Facies</span></button>
                     <button class="nav-btn" data-view="formation" title="Multi-well formation matrix and presence"><i data-lucide="grid-3x3"></i><span>Formation</span></button>
@@ -133,6 +134,24 @@
             <button class="btn-action" id="btnHelp" title="Keyboard shortcuts (? key)" aria-label="Keyboard shortcuts">❓</button>
         </div>
     </header>
+
+    <dialog id="crosswellPreview" class="modal-dialog" aria-labelledby="crosswellPreviewTitle">
+        <div class="modal-header">
+            <h3 id="crosswellPreviewTitle">Cross-well projection preview</h3>
+            <form method="dialog"><button class="modal-close" aria-label="Close projection preview">×</button></form>
+        </div>
+        <div class="modal-body">
+            <p>Compare measured gamma ray from two saved runs using your own registered survey stations. Nothing is saved and target formation picks are not used.</p>
+            <a href="/static/crosswell-request-template.json" download="crosswell-request-template.json">Download empty request template</a>
+            <label for="crosswellInputFile">Prepared projection request (.json, maximum 1 MiB)</label>
+            <input type="file" id="crosswellInputFile" accept=".json,application/json">
+            <p id="crosswellInputSummary" aria-live="polite"></p>
+            <label><input type="checkbox" id="crosswellConfirm" disabled> I checked the selected runs, the common vertical datum, and MD registration for both surveys.</label>
+            <button type="button" class="btn-sm" id="crosswellRun" disabled>Preview candidates</button>
+            <p id="crosswellStatus" role="status"></p>
+            <div id="crosswellResults" data-empty="true" class="las-import-receipt">Choose a request file and preview its candidates to see results here.</div>
+        </div>
+    </dialog>
 
     <!-- Hamburger (mobile) -->
     <button type="button" class="hamburger" data-action="toggleSidebar" aria-label="Toggle well sidebar" aria-expanded="false">
@@ -1867,6 +1886,7 @@
     <script src="/static/js/app-data.js"></script>
     <script src="/static/js/app-petro.js"></script>
     <script src="/static/js/app-correlation.js"></script>
+    <script src="/static/js/crosswell-preview-ui.js"></script>
     <script src="/static/js/app-segy.js"></script>
 <script src="/static/js/app-map.js"></script>
     <script src="/static/js/app-report-builder.js"></script>
