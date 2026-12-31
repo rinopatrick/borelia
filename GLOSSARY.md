@@ -7,7 +7,7 @@ Subsurface well-log interpretation, quality control, correlation, and evaluation
 ### Stratigraphy & Correlation
 
 **Formation Top**:
-A geologist-accepted depth pick marking a stratigraphic boundary on a single well.
+A depth pick accepted by a geologist marking a stratigraphic boundary on a single well.
 _Avoid_: Top marker, predicted top
 
 **Projection Candidate**:

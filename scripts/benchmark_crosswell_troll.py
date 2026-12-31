@@ -132,7 +132,7 @@ def verify_frozen_hashes(hashes=None):
 
 
 def git_blob_sha1(raw):
-    return hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+    return hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw, usedforsecurity=False).hexdigest()
 
 
 def verify_las_file(path, spec):
