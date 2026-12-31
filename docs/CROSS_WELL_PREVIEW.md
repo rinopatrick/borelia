@@ -44,6 +44,16 @@ freeze the predictions, then score the matched, missed, and unconfirmed depths.
 MD numbers from different wells and labels already present in inputs are not
 independent reference data.
 
+An initial frozen field check on Troll West (`31/2-7 ↔ 31/2-9`,
+`scripts/benchmark_crosswell_troll.py`, documented in
+[VALIDATION.md](VALIDATION.md)) scored **1/8 matched, 1/8 mismatched (+55.6 m),
+6/8 abstained** forward and **0/8 matched, 1/8 mismatched (−65.9 m), 7/8
+abstained** in reverse over a 385 m blind search window — demonstrating that a
+`±4 m` de-meaned single-GR shape window can emit >0.96-similarity false matches
+between distinct shale steps (`DRAUPNE FM` ↔ `HEATHER FM`). Keep this endpoint
+read-only and preview-only until multi-scale or multi-curve correlation
+evidence supports stronger claims.
+
 ## Read-only API preview
 
 `POST /api/correlation/project-tops-preview` accepts JSON and requires read

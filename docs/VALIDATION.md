@@ -167,3 +167,60 @@ python scripts/compare_robust_tops_on_astero.py /path/to/35_11-13.las
 
 Optionally supply `--baseline-report /path/to/astero-top-report.json` to
 verify that the legacy candidate list exactly matches the archived report.
+
+## Opt-in cross-well projection check: Troll West 31/2-7 ↔ 31/2-9
+
+Download the exact pinned [31/2-7 LAS](https://github.com/bolgebrygg/Force-2020-Machine-Learning-competition/blob/c8d01ee92c1c8e1ecba36f96cca6ea7b689338a1/lithology_competition/data/las_files_Lithostrat_data/31_2-7.las)
+and [31/2-9 LAS](https://github.com/bolgebrygg/Force-2020-Machine-Learning-competition/blob/c8d01ee92c1c8e1ecba36f96cca6ea7b689338a1/lithology_competition/data/las_files_Lithostrat_data/31_2-9.las)
+from the same FORCE Git revision to a local directory outside this repository
+(neither LAS file nor report scan is vendored or downloaded by the script):
+
+```bash
+python scripts/benchmark_crosswell_troll.py /path/to/31_2-7.las /path/to/31_2-9.las > troll-crosswell-report.json
+```
+
+The harness verifies the frozen SHA-256 hashes of
+`backend/crosswell_top_projection.py` and `backend/routers/correlation.py`
+alongside both LAS sizes, SHA-256 hashes, and Git blobs. It uploads only
+`(DEPT, GR)` across **1230–1655 m MD** (`2,796` samples per well, zero missing
+GR, zero stored formation tops) into a disposable SQLite database and calls
+`POST /api/correlation/project-tops-preview` in both directions over one
+predeclared blind search window (**1235.0–1620.0 m TVDSS**, 385 m span).
+
+Each well's `(md, -Z_LOC)` Reference Survey stations are checked against
+minimum-curvature TVDSS computed from the independent A/S Norske Shell
+Completion Report Table 4.4 directional surveys
+([31/2-7, p. 39](https://factpages.sodir.no/pbl/wellbore_documents/70_01_31_2_7_Completion_Report_and_Completion_log.pdf#page=39),
+[31/2-9, p. 33](https://factpages.sodir.no/pbl/wellbore_documents/88_01_31_2_9_Completion_Report_and_Completion_log.pdf#page=33),
+both 25.0 m RKB) across five stations ≥ 1100 m MD, failing closed above
+0.05 m. Observed max datum residuals were **0.0056 m** (31/2-7) and
+**0.0207 m** (31/2-9).
+
+Only after predictions return are the eight shared externally published
+[SODIR FactPages tops](https://factpages.sodir.no/en/wellbore/PageView/With/WellLogs/70)
+(`BALDER FM`, `SELE FM`, `LISTA FM`, `VÅLE FM`, `CROMER KNOLL GP`,
+`DRAUPNE FM`, `SOGNEFJORD FM`, `HEATHER FM`) converted to target TVDSS and
+scored within **±1.5 m** across four explicit buckets (`matched`,
+`mismatched`, `abstained`, `not_in_target_reference`):
+
+| Direction | Scorable tops | Candidates | Matched (±1.5 m) | Mismatched (>1.5 m) | Abstained | Matched MAE |
+|---|---:|---:|---:|---:|---:|---:|
+| Forward `31/2-7 → 31/2-9` | 8 | 2 | 1 | 1 | 6 | 0.440 m |
+| Reverse `31/2-9 → 31/2-7` | 8 | 1 | 0 | 1 | 7 | N/A |
+
+- **Forward match:** `LISTA FM` (`1376.50` vs `1376.94 m TVDSS`, signed error
+  `−0.440 m`, similarity `0.8585`).
+- **High-similarity mismatches:** Forward `DRAUPNE FM` projected to
+  `1574.50 m` vs reference `1518.88 m` (`+55.62 m`, similarity `0.9621`,
+  landing on `31/2-9` `HEATHER FM` at `1574.84 m`). Reverse `HEATHER FM`
+  projected to `1510.00 m` vs reference `1575.94 m` (`−65.94 m`, similarity
+  `0.9641`, landing on `31/2-7` `DRAUPNE FM` at `1509.94 m`).
+- **Abstentions:** Forward: 4 `no_similar_target_gr`, 2 `ambiguous_peaks`.
+  Reverse: 5 `no_similar_target_gr`, 2 `ambiguous_peaks`.
+
+This frozen check shows `gr_shape_tvdss_v1` is **not** reliable for blind
+wide-window cross-well correlation on Troll West: a `±4 m` de-meaned single-GR
+step window conflates distinct sand-to-shale transitions (`DRAUPNE FM` and
+`HEATHER FM`) with >0.96 correlation while abstaining on 13 of 16 projections.
+The endpoint remains strictly read-only and preview-only; offline harness
+contract tests live in `tests/test_benchmark_crosswell_troll.py`.
